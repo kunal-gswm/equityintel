@@ -1,0 +1,503 @@
+"""Deterministic tests for T14 sector templates, audit history, and suitability."""
+
+from collections.abc import Generator
+from datetime import date
+from pathlib import Path
+from uuid import UUID
+
+import pytest
+from alembic import command
+from alembic.config import Config
+from fastapi.testclient import TestClient
+from sqlalchemy import inspect
+from sqlalchemy.orm import Session
+
+from app.config import Settings
+from app.db import Base, create_db_engine, create_session_factory, get_db
+from app.main import create_app
+from app.quality.models import ValidationResult
+from app.sector_templates import service as st_service
+
+
+@pytest.fixture()
+def db_session(tmp_path: Path) -> Generator[Session, None, None]:
+    db_file = tmp_path / "test_sector_templates.db"
+    engine = create_db_engine(f"sqlite:///{db_file}")
+    Base.metadata.create_all(engine)
+    session_factory = create_session_factory(engine)
+    session = session_factory()
+    try:
+        yield session
+    finally:
+        session.close()
+        engine.dispose()
+
+
+@pytest.fixture()
+def client(db_session: Session) -> Generator[TestClient, None, None]:
+    app = create_app(Settings(env="test", database_url="sqlite:///:memory:"))
+
+    def _override_get_db() -> Generator[Session, None, None]:
+        yield db_session
+
+    app.dependency_overrides[get_db] = _override_get_db
+    with TestClient(app) as test_client:
+        yield test_client
+
+
+def _seed_company_and_provenance(
+    client: TestClient,
+    name: str,
+    *,
+    sector: str | None = None,
+    industry: str | None = None,
+) -> tuple[str, str, str, str]:
+    company_id = client.post(
+        "/api/v1/securities/companies",
+        json={
+            "legal_name": f"{name} Ltd",
+            "common_name": name,
+            "sector": sector,
+            "industry": industry,
+            "allow_duplicate_name": True,
+        },
+    ).json()["id"]
+    source_id = client.post(
+        "/api/v1/provenance/sources",
+        json={
+            "provider_name": f"Filing Source {company_id[:8]}",
+            "source_type": "EXCHANGE_FILING",
+            "licensing_status": "permitted",
+            "expected_freshness_hours": 48,
+        },
+    ).json()["id"]
+    ret = client.post(
+        "/api/v1/provenance/retrievals",
+        json={
+            "data_source_id": source_id,
+            "retrieval_status": "succeeded",
+            "raw_payload": {"content_type": "application/json", "raw_content": "{}"},
+        },
+    ).json()
+    norm = client.post(
+        "/api/v1/provenance/records",
+        json={
+            "data_source_id": source_id,
+            "retrieval_id": ret["id"],
+            "raw_payload_id": ret["raw_payload_id"],
+            "record_domain": "financial_statement",
+            "transformation_id": "xbrl.v1",
+            "normalization_status": "normalized",
+            "normalized_data_json": {"ok": True},
+        },
+    ).json()
+    return company_id, source_id, ret["id"], norm["id"]
+
+
+def _create_period(
+    client: TestClient,
+    company_id: str,
+    source_id: str,
+    ret_id: str,
+    norm_id: str,
+    line_items: list[dict[str, object]],
+) -> str:
+    resp = client.post(
+        "/api/v1/financials/periods",
+        json={
+            "company_id": company_id,
+            "period_start": "2025-04-01",
+            "period_end": "2026-03-31",
+            "fiscal_year": "FY2026",
+            "reporting_frequency": "annual",
+            "reporting_basis": "consolidated",
+            "published_at": "2026-05-15T10:00:00Z",
+            "currency": "INR",
+            "data_source_id": source_id,
+            "retrieval_id": ret_id,
+            "normalized_record_id": norm_id,
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    period_id = resp.json()["id"]
+    if line_items:
+        items_payload = [
+            {
+                "statement_type": item["statement_type"],
+                "metric_key": item["metric_key"],
+                "original_label": item["reported_label"],
+                "reported_value": item["reported_value"],
+                "unit": item["unit"],
+            }
+            for item in line_items
+        ]
+        items_resp = client.post(
+            f"/api/v1/financials/periods/{period_id}/line-items",
+            json={"items": items_payload},
+        )
+        assert items_resp.status_code == 201, items_resp.text
+    return period_id
+
+
+def test_template_catalogue_endpoints_and_definitions(client: TestClient) -> None:
+    list_resp = client.get("/api/v1/sector-templates")
+    assert list_resp.status_code == 200
+    templates = list_resp.json()
+    assert [t["template_id"] for t in templates] == [
+        "non_financial_operating_company",
+        "lender_nbfc",
+    ]
+
+    op_resp = client.get("/api/v1/sector-templates/non_financial_operating_company")
+    assert op_resp.status_code == 200
+    op = op_resp.json()
+    assert op["definition_version"] == "sector_templates.v1"
+    assert op["revision"] == "1.0.0"
+    assert "revenue_from_operations" in op["required_metrics"]
+    assert "free_cash_flow" in op["optional_metrics"]
+    assert "net_interest_income" in op["inapplicable_metrics"]
+    assert {m["method_id"]: m["suitability"] for m in op["supported_valuation_methods"]} == {
+        "fcff_dcf": "eligible",
+        "ev_ebitda": "eligible",
+        "pe": "eligible",
+    }
+    assert {m["method_id"]: m["suitability"] for m in op["restricted_valuation_methods"]} == {
+        "pb": "secondary",
+        "ddm": "limited",
+        "residual_income": "secondary",
+    }
+
+    lender_resp = client.get("/api/v1/sector-templates/lender_nbfc")
+    assert lender_resp.status_code == 200
+    lender = lender_resp.json()
+    assert "net_interest_income" in lender["required_metrics"]
+    assert "gross_npa" in lender["required_metrics"]
+    assert "deposit_growth" in lender["optional_metrics"]
+    assert "ebitda" in lender["inapplicable_metrics"]
+    assert "gross_profit" in lender["inapplicable_metrics"]
+    assert {m["method_id"]: m["suitability"] for m in lender["supported_valuation_methods"]} == {
+        "pb": "primary",
+        "residual_income": "eligible",
+    }
+    assert {m["method_id"]: m["suitability"] for m in lender["restricted_valuation_methods"]} == {
+        "ddm": "limited",
+        "pe": "secondary",
+        "fcff_dcf": "unsuitable",
+        "ev_ebitda": "unsuitable",
+    }
+
+    bad_resp = client.get("/api/v1/sector-templates/oil_and_gas")
+    assert bad_resp.status_code == 422
+    assert "Unsupported sector template_id" in bad_resp.json()["detail"]
+
+
+def test_operating_company_applicability_missing_and_quality_blocking(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    company_id, source_id, ret_id, norm_id = _seed_company_and_provenance(
+        client, "Operating Co", sector="Manufacturing"
+    )
+    period_id = _create_period(
+        client,
+        company_id,
+        source_id,
+        ret_id,
+        norm_id,
+        line_items=[
+            {
+                "statement_type": "income_statement",
+                "metric_key": "revenue_from_operations",
+                "reported_label": "Revenue",
+                "reported_value": "1000.00",
+                "unit": "crores",
+            },
+            {
+                "statement_type": "income_statement",
+                "metric_key": "ebit",
+                "reported_label": "EBIT",
+                "reported_value": "180.00",
+                "unit": "crores",
+            },
+            {
+                "statement_type": "income_statement",
+                "metric_key": "profit_after_tax",
+                "reported_label": "PAT",
+                "reported_value": "120.00",
+                "unit": "crores",
+            },
+            {
+                "statement_type": "income_statement",
+                "metric_key": "weighted_average_diluted_shares",
+                "reported_label": "Shares",
+                "reported_value": "10.00",
+                "unit": "crores",
+            },
+            {
+                "statement_type": "balance_sheet",
+                "metric_key": "total_assets",
+                "reported_label": "Total Assets",
+                "reported_value": "800.00",
+                "unit": "crores",
+            },
+            {
+                "statement_type": "balance_sheet",
+                "metric_key": "total_equity",
+                "reported_label": "Total Equity",
+                "reported_value": "500.00",
+                "unit": "crores",
+            },
+            {
+                "statement_type": "balance_sheet",
+                "metric_key": "total_debt",
+                "reported_label": "Total Debt",
+                "reported_value": "200.00",
+                "unit": "crores",
+            },
+            # operating_cash_flow intentionally omitted to test missing required data
+        ],
+    )
+
+    resp = client.get(f"/api/v1/sector-templates/companies/{company_id}/suitability")
+    assert resp.status_code == 200, resp.text
+    report = resp.json()
+    assert report["resolution_status"] == "resolved"
+    assert report["resolution_source"] == "exact_classification"
+    assert report["template_id"] == "non_financial_operating_company"
+
+    # Missing required metric stays unavailable (not 0) and blocks fcff_dcf readiness
+    assert "operating_cash_flow" in report["missing_required_inputs"]
+    inapp_map = {m["metric_id"]: m for m in report["inapplicable_metrics"]}
+    assert inapp_map["net_interest_income"]["availability_status"] == "inapplicable"
+    assert inapp_map["gross_npa"]["availability_status"] == "inapplicable"
+
+    supported = {m["method_id"]: m for m in report["supported_valuation_methods"]}
+    assert supported["pe"]["suitability"] == "eligible"
+    assert supported["pe"]["readiness_status"] == "data_available"
+    assert supported["fcff_dcf"]["suitability"] == "eligible"
+    assert supported["fcff_dcf"]["readiness_status"] == "insufficient_data"
+    assert "operating_cash_flow" in supported["fcff_dcf"]["missing_required_metrics"]
+    assert supported["ev_ebitda"]["readiness_status"] == "insufficient_data"
+    assert "ebitda" in supported["ev_ebitda"]["missing_required_metrics"]
+
+    # Inject a T10 failed balance-sheet quality check and verify blocking
+    db_session.add(
+        ValidationResult(
+            entity_type="financial_period",
+            entity_id=UUID(period_id),
+            company_id=UUID(company_id),
+            financial_period_id=UUID(period_id),
+            rule_id="FIN_BS_ACCOUNTING_IDENTITY",
+            rule_set_id="fin_quality.v1",
+            severity="error",
+            status="failed",
+            explanation="Balance sheet does not balance.",
+        )
+    )
+    db_session.commit()
+
+    blocked_resp = client.get(f"/api/v1/sector-templates/companies/{company_id}/suitability")
+    assert blocked_resp.status_code == 200
+    blocked = blocked_resp.json()
+    assert "total_assets" in blocked["blocked_metrics"]
+    assert "roe" in blocked["blocked_metrics"]
+    # Inapplicable metrics remain inapplicable even when T10 quality fails
+    inapp_after = {m["metric_id"]: m for m in blocked["inapplicable_metrics"]}
+    assert inapp_after["net_interest_income"]["availability_status"] == "inapplicable"
+    restricted_after = {m["method_id"]: m for m in blocked["restricted_valuation_methods"]}
+    assert restricted_after["pb"]["readiness_status"] == "blocked_by_quality"
+    assert "total_equity" in restricted_after["pb"]["blocked_required_metrics"]
+
+
+def test_lender_nbfc_suitability_and_dcf_ev_ebitda_restrictions(client: TestClient) -> None:
+    company_id, source_id, ret_id, norm_id = _seed_company_and_provenance(
+        client, "Lender Corp", sector="Financial Services", industry="Banking"
+    )
+    _create_period(
+        client,
+        company_id,
+        source_id,
+        ret_id,
+        norm_id,
+        line_items=[
+            {
+                "statement_type": "income_statement",
+                "metric_key": "net_interest_income",
+                "reported_label": "NII",
+                "reported_value": "450.00",
+                "unit": "crores",
+            },
+            {
+                "statement_type": "income_statement",
+                "metric_key": "profit_after_tax",
+                "reported_label": "PAT",
+                "reported_value": "150.00",
+                "unit": "crores",
+            },
+            {
+                "statement_type": "income_statement",
+                "metric_key": "weighted_average_diluted_shares",
+                "reported_label": "Shares",
+                "reported_value": "20.00",
+                "unit": "crores",
+            },
+            {
+                "statement_type": "balance_sheet",
+                "metric_key": "total_assets",
+                "reported_label": "Total Assets",
+                "reported_value": "12000.00",
+                "unit": "crores",
+            },
+            {
+                "statement_type": "balance_sheet",
+                "metric_key": "total_equity",
+                "reported_label": "Total Equity",
+                "reported_value": "1500.00",
+                "unit": "crores",
+            },
+            # gross_npa, net_npa, capital_adequacy_ratio omitted -> must remain unavailable
+        ],
+    )
+
+    resp = client.get(f"/api/v1/sector-templates/companies/{company_id}/suitability")
+    assert resp.status_code == 200, resp.text
+    report = resp.json()
+    assert report["template_id"] == "lender_nbfc"
+    assert "gross_npa" in report["missing_required_inputs"]
+    assert "net_npa" in report["missing_required_inputs"]
+    assert "capital_adequacy_ratio" in report["missing_required_inputs"]
+
+    # Operating-only metrics are explicitly inapplicable, not unavailable
+    inapp = {m["metric_id"]: m for m in report["inapplicable_metrics"]}
+    assert inapp["ebitda"]["availability_status"] == "inapplicable"
+    assert inapp["inventories"]["availability_status"] == "inapplicable"
+    assert inapp["free_cash_flow"]["availability_status"] == "inapplicable"
+
+    # Primary P/B is supported by template, but not ready until NPA/CRAR inputs exist
+    supported = {m["method_id"]: m for m in report["supported_valuation_methods"]}
+    assert supported["pb"]["suitability"] == "primary"
+    assert supported["pb"]["readiness_status"] == "insufficient_data"
+    assert "gross_npa" in supported["pb"]["missing_required_metrics"]
+    assert supported["residual_income"]["suitability"] == "eligible"
+
+    # FCFF DCF and EV/EBITDA are explicitly unsuitable with rationale & limitations
+    unsuitable = {m["method_id"]: m for m in report["unsuitable_valuation_methods"]}
+    assert set(unsuitable.keys()) == {"fcff_dcf", "ev_ebitda"}
+    assert unsuitable["fcff_dcf"]["readiness_status"] == "unsuitable"
+    assert "integral to the business model" in unsuitable["fcff_dcf"]["rationale"]
+    assert unsuitable["ev_ebitda"]["readiness_status"] == "unsuitable"
+    assert "EBITDA" in unsuitable["ev_ebitda"]["rationale"]
+
+
+def test_unresolved_classification_and_assignment_audit_history(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    company_id, _, _, _ = _seed_company_and_provenance(
+        client, "Ambiguous Holdings", sector="Conglomerate", industry="Diversified"
+    )
+
+    # Service-level resolution returns explicit unresolved without silent default
+    resolution = st_service.resolve_company_template(db_session, UUID(company_id))
+    assert resolution.status == "unresolved"
+    assert resolution.template is None
+
+    # Strict API endpoints return explicit 422 for unresolved classification
+    assert client.get(
+        f"/api/v1/sector-templates/companies/{company_id}/assignment"
+    ).status_code == 422
+    assert client.get(
+        f"/api/v1/sector-templates/companies/{company_id}/suitability"
+    ).status_code == 422
+
+    # Non-strict suitability query explicitly returns unresolved payload
+    unresolved_resp = client.get(
+        f"/api/v1/sector-templates/companies/{company_id}/suitability?allow_unresolved=true"
+    )
+    assert unresolved_resp.status_code == 200
+    assert unresolved_resp.json()["resolution_status"] == "unresolved"
+
+    # Invalid template assignment is rejected with 422
+    bad_assign = client.post(
+        f"/api/v1/sector-templates/companies/{company_id}/assign",
+        json={
+            "template_id": "invalid_template",
+            "assignment_reason": "Testing validation",
+            "effective_date": "2026-04-01",
+            "assigned_by": "analyst_1",
+        },
+    )
+    assert bad_assign.status_code == 422
+
+    # First valid assignment
+    first_resp = client.post(
+        f"/api/v1/sector-templates/companies/{company_id}/assign",
+        json={
+            "template_id": "non_financial_operating_company",
+            "assignment_reason": "Primary manufacturing subsidiary",
+            "effective_date": "2026-04-01",
+            "assigned_by": "analyst_1",
+            "assignment_source": "manual",
+        },
+    )
+    assert first_resp.status_code == 201
+    first = first_resp.json()
+    assert first["previous_template_id"] is None
+    assert first["is_current"] is True
+    assert first["template_definition_version"] == "sector_templates.v1"
+
+    # Reassignment preserves historical row and sets previous_template_id
+    second_resp = client.post(
+        f"/api/v1/sector-templates/companies/{company_id}/assign",
+        json={
+            "template_id": "lender_nbfc",
+            "assignment_reason": "RBI NBFC license became core business",
+            "effective_date": date(2026, 10, 1).isoformat(),
+            "assigned_by": "risk_committee",
+            "assignment_source": "manual",
+        },
+    )
+    assert second_resp.status_code == 201
+    second = second_resp.json()
+    assert second["previous_template_id"] == "non_financial_operating_company"
+    assert second["is_current"] is True
+
+    current_resp = client.get(f"/api/v1/sector-templates/companies/{company_id}/assignment")
+    assert current_resp.status_code == 200
+    assert current_resp.json()["id"] == second["id"]
+
+    history_resp = client.get(f"/api/v1/sector-templates/companies/{company_id}/history")
+    assert history_resp.status_code == 200
+    history = history_resp.json()
+    assert len(history) == 2
+    assert history[0]["template_id"] == "lender_nbfc"
+    assert history[0]["is_current"] is True
+    assert history[1]["template_id"] == "non_financial_operating_company"
+    assert history[1]["is_current"] is False
+
+
+def test_alembic_upgrade_and_downgrade_sqlite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.config import get_settings
+
+    db_file = tmp_path / "alembic_t14.db"
+    monkeypatch.setenv("EQUITYINTEL_DATABASE_URL", f"sqlite:///{db_file}")
+    get_settings.cache_clear()
+
+    try:
+        backend_dir = Path(__file__).resolve().parents[1]
+        cfg = Config(str(backend_dir / "alembic.ini"))
+        cfg.set_main_option("script_location", str(backend_dir / "migrations"))
+
+        command.upgrade(cfg, "head")
+        engine = create_db_engine(f"sqlite:///{db_file}")
+        assert "sector_template_assignments" in inspect(engine).get_table_names()
+        engine.dispose()
+
+        command.downgrade(cfg, "base")
+        engine = create_db_engine(f"sqlite:///{db_file}")
+        assert "sector_template_assignments" not in inspect(engine).get_table_names()
+        engine.dispose()
+    finally:
+        get_settings.cache_clear()
