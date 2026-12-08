@@ -6,15 +6,15 @@ EQUITYINTEL is an equity research platform for Indian securities listed on NSE a
 
 This repository contains the initial application foundation:
 
-- **Backend (`backend/`)**: FastAPI application with validated environment configuration, `GET /api/v1/health`, SQLAlchemy + Alembic schema migrations, the NSE/BSE company and security master (`/api/v1/securities`), the source registry and provenance layer (`/api/v1/provenance`), historical daily unadjusted OHLCV ingestion and queries (`/api/v1/market-data`, reporting `unobserved_weekdays` with `holiday_calendar_applied: false`), corporate actions and backward-adjusted price/volume derivation (`/api/v1/corporate-actions`), the financial statements data model (`/api/v1/financials`), and financial data quality validation (`/api/v1/quality`).
+- **Backend (`backend/`)**: FastAPI application with validated environment configuration, `GET /api/v1/health`, SQLAlchemy + Alembic schema migrations, the NSE/BSE company and security master (`/api/v1/securities`), the source registry and provenance layer (`/api/v1/provenance`), historical daily unadjusted OHLCV ingestion and queries (`/api/v1/market-data`, reporting `unobserved_weekdays` with `holiday_calendar_applied: false`), corporate actions and backward-adjusted price/volume derivation (`/api/v1/corporate-actions`), the financial statements data model (`/api/v1/financials`), financial data quality validation (`/api/v1/quality`), and deterministic fundamental ratios (`/api/v1/ratios`).
 - **Frontend (`frontend/`)**: Next.js TypeScript workspace shell with a grey and violet design-token system and live backend health status check.
-- **Documentation (`docs/`)**: Architecture decision records ([ADR-0001](docs/architecture/ADR-0001-initial-foundation.md), [ADR-0002](docs/architecture/ADR-0002-company-security-master.md), [ADR-0003](docs/architecture/ADR-0003-source-registry-and-provenance.md), [ADR-0004](docs/architecture/ADR-0004-historical-market-data-ingestion.md), [ADR-0005](docs/architecture/ADR-0005-corporate-actions-and-adjusted-prices.md), [ADR-0006](docs/architecture/ADR-0006-financial-statements-data-model.md), [ADR-0007](docs/architecture/ADR-0007-financial-data-quality-validation.md)) and task index ([docs/tasks/INDEX.md](docs/tasks/INDEX.md)).
+- **Documentation (`docs/`)**: Architecture decision records ([ADR-0001](docs/architecture/ADR-0001-initial-foundation.md), [ADR-0002](docs/architecture/ADR-0002-company-security-master.md), [ADR-0003](docs/architecture/ADR-0003-source-registry-and-provenance.md), [ADR-0004](docs/architecture/ADR-0004-historical-market-data-ingestion.md), [ADR-0005](docs/architecture/ADR-0005-corporate-actions-and-adjusted-prices.md), [ADR-0006](docs/architecture/ADR-0006-financial-statements-data-model.md), [ADR-0007](docs/architecture/ADR-0007-financial-data-quality-validation.md), [ADR-0008](docs/architecture/ADR-0008-fundamental-financial-ratios.md)) and task index ([docs/tasks/INDEX.md](docs/tasks/INDEX.md)).
 
 ### Not Implemented
 
 The following capabilities are scheduled in later tasks and are not present in this build:
 
-- Fundamental metrics, technical indicators, valuation, risk, and investor frameworks
+- Growth/trend analytics, technical indicators, valuation, risk, and investor frameworks
 - Data-quality checks and normalization
 - Fundamental, technical, valuation, risk, and investor-framework engines
 - Deterministic report generation and PDF export
