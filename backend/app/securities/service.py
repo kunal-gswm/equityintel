@@ -6,7 +6,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
-from app.securities.models import Company, Security, SecuritySymbolHistory
+from app.securities.models import Company, IsinIssuer, Security, SecuritySymbolHistory
 from app.securities.schemas import (
     CompanyCreate,
     ResolutionStatus,
@@ -35,6 +35,17 @@ class ValidationDomainError(DomainError):
 
 def create_company(db: Session, payload: CompanyCreate) -> Company:
     """Create a corporate issuer record."""
+    if payload.cin is None and not payload.allow_duplicate_name:
+        existing_by_name = db.scalars(
+            select(Company).where(func.lower(Company.legal_name) == payload.legal_name.lower())
+        ).first()
+        if existing_by_name is not None:
+            raise ConflictError(
+                f"company with legal_name '{existing_by_name.legal_name}' already exists "
+                f"(id={existing_by_name.id}); pass allow_duplicate_name=true to create a "
+                "separate issuer"
+            )
+
     company = Company(
         legal_name=payload.legal_name,
         common_name=payload.common_name,
@@ -59,14 +70,14 @@ def create_security(db: Session, payload: SecurityCreate) -> Security:
     if company is None:
         raise NotFoundError(f"company {payload.company_id} not found")
 
-    existing_for_isin = db.scalars(
-        select(Security).where(Security.isin == payload.isin)
-    ).all()
-    for existing in existing_for_isin:
-        if existing.company_id != payload.company_id:
+    isin_issuer = db.get(IsinIssuer, payload.isin)
+    if isin_issuer is not None:
+        if isin_issuer.company_id != payload.company_id:
             raise ConflictError(
-                f"ISIN {payload.isin} is already linked to company {existing.company_id}"
+                f"ISIN {payload.isin} is already linked to company {isin_issuer.company_id}"
             )
+    else:
+        db.add(IsinIssuer(isin=payload.isin, company_id=payload.company_id))
 
     security = Security(
         company_id=payload.company_id,
@@ -161,7 +172,13 @@ def search_securities(db: Session, query: str) -> SecuritySearchResponse:
         return SecuritySearchResponse(query="", resolution_status="not_found", matches=[])
 
     upper_q = cleaned.upper()
-    lower_like = f"%{cleaned.lower()}%"
+    escaped_lower = (
+        cleaned.lower()
+        .replace("\\", "\\\\")
+        .replace("%", "\\%")
+        .replace("_", "\\_")
+    )
+    lower_like = f"%{escaped_lower}%"
 
     stmt = (
         select(Security)
@@ -174,9 +191,9 @@ def search_securities(db: Session, query: str) -> SecuritySearchResponse:
                 Security.bse_security_code == upper_q,
                 Security.symbol == upper_q,
                 SecuritySymbolHistory.old_symbol == upper_q,
-                func.lower(Security.symbol).like(lower_like),
-                func.lower(Company.common_name).like(lower_like),
-                func.lower(Company.legal_name).like(lower_like),
+                func.lower(Security.symbol).like(lower_like, escape="\\"),
+                func.lower(Company.common_name).like(lower_like, escape="\\"),
+                func.lower(Company.legal_name).like(lower_like, escape="\\"),
             )
         )
         .order_by(Company.common_name.asc(), Security.exchange.asc(), Security.symbol.asc())

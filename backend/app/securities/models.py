@@ -8,6 +8,7 @@ from sqlalchemy import (
     Date,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     String,
     UniqueConstraint,
@@ -52,6 +53,23 @@ class Company(Base):
     )
 
 
+class IsinIssuer(Base):
+    """Authoritative mapping from a single ISIN to a single corporate issuer."""
+
+    __tablename__ = "isin_issuers"
+    __table_args__ = (
+        UniqueConstraint("isin", "company_id", name="uq_isin_issuers_isin_company"),
+        Index("ix_isin_issuers_company_id", "company_id"),
+    )
+
+    isin: Mapped[str] = mapped_column(String(12), primary_key=True)
+    company_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("companies.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+
+
 class Security(Base):
     """Exchange-specific listed security linked to a single issuer."""
 
@@ -62,6 +80,12 @@ class Security(Base):
         ),
         UniqueConstraint("exchange", "isin", name="uq_securities_exchange_isin"),
         UniqueConstraint("exchange", "bse_security_code", name="uq_securities_exchange_bse_code"),
+        ForeignKeyConstraint(
+            ["isin", "company_id"],
+            ["isin_issuers.isin", "isin_issuers.company_id"],
+            name="fk_securities_isin_company",
+            ondelete="RESTRICT",
+        ),
         CheckConstraint("exchange IN ('NSE', 'BSE')", name="ck_securities_exchange"),
         CheckConstraint(
             "security_type IN ('EQUITY', 'PREFERENCE', 'REIT', 'INVIT', 'ETF', 'OTHER')",
@@ -74,6 +98,15 @@ class Security(Base):
         CheckConstraint(
             "(exchange != 'BSE') OR (bse_security_code IS NOT NULL AND bse_security_code != '')",
             name="ck_securities_bse_code_required",
+        ),
+        CheckConstraint(
+            "(exchange != 'NSE') OR (bse_security_code IS NULL)",
+            name="ck_securities_nse_no_bse_code",
+        ),
+        CheckConstraint(
+            "(delisting_date IS NULL) OR (listing_date IS NULL) "
+            "OR (delisting_date >= listing_date)",
+            name="ck_securities_delisting_after_listing",
         ),
         Index("ix_securities_isin", "isin"),
         Index("ix_securities_symbol", "symbol"),

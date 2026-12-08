@@ -25,6 +25,7 @@ class CompanyCreate(BaseModel):
     sector: str | None = Field(default=None, max_length=120)
     industry: str | None = Field(default=None, max_length=120)
     website: str | None = Field(default=None, max_length=512)
+    allow_duplicate_name: bool = False
 
     @field_validator("legal_name", "common_name")
     @classmethod

@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 from app.config import Settings
 from app.db import Base, create_db_engine, create_session_factory, get_db
 from app.main import create_app
-from app.securities.models import Company, Security, SecuritySymbolHistory
+from app.securities.models import Company, IsinIssuer, Security, SecuritySymbolHistory
 
 
 @pytest.fixture()
@@ -254,7 +254,9 @@ def test_database_uniqueness_and_referential_constraints(db_session: Session) ->
         db_session.commit()
     db_session.rollback()
 
-    # Valid NSE listing
+    # Valid NSE listing (with authoritative IsinIssuer mapping)
+    db_session.add(IsinIssuer(isin="INE040A01034", company_id=c1.id))
+    db_session.flush()
     nse = Security(
         company_id=c1.id,
         isin="INE040A01034",
@@ -265,7 +267,62 @@ def test_database_uniqueness_and_referential_constraints(db_session: Session) ->
     db_session.add(nse)
     db_session.commit()
 
+    # Cross-exchange ISIN -> different company rejected at DB level (composite FK)
+    c2 = Company(legal_name="Second Corp", common_name="Second Corp")
+    db_session.add(c2)
+    db_session.commit()
+    db_session.add(
+        Security(
+            company_id=c2.id,
+            isin="INE040A01034",
+            exchange="BSE",
+            symbol="HDFCBANK",
+            bse_security_code="500180",
+            series="A",
+        )
+    )
+    with pytest.raises(IntegrityError):
+        db_session.commit()
+    db_session.rollback()
+
+    # NSE with bse_security_code rejected by CHECK constraint
+    db_session.add(IsinIssuer(isin="INE040A01088", company_id=c1.id))
+    db_session.flush()
+    db_session.add(
+        Security(
+            company_id=c1.id,
+            isin="INE040A01088",
+            exchange="NSE",
+            symbol="HDFC2",
+            bse_security_code="500181",
+            series="EQ",
+        )
+    )
+    with pytest.raises(IntegrityError):
+        db_session.commit()
+    db_session.rollback()
+
+    # delisting_date < listing_date rejected by CHECK constraint
+    db_session.add(IsinIssuer(isin="INE040A01077", company_id=c1.id))
+    db_session.flush()
+    db_session.add(
+        Security(
+            company_id=c1.id,
+            isin="INE040A01077",
+            exchange="NSE",
+            symbol="HDFC3",
+            series="EQ",
+            listing_date=date(2020, 1, 10),
+            delisting_date=date(2020, 1, 9),
+        )
+    )
+    with pytest.raises(IntegrityError):
+        db_session.commit()
+    db_session.rollback()
+
     # Duplicate (exchange, symbol, series) rejected
+    db_session.add(IsinIssuer(isin="INE040A01099", company_id=c1.id))
+    db_session.flush()
     dup_sym = Security(
         company_id=c1.id,
         isin="INE040A01099",
@@ -295,3 +352,84 @@ def test_database_uniqueness_and_referential_constraints(db_session: Session) ->
         db_session.execute(delete(Company).where(Company.id == c1.id))
         db_session.commit()
     db_session.rollback()
+
+
+def test_search_escapes_like_wildcards(client: TestClient) -> None:
+    company_id = client.post(
+        "/api/v1/securities/companies",
+        json={"legal_name": "Wipro Limited", "common_name": "Wipro"},
+    ).json()["id"]
+    client.post(
+        "/api/v1/securities",
+        json={
+            "company_id": company_id,
+            "isin": "INE075A01022",
+            "exchange": "NSE",
+            "symbol": "WIPRO",
+            "series": "EQ",
+        },
+    )
+
+    for wildcard in ("%", "_", "\\%"):
+        resp = client.get("/api/v1/securities/search", params={"q": wildcard})
+        assert resp.status_code == 200
+        assert resp.json()["resolution_status"] == "not_found"
+        assert resp.json()["matches"] == []
+
+
+def test_duplicate_company_without_cin_requires_explicit_resolution(client: TestClient) -> None:
+    payload = {"legal_name": "Marico Limited", "common_name": "Marico"}
+    first = client.post("/api/v1/securities/companies", json=payload)
+    assert first.status_code == 201
+
+    duplicate = client.post("/api/v1/securities/companies", json=payload)
+    assert duplicate.status_code == 409
+
+    explicit = client.post(
+        "/api/v1/securities/companies",
+        json={**payload, "allow_duplicate_name": True},
+    )
+    assert explicit.status_code == 201
+    assert explicit.json()["id"] != first.json()["id"]
+
+
+def test_symbol_change_collision_returns_conflict_and_preserves_symbol(client: TestClient) -> None:
+    c1 = client.post(
+        "/api/v1/securities/companies",
+        json={"legal_name": "Alpha Limited", "common_name": "Alpha"},
+    ).json()["id"]
+    c2 = client.post(
+        "/api/v1/securities/companies",
+        json={"legal_name": "Beta Limited", "common_name": "Beta"},
+    ).json()["id"]
+
+    sec1 = client.post(
+        "/api/v1/securities",
+        json={
+            "company_id": c1,
+            "isin": "INE111A01011",
+            "exchange": "NSE",
+            "symbol": "ALPHA",
+            "series": "EQ",
+        },
+    ).json()["id"]
+    client.post(
+        "/api/v1/securities",
+        json={
+            "company_id": c2,
+            "isin": "INE222A01011",
+            "exchange": "NSE",
+            "symbol": "BETA",
+            "series": "EQ",
+        },
+    )
+
+    collision = client.post(
+        f"/api/v1/securities/{sec1}/symbol-changes",
+        json={"new_symbol": "BETA", "effective_date": "2026-01-01"},
+    )
+    assert collision.status_code == 409
+
+    detail = client.get(f"/api/v1/securities/{sec1}").json()
+    assert detail["symbol"] == "ALPHA"
+    assert detail["symbol_history"] == []

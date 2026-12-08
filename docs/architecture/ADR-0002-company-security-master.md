@@ -31,11 +31,15 @@ Security master records are designed to align with official exchange directories
 
 ## Database Constraints
 
-- `uq_companies_cin`: unique Corporate Identity Number (`cin`) when present.
+- `uq_companies_cin`: unique Corporate Identity Number (`cin`) when present. When `cin` is absent, `create_company` rejects matching `legal_name` with `409 Conflict` unless `allow_duplicate_name=true` is explicitly supplied.
+- `isin_issuers`: maps each `isin` (PK) to a single `company_id` (`FK -> companies.id`, `ON DELETE RESTRICT`), with `uq_isin_issuers_isin_company` on `(isin, company_id)`.
+- `fk_securities_isin_company`: composite foreign key `(isin, company_id) -> isin_issuers(isin, company_id)` guaranteeing at the database level that NSE and BSE listings sharing an ISIN cannot point to different issuers.
 - `uq_securities_exchange_symbol_series`: unique `(exchange, symbol, series)`.
 - `uq_securities_exchange_isin`: unique `(exchange, isin)` — permits at most one listing per ISIN per exchange.
 - `uq_securities_exchange_bse_code`: unique `(exchange, bse_security_code)`.
 - `ck_securities_bse_code_required`: enforces non-empty `bse_security_code` for `BSE` listings.
+- `ck_securities_nse_no_bse_code`: enforces `bse_security_code IS NULL` for `NSE` listings.
+- `ck_securities_delisting_after_listing`: enforces `delisting_date >= listing_date` when both dates are present.
 - `uq_symbol_history_security_effective_old`: unique `(security_id, effective_date, old_symbol)`.
 - `ck_symbol_history_changed`: enforces `old_symbol != new_symbol`.
 
