@@ -7,6 +7,7 @@ from sqlalchemy import engine_from_config, pool
 
 from app.config import get_settings
 from app.db import Base
+from app.provenance import models as _provenance_models  # noqa: F401
 from app.securities import models as _securities_models  # noqa: F401
 
 config = context.config
