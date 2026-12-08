@@ -15,6 +15,7 @@ from app.provenance import models as _provenance_models  # noqa: F401
 from app.quality import models as _quality_models  # noqa: F401
 from app.ratios import models as _ratios_models  # noqa: F401
 from app.securities import models as _securities_models  # noqa: F401
+from app.technicals import models as _technicals_models  # noqa: F401
 
 config = context.config
 
