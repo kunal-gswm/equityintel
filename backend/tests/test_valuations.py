@@ -122,6 +122,7 @@ def _add_period(
     reporting_frequency: str = "annual",
     period_start: str = "2025-04-01",
     period_end: str = "2026-03-31",
+    validate: bool = True,
 ) -> str:
     resp = client.post(
         "/api/v1/financials/periods",
@@ -147,6 +148,9 @@ def _add_period(
             json={"items": items},
         )
         assert ir.status_code == 201, ir.text
+    if validate:
+        vr = client.post(f"/api/v1/quality/financial-periods/{period_id}/validate")
+        assert vr.status_code == 200, vr.text
     return period_id
 
 
@@ -682,3 +686,351 @@ def test_alembic_0013_upgrade_and_downgrade_sqlite(
         engine.dispose()
     finally:
         get_settings.cache_clear()
+
+
+def test_dcf_and_residual_income_t08_split_alignment_and_unverified_block(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    # 1. Operating company FCFF DCF with post-period 2-for-1 split
+    op_id, op_sec, src, ret, norm = _seed_issuer_security_and_provenance(
+        client, "DCF Split Co", sector="Manufacturing", symbol="DCFSPL", isin="INE001A01007"
+    )
+    _add_period(
+        client,
+        op_id,
+        src,
+        ret,
+        norm,
+        items=[
+            {
+                "statement_type": "income_statement",
+                "metric_key": "revenue_from_operations",
+                "original_label": "Rev",
+                "reported_value": "1000.00",
+                "unit": "crores",
+            },
+            {
+                "statement_type": "income_statement",
+                "metric_key": "ebit",
+                "original_label": "EBIT",
+                "reported_value": "200.00",
+                "unit": "crores",
+            },
+            {
+                "statement_type": "balance_sheet",
+                "metric_key": "total_debt",
+                "original_label": "Debt",
+                "reported_value": "200.00",
+                "unit": "crores",
+            },
+            {
+                "statement_type": "balance_sheet",
+                "metric_key": "cash_and_equivalents",
+                "original_label": "Cash",
+                "reported_value": "50.00",
+                "unit": "crores",
+            },
+            {
+                "statement_type": "balance_sheet",
+                "metric_key": "closing_diluted_shares",
+                "original_label": "Closing Shares",
+                "reported_value": "10.00",
+                "unit": "crores",
+            },
+        ],
+    )
+    dcf_assump = {
+        "forecast_years": 3,
+        "revenue_growth_rates": ["0.10", "0.10", "0.10"],
+        "ebit_margins": ["0.20", "0.20", "0.20"],
+        "tax_rate": "0.25",
+        "reinvestment_rates": ["0.30", "0.30", "0.30"],
+        "wacc": "0.12",
+        "terminal_growth_rate": "0.04",
+        "terminal_roic": "0.1333",
+    }
+    split_op = CorporateAction(
+        security_id=UUID(op_sec),
+        exchange="NSE",
+        action_type="SPLIT",
+        ex_date=date(2026, 5, 10),
+        ratio_numerator=Decimal("2"),
+        ratio_denominator=Decimal("1"),
+        currency="INR",
+        unit="SHARES_RATIO",
+        verification_status="verified",
+        data_source_id=UUID(src),
+        retrieval_id=UUID(ret),
+        normalized_record_id=UUID(norm),
+    )
+    db_session.add(split_op)
+    db_session.commit()
+
+    dcf_res = client.post(
+        f"/api/v1/valuations/companies/{op_id}/calculate",
+        json={"method_id": "fcff_dcf", "valuation_date": "2026-06-01", "assumptions": dcf_assump},
+    ).json()
+    assert dcf_res["status"] == "calculated"
+    # Total EV and Equity Value remain unchanged while per-share halves from 144.7056 to 72.3528
+    assert Decimal(dcf_res["enterprise_value"]) == Decimal("1597.0564")
+    assert Decimal(dcf_res["equity_value"]) == Decimal("1447.0564")
+    assert Decimal(dcf_res["intrinsic_value_per_share"]) == Decimal("72.3528")
+    assert Decimal(dcf_res["derived_metrics_json"]["cum_split_bonus_factor"]) == Decimal("0.5")
+    assert Decimal(dcf_res["derived_metrics_json"]["original_closing_diluted_shares"]) == Decimal(
+        "10.00"
+    )
+    assert Decimal(dcf_res["derived_metrics_json"]["closing_diluted_shares_aligned"]) == Decimal(
+        "20.00"
+    )
+
+    # Unverified split blocks per-share calculation
+    split_op.verification_status = "unverified"
+    db_session.commit()
+    dcf_blocked = client.post(
+        f"/api/v1/valuations/companies/{op_id}/calculate",
+        json={"method_id": "fcff_dcf", "valuation_date": "2026-06-01", "assumptions": dcf_assump},
+    ).json()
+    assert dcf_blocked["status"] == "blocked_by_quality"
+
+    # 2. Lender Residual Income with post-period 2-for-1 split
+    bank_id, bank_sec, b_src, b_ret, b_norm = _seed_issuer_security_and_provenance(
+        client, "RI Split Bank", sector="Banking", symbol="RISPL", isin="INE001A01008"
+    )
+    _add_period(
+        client,
+        bank_id,
+        b_src,
+        b_ret,
+        b_norm,
+        items=[
+            {
+                "statement_type": "balance_sheet",
+                "metric_key": "total_equity",
+                "original_label": "Equity",
+                "reported_value": "1000.00",
+                "unit": "crores",
+            },
+            {
+                "statement_type": "balance_sheet",
+                "metric_key": "closing_diluted_shares",
+                "original_label": "Shares",
+                "reported_value": "10.00",
+                "unit": "crores",
+            },
+            {
+                "statement_type": "balance_sheet",
+                "metric_key": "gross_npa",
+                "original_label": "GNPA",
+                "reported_value": "1.80",
+                "unit": "percentage",
+            },
+            {
+                "statement_type": "balance_sheet",
+                "metric_key": "net_npa",
+                "original_label": "NNPA",
+                "reported_value": "0.40",
+                "unit": "percentage",
+            },
+            {
+                "statement_type": "balance_sheet",
+                "metric_key": "capital_adequacy_ratio",
+                "original_label": "CRAR",
+                "reported_value": "17.20",
+                "unit": "percentage",
+            },
+        ],
+    )
+    db_session.add(
+        CorporateAction(
+            security_id=UUID(bank_sec),
+            exchange="NSE",
+            action_type="SPLIT",
+            ex_date=date(2026, 5, 10),
+            ratio_numerator=Decimal("2"),
+            ratio_denominator=Decimal("1"),
+            currency="INR",
+            unit="SHARES_RATIO",
+            verification_status="verified",
+            data_source_id=UUID(b_src),
+            retrieval_id=UUID(b_ret),
+            normalized_record_id=UUID(b_norm),
+        )
+    )
+    db_session.commit()
+    ri_res = client.post(
+        f"/api/v1/valuations/companies/{bank_id}/calculate",
+        json={
+            "method_id": "residual_income",
+            "valuation_date": "2026-06-01",
+            "assumptions": {
+                "cost_of_equity": "0.14",
+                "forecast_years": 3,
+                "forecast_roes": ["0.18", "0.18", "0.18"],
+                "payout_ratios": ["0.25", "0.25", "0.25"],
+                "terminal_persistence": "0.50",
+            },
+        },
+    ).json()
+    assert ri_res["status"] == "calculated"
+    assert Decimal(ri_res["equity_value"]) == Decimal("1131.9745")
+    assert Decimal(ri_res["intrinsic_value_per_share"]) == Decimal("56.5987")
+    assert Decimal(ri_res["derived_metrics_json"]["closing_diluted_shares_aligned"]) == Decimal(
+        "20.00"
+    )
+
+
+def test_t10_validation_completeness_and_non_blocking_warnings(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    company_id, sec_id, src, ret, norm = _seed_issuer_security_and_provenance(
+        client, "T10 Gate Co", sector="Manufacturing", symbol="T10GT", isin="INE001A01009"
+    )
+    period_id = _add_period(
+        client,
+        company_id,
+        src,
+        ret,
+        norm,
+        validate=False,
+        items=[
+            {
+                "statement_type": "income_statement",
+                "metric_key": "profit_after_tax",
+                "original_label": "PAT",
+                "reported_value": "100.00",
+                "unit": "crores",
+            },
+            {
+                "statement_type": "income_statement",
+                "metric_key": "weighted_average_diluted_shares",
+                "original_label": "Shares",
+                "reported_value": "10.00",
+                "unit": "crores",
+            },
+        ],
+    )
+    _add_price(db_session, sec_id, src, ret, norm, date(2026, 6, 1), "150.00")
+
+    # 1. No validation results -> insufficient_data
+    no_val = client.post(
+        f"/api/v1/valuations/companies/{company_id}/calculate",
+        json={"method_id": "pe", "valuation_date": "2026-06-01", "security_id": sec_id},
+    ).json()
+    assert no_val["status"] == "insufficient_data"
+    assert "quality.PRV_RETRIEVAL_STATUS" in no_val["missing_inputs_json"]
+    assert len(no_val["validation_refs_json"]["missing_required_rules"]) == 4
+
+    # 2. Partial required validation results -> insufficient_data
+    db_session.add(
+        ValidationResult(
+            entity_type="financial_period",
+            entity_id=UUID(period_id),
+            company_id=UUID(company_id),
+            financial_period_id=UUID(period_id),
+            rule_id="PRV_RETRIEVAL_STATUS",
+            rule_set_id="fin_quality.v1",
+            severity="info",
+            status="passed",
+            explanation="Retrieval ok.",
+        )
+    )
+    db_session.commit()
+    partial_val = client.post(
+        f"/api/v1/valuations/companies/{company_id}/calculate",
+        json={"method_id": "pe", "valuation_date": "2026-06-01", "security_id": sec_id},
+    ).json()
+    assert partial_val["status"] == "insufficient_data"
+    assert "PRV_RETRIEVAL_STATUS" not in partial_val["validation_refs_json"][
+        "missing_required_rules"
+    ]
+    assert "FIN_IS_TOTAL_INCOME" in partial_val["validation_refs_json"]["missing_required_rules"]
+
+    # 3. Run full T10 validation (all required rules evaluated) + add non-blocking warning
+    client.post(f"/api/v1/quality/financial-periods/{period_id}/validate")
+    db_session.add(
+        ValidationResult(
+            entity_type="financial_period",
+            entity_id=UUID(period_id),
+            company_id=UUID(company_id),
+            financial_period_id=UUID(period_id),
+            rule_id="STR_PERIOD_DURATION",
+            rule_set_id="fin_quality.v1",
+            severity="warning",
+            status="failed",
+            explanation="Non-standard fiscal calendar length.",
+        )
+    )
+    db_session.commit()
+
+    ok_warn = client.post(
+        f"/api/v1/valuations/companies/{company_id}/calculate",
+        json={"method_id": "pe", "valuation_date": "2026-06-01", "security_id": sec_id},
+    ).json()
+    assert ok_warn["status"] == "calculated"
+    assert Decimal(ok_warn["multiple_value"]) == Decimal("15.000000")
+    assert any("STR_PERIOD_DURATION" in w for w in ok_warn["warnings_json"])
+
+    # 4. Blocking rule failed -> blocked_by_quality
+    db_session.add(
+        ValidationResult(
+            entity_type="financial_period",
+            entity_id=UUID(period_id),
+            company_id=UUID(company_id),
+            financial_period_id=UUID(period_id),
+            rule_id="FIN_IS_TOTAL_INCOME",
+            rule_set_id="fin_quality.v1",
+            severity="error",
+            status="failed",
+            explanation="Total income mismatch.",
+        )
+    )
+    db_session.commit()
+    blocked = client.post(
+        f"/api/v1/valuations/companies/{company_id}/calculate",
+        json={"method_id": "pe", "valuation_date": "2026-06-01", "security_id": sec_id},
+    ).json()
+    assert blocked["status"] == "blocked_by_quality"
+
+
+def test_pe_zero_and_negative_diluted_shares_validation(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    for label, shares_val, isin in (
+        ("ZeroShares", "0.00", "INE001A01010"),
+        ("NegShares", "-5.00", "INE001A01011"),
+    ):
+        cid, sid, src, ret, norm = _seed_issuer_security_and_provenance(
+            client, label, sector="Manufacturing", symbol=label.upper(), isin=isin
+        )
+        _add_period(
+            client,
+            cid,
+            src,
+            ret,
+            norm,
+            items=[
+                {
+                    "statement_type": "income_statement",
+                    "metric_key": "profit_after_tax",
+                    "original_label": "PAT",
+                    "reported_value": "100.00",
+                    "unit": "crores",
+                },
+                {
+                    "statement_type": "income_statement",
+                    "metric_key": "weighted_average_diluted_shares",
+                    "original_label": "Shares",
+                    "reported_value": shares_val,
+                    "unit": "crores",
+                },
+            ],
+        )
+        _add_price(db_session, sid, src, ret, norm, date(2026, 6, 1), "100.00")
+        res = client.post(
+            f"/api/v1/valuations/companies/{cid}/calculate",
+            json={"method_id": "pe", "valuation_date": "2026-06-01", "security_id": sid},
+        ).json()
+        assert res["status"] == "not_calculable"

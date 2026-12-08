@@ -268,17 +268,26 @@ def _evaluate_t10_gates(
     db: Session,
     period: FinancialPeriod,
     method_id: str,
-) -> tuple[bool, list[str], dict[str, Any], list[str]]:
-    """Evaluate T10 validation results for a period and valuation method."""
+) -> tuple[str | None, list[str], dict[str, Any], list[str], str | None]:
+    """Evaluate T10 validation completeness and blocking rules for a period and method."""
     validations = list(
         db.scalars(
             select(ValidationResult).where(ValidationResult.financial_period_id == period.id)
         ).all()
     )
-    blockers = set(_METHOD_BLOCKERS[method_id])
+    required_rules = _METHOD_BLOCKERS[method_id]
+    blockers = set(required_rules)
+    evaluated_rule_ids = {val.rule_id for val in validations}
+    missing_rules = [r for r in required_rules if r not in evaluated_rule_ids]
+
     failed_blockers: list[str] = []
     warnings: list[str] = []
-    refs: dict[str, Any] = {"period_id": str(period.id), "rules": []}
+    refs: dict[str, Any] = {
+        "period_id": str(period.id),
+        "required_rules": list(required_rules),
+        "missing_required_rules": missing_rules,
+        "rules": [],
+    }
 
     for val in validations:
         refs["rules"].append(
@@ -297,7 +306,20 @@ def _evaluate_t10_gates(
     if period.published_at is None:
         warnings.append("unknown_publication_date")
 
-    return bool(failed_blockers), warnings, refs, failed_blockers
+    if failed_blockers:
+        return "blocked_by_quality", warnings, refs, [], "; ".join(failed_blockers)
+    if missing_rules:
+        return (
+            "insufficient_data",
+            warnings,
+            refs,
+            [f"quality.{r}" for r in missing_rules],
+            (
+                "Incomplete T10 validation coverage; missing required rules: "
+                f"{', '.join(missing_rules)}."
+            ),
+        )
+    return None, warnings, refs, [], None
 
 
 def _resolve_security(
@@ -362,6 +384,79 @@ def _compute_observed_session_proxy_gap(
     return gap
 
 
+def _resolve_t08_split_bonus_factor(
+    db: Session,
+    security: Security,
+    period_end: date,
+    as_of_date: date,
+) -> tuple[str, Decimal, str | None]:
+    """Compute cumulative T08 verified split/bonus price factor in (period_end, as_of_date]."""
+    actions = list(
+        db.scalars(
+            select(CorporateAction).where(
+                CorporateAction.security_id == security.id,
+                CorporateAction.action_type.in_(("SPLIT", "BONUS")),
+                CorporateAction.ex_date > period_end,
+                CorporateAction.ex_date <= as_of_date,
+            )
+        ).all()
+    )
+    cum_factor = _ONE
+    for act in actions:
+        if act.verification_status != "verified":
+            return (
+                "blocked_by_quality",
+                _ONE,
+                f"Unverified {act.action_type} corporate action on {act.ex_date} blocks alignment.",
+            )
+        if act.ratio_numerator is None or act.ratio_denominator is None:
+            return (
+                "blocked_by_quality",
+                _ONE,
+                f"Incomplete {act.action_type} ratio on {act.ex_date}.",
+            )
+        cum_factor *= act.ratio_denominator / act.ratio_numerator
+    return "ok", cum_factor, None
+
+
+def _resolve_aligned_closing_shares(
+    db: Session,
+    company_id: UUID,
+    security_id: UUID | None,
+    period: FinancialPeriod,
+    valuation_date: date,
+    raw_shares: Decimal | None,
+) -> tuple[str, UUID | None, Decimal | None, Decimal, list[str], list[str], str | None]:
+    """Align closing_diluted_shares to valuation_date using T08 split/bonus factors."""
+    security = _resolve_security(db, company_id, security_id)
+    if raw_shares is None or raw_shares <= _ZERO:
+        return (
+            "ok",
+            security.id if security else None,
+            None,
+            _ONE,
+            ["balance_sheet.closing_diluted_shares"],
+            ["missing_closing_diluted_shares"],
+            None,
+        )
+    if security is None:
+        return (
+            "ok",
+            None,
+            None,
+            _ONE,
+            ["security_id"],
+            ["unverified_share_basis_alignment"],
+            None,
+        )
+    ca_status, cum_factor, ca_err = _resolve_t08_split_bonus_factor(
+        db, security, period.period_end, valuation_date
+    )
+    if ca_status != "ok":
+        return ca_status, security.id, None, _ONE, [], [], ca_err
+    return "ok", security.id, raw_shares / cum_factor, cum_factor, [], [], None
+
+
 def _resolve_market_price_and_split_factor(
     db: Session,
     security: Security,
@@ -421,38 +516,11 @@ def _resolve_market_price_and_split_factor(
     if gap >= 3:
         warnings.append("stale_market_price")
 
-    # T08 verified splits/bonuses between period_end and price_date
-    actions = list(
-        db.scalars(
-            select(CorporateAction).where(
-                CorporateAction.security_id == security.id,
-                CorporateAction.action_type.in_(("SPLIT", "BONUS")),
-                CorporateAction.ex_date > period.period_end,
-                CorporateAction.ex_date <= obs.trading_date,
-            )
-        ).all()
+    ca_status, cum_factor, ca_err = _resolve_t08_split_bonus_factor(
+        db, security, period.period_end, obs.trading_date
     )
-    cum_factor = _ONE
-    for act in actions:
-        if act.verification_status != "verified":
-            return (
-                "blocked_by_quality",
-                obs,
-                _ONE,
-                gap,
-                warnings,
-                f"Unverified {act.action_type} corporate action on {act.ex_date} blocks alignment.",
-            )
-        if act.ratio_numerator is None or act.ratio_denominator is None:
-            return (
-                "blocked_by_quality",
-                obs,
-                _ONE,
-                gap,
-                warnings,
-                f"Incomplete {act.action_type} ratio on {act.ex_date}.",
-            )
-        cum_factor *= act.ratio_denominator / act.ratio_numerator
+    if ca_status != "ok":
+        return ca_status, obs, _ONE, gap, warnings, ca_err
 
     return "ok", obs, cum_factor, gap, warnings, None
 
@@ -638,6 +706,7 @@ def _run_fcff_dcf(
     *,
     db: Session,
     company_id: UUID,
+    security_id: UUID | None,
     template_assignment_id: UUID | None,
     template_id: str,
     template_revision: str,
@@ -680,16 +749,45 @@ def _run_fcff_dcf(
     rev_0 = _item_val(items, "income_statement", "revenue_from_operations")
     debt = _item_val(items, "balance_sheet", "total_debt")
     cash = _item_val(items, "balance_sheet", "cash_and_equivalents")
-    shares = _item_val(items, "balance_sheet", "closing_diluted_shares")
+    raw_shares = _item_val(items, "balance_sheet", "closing_diluted_shares")
     assert rev_0 is not None and debt is not None and cash is not None
     net_debt = debt - cash
+
+    sh_status, resolved_sec_id, shares_aligned, cum_factor, sh_missing, sh_warn, sh_err = (
+        _resolve_aligned_closing_shares(
+            db, company_id, security_id, period, valuation_date, raw_shares
+        )
+    )
+    if sh_status != "ok":
+        return _persist_run(
+            db,
+            company_id=company_id,
+            security_id=resolved_sec_id,
+            financial_period_id=period.id,
+            template_assignment_id=template_assignment_id,
+            template_id=template_id,
+            template_revision=template_revision,
+            suitability_tier=suitability_tier,
+            method_id="fcff_dcf",
+            valuation_date=valuation_date,
+            period_end=period.period_end,
+            published_at=period.published_at,
+            currency=period.currency,
+            status=sh_status,
+            assumptions=assump,
+            warnings=base_warnings,
+            limitations=limitations,
+            validation_refs=validation_refs,
+            explanation=sh_err,
+            created_by=created_by,
+        )
 
     reported_inputs = {
         "revenue_from_operations": str(rev_0),
         "ebit": str(_item_val(items, "income_statement", "ebit")),
         "total_debt": str(debt),
         "cash_and_equivalents": str(cash),
-        "closing_diluted_shares": str(shares) if shares is not None else None,
+        "closing_diluted_shares": str(raw_shares) if raw_shares is not None else None,
         "currency": period.currency,
     }
 
@@ -926,14 +1024,16 @@ def _run_fcff_dcf(
         pv_tv = tv_n / ((_ONE + case_wacc) ** exp_n)
         ev_val = pv_sum + pv_fcff_n + pv_tv
         eq_val = ev_val - net_debt
-        per_sh = (eq_val / shares) if (shares is not None and shares > _ZERO) else None
+        per_sh = (
+            (eq_val / shares_aligned)
+            if (shares_aligned is not None and shares_aligned > _ZERO)
+            else None
+        )
         return ev_val, eq_val, per_sh
 
     ev, eq, per_share = _evaluate_case(wacc, g_inf, b_n_resolved)
-    missing_out: list[str] = []
-    if shares is None or shares <= _ZERO:
-        missing_out.append("balance_sheet.closing_diluted_shares")
-        warnings.append("missing_closing_diluted_shares")
+    missing_out: list[str] = list(sh_missing)
+    warnings.extend(sh_warn)
     if ev < _ZERO:
         warnings.append("negative_enterprise_value")
     if eq < _ZERO:
@@ -1010,6 +1110,11 @@ def _run_fcff_dcf(
         "resolved_year_n_reinvestment_rate": str(b_n_resolved),
         "implied_terminal_roic": str(roic_resolved) if roic_resolved is not None else None,
         "discounting_convention": conv,
+        "cum_split_bonus_factor": str(cum_factor),
+        "original_closing_diluted_shares": str(raw_shares) if raw_shares is not None else None,
+        "closing_diluted_shares_aligned": (
+            str(shares_aligned) if shares_aligned is not None else None
+        ),
     }
     outputs = {
         "enterprise_value": str(_q_val(ev)),
@@ -1019,7 +1124,7 @@ def _run_fcff_dcf(
     return _persist_run(
         db,
         company_id=company_id,
-        security_id=None,
+        security_id=resolved_sec_id,
         financial_period_id=period.id,
         template_assignment_id=template_assignment_id,
         template_id=template_id,
@@ -1057,6 +1162,7 @@ def _run_residual_income(
     *,
     db: Session,
     company_id: UUID,
+    security_id: UUID | None,
     template_assignment_id: UUID | None,
     template_id: str,
     template_revision: str,
@@ -1098,10 +1204,39 @@ def _run_residual_income(
         )
 
     assert b_0 is not None
-    shares = _item_val(items, "balance_sheet", "closing_diluted_shares")
+    raw_shares = _item_val(items, "balance_sheet", "closing_diluted_shares")
+    sh_status, resolved_sec_id, shares_aligned, cum_factor, sh_missing, sh_warn, sh_err = (
+        _resolve_aligned_closing_shares(
+            db, company_id, security_id, period, valuation_date, raw_shares
+        )
+    )
+    if sh_status != "ok":
+        return _persist_run(
+            db,
+            company_id=company_id,
+            security_id=resolved_sec_id,
+            financial_period_id=period.id,
+            template_assignment_id=template_assignment_id,
+            template_id=template_id,
+            template_revision=template_revision,
+            suitability_tier=suitability_tier,
+            method_id="residual_income",
+            valuation_date=valuation_date,
+            period_end=period.period_end,
+            published_at=period.published_at,
+            currency=period.currency,
+            status=sh_status,
+            assumptions=assump,
+            warnings=base_warnings,
+            limitations=limitations,
+            validation_refs=validation_refs,
+            explanation=sh_err,
+            created_by=created_by,
+        )
+
     reported_inputs = {
         "total_equity": str(b_0),
-        "closing_diluted_shares": str(shares) if shares is not None else None,
+        "closing_diluted_shares": str(raw_shares) if raw_shares is not None else None,
         "currency": period.currency,
     }
 
@@ -1195,20 +1330,21 @@ def _run_residual_income(
     tv_n = (last_ri * omega) / (_ONE + r_e - omega)
     pv_tv = tv_n / ((_ONE + r_e) ** n_years)
     eq_val = b_0 + pv_ri_sum + pv_tv
-    per_share = (eq_val / shares) if (shares is not None and shares > _ZERO) else None
+    per_share = (
+        (eq_val / shares_aligned)
+        if (shares_aligned is not None and shares_aligned > _ZERO)
+        else None
+    )
 
-    warnings = list(base_warnings)
-    missing_out: list[str] = []
-    if shares is None or shares <= _ZERO:
-        missing_out.append("balance_sheet.closing_diluted_shares")
-        warnings.append("missing_closing_diluted_shares")
+    warnings = [*base_warnings, *sh_warn]
+    missing_out: list[str] = list(sh_missing)
     if eq_val < _ZERO:
         warnings.append("negative_equity_value")
 
     return _persist_run(
         db,
         company_id=company_id,
-        security_id=None,
+        security_id=resolved_sec_id,
         financial_period_id=period.id,
         template_assignment_id=template_assignment_id,
         template_id=template_id,
@@ -1226,6 +1362,13 @@ def _run_residual_income(
         derived_metrics={
             "pv_residual_income_sum": str(_q_val(pv_ri_sum)),
             "pv_tv": str(_q_val(pv_tv)),
+            "cum_split_bonus_factor": str(cum_factor),
+            "original_closing_diluted_shares": (
+                str(raw_shares) if raw_shares is not None else None
+            ),
+            "closing_diluted_shares_aligned": (
+                str(shares_aligned) if shares_aligned is not None else None
+            ),
         },
         assumptions=assump,
         outputs={
@@ -1302,10 +1445,10 @@ def calculate_valuation(
             created_by=payload.created_by,
         )
 
-    blocked, base_warnings, validation_refs, blocker_msgs = _evaluate_t10_gates(
+    t10_status, base_warnings, validation_refs, t10_missing, t10_err = _evaluate_t10_gates(
         db, period, payload.method_id
     )
-    if blocked:
+    if t10_status is not None:
         return _persist_run(
             db,
             company_id=company_id,
@@ -1320,12 +1463,13 @@ def calculate_valuation(
             period_end=period.period_end,
             published_at=period.published_at,
             currency=period.currency,
-            status="blocked_by_quality",
+            status=t10_status,
             assumptions=payload.assumptions,
+            missing_inputs=t10_missing,
             warnings=base_warnings,
             limitations=limitations,
             validation_refs=validation_refs,
-            explanation="; ".join(blocker_msgs),
+            explanation=t10_err,
             created_by=payload.created_by,
         )
 
@@ -1341,6 +1485,7 @@ def calculate_valuation(
             validation_refs,
             db=db,
             company_id=company_id,
+            security_id=payload.security_id,
             template_assignment_id=assignment_id,
             template_id=defn.template_id,
             template_revision=defn.revision,
@@ -1359,6 +1504,7 @@ def calculate_valuation(
             validation_refs,
             db=db,
             company_id=company_id,
+            security_id=payload.security_id,
             template_assignment_id=assignment_id,
             template_id=defn.template_id,
             template_revision=defn.revision,
@@ -1438,7 +1584,7 @@ def calculate_valuation(
             missing_pe.append("income_statement.profit_after_tax")
         if wa_shares is None:
             missing_pe.append("income_statement.weighted_average_diluted_shares")
-        if missing_pe or wa_shares == _ZERO:
+        if missing_pe or (wa_shares is not None and wa_shares <= _ZERO):
             return _persist_run(
                 db,
                 company_id=company_id,
@@ -1461,7 +1607,11 @@ def calculate_valuation(
                 warnings=warnings,
                 limitations=limitations,
                 validation_refs=validation_refs,
-                explanation="Missing P/E inputs or zero diluted shares.",
+                explanation=(
+                    "Missing P/E inputs."
+                    if missing_pe
+                    else "weighted_average_diluted_shares <= 0; P/E is not calculable."
+                ),
                 created_by=payload.created_by,
             )
 

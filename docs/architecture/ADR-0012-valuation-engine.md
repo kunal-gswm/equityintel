@@ -298,3 +298,11 @@ Base inputs: $R_0 = 1000.00\text{ cr}$, $g_{1..3} = 10\%$, $m_{1..3} = 20\%$, $\
 ## 12. Scope Boundary & Deferred Data Dependencies
 
 - **Exchange holiday calendar**: T15a retains the observed-session proxy (`holiday_calendar_applied: false`) and preserves that limitation in `limitations_json`; an official NSE/BSE holiday calendar is deferred to a separate data task.
+
+---
+
+## Post-Implementation Correctness Remediation
+
+1. **Corporate-Action Share Alignment for DCF & Residual Income**: Reused T08 verified `SPLIT`/`BONUS` alignment (`_resolve_t08_split_bonus_factor` via `_resolve_aligned_closing_shares`) for `fcff_dcf` and `residual_income`, adjusting only the per-share denominator while preserving total `enterprise_value` and `equity_value` and recording `cum_split_bonus_factor`, `original_closing_diluted_shares`, and `closing_diluted_shares_aligned` in `derived_metrics_json`. Unverified actions block per-share valuation (`blocked_by_quality`).
+2. **T10 Validation Completeness**: `_evaluate_t10_gates` now verifies that every required method-specific T10 rule (`PRV_RETRIEVAL_STATUS`, `PRV_LICENSING_STATUS`, and statement-domain `FIN_*` rules) has an evaluated `ValidationResult` row for the selected `FinancialPeriod`, returning `insufficient_data` with `missing_inputs_json` when validation coverage is missing or partial, while preserving `blocked_by_quality` for failed blocking rules and `warnings_json` for non-blocking warnings.
+3. **P/E Diluted Share Validation**: `pe` now rejects `weighted_average_diluted_shares <= 0` (both zero and negative) as `not_calculable`, while missing shares return `insufficient_data`.
