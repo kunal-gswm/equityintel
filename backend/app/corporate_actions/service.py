@@ -1,7 +1,7 @@
 """Deterministic corporate-action registration and adjusted-price calculation."""
 
 import json
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from uuid import UUID
 
@@ -54,6 +54,7 @@ def register_corporate_action(
             published_at=payload.published_at,
             retrieval_status="succeeded",
             source_reference=payload.source_reference,
+            metadata_json={"operation": "corporate_action_registration"},
             raw_payload=RawPayloadCreate(content_type="application/json", raw_content=raw_text),
         ),
         commit=False,
@@ -180,6 +181,11 @@ def compute_action_factors(
             raise ValidationDomainError(
                 f"RIGHTS on {action.ex_date} requires a prior unadjusted close price"
             )
+        if action.offer_price >= prior_close:
+            raise ValidationDomainError(
+                f"RIGHTS offer_price ({action.offer_price}) >= prior close ({prior_close}); "
+                "at-the-money or out-of-the-money rights cannot be auto-adjusted"
+            )
         total_shares = action.ratio_denominator + action.ratio_numerator
         terp = (
             action.ratio_denominator * prior_close + action.ratio_numerator * action.offer_price
@@ -231,6 +237,13 @@ def apply_corporate_actions(
     if payload.target_policy == "total_return_adjusted":
         applicable_types.add("DIVIDEND")
 
+    series_currency = unadjusted_bars[0].currency
+    split_bonus_ex_dates = {
+        a.ex_date
+        for a in all_actions
+        if a.verification_status == "verified" and a.action_type in ("SPLIT", "BONUS")
+    }
+
     action_factors: list[tuple[CorporateAction, Decimal, Decimal]] = []
     for action in all_actions:
         if action.verification_status == "unverified":
@@ -245,6 +258,20 @@ def apply_corporate_actions(
                 f"verified 'OTHER' corporate action on {action.ex_date} cannot be auto-adjusted"
             )
         if action.action_type not in applicable_types:
+            continue
+
+        if action.action_type in ("DIVIDEND", "RIGHTS"):
+            if action.currency.upper() != series_currency.upper():
+                raise ValidationDomainError(
+                    f"{action.action_type} currency ({action.currency}) does not match "
+                    f"price-series currency ({series_currency})"
+                )
+
+        if action.action_type == "DIVIDEND" and action.ex_date in split_bonus_ex_dates:
+            warnings.append(
+                f"ambiguous same-day DIVIDEND and SPLIT/BONUS on {action.ex_date} without "
+                "explicit share basis; dividend adjustment skipped"
+            )
             continue
 
         prior_bars = [b for b in unadjusted_bars if b.trading_date < action.ex_date]
@@ -324,6 +351,10 @@ def apply_corporate_actions(
             data_source_id=source.id,
             security_id=security.id,
             retrieval_status="succeeded",
+            metadata_json={
+                "derived_operation": "corporate_action_adjustment",
+                "target_policy": payload.target_policy,
+            },
             raw_payload=RawPayloadCreate(
                 content_type="application/json",
                 raw_content=json.dumps(
@@ -384,7 +415,7 @@ def apply_corporate_actions(
             currency=raw_bar.currency,
             price_unit=raw_bar.price_unit,
             adjustment_policy=payload.target_policy,
-            retrieved_at=datetime.now(raw_bar.retrieved_at.tzinfo),
+            retrieved_at=datetime.now(UTC),
         )
         db.add(adj_obs)
         db.flush()

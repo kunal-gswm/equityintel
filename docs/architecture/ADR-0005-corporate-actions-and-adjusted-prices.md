@@ -20,18 +20,22 @@ Unadjusted daily OHLCV bars (`adjustment_policy = 'unadjusted'`) show artificial
    - Applied only under `adjustment_policy = 'total_return_adjusted'`.
    - Price factor for `trading_date < ex_date`: $f_{\text{price}} = (P_{t-1} - D_{\text{cash}}) / P_{t-1}$, where $P_{t-1}$ is the last unadjusted close strictly before `ex_date`.
    - Volume factor: $f_{\text{vol}} = 1$ (cash dividends do not alter share count).
+   - **Assumptions & limitations**: Assumes gross pre-tax dividend reinvestment at $P_{t-1}$ without distinguishing ordinary vs. special dividends or withholding tax; the resulting series is **not** an after-tax investor return.
 4. **`RIGHTS`**: `ratio_numerator` = rights shares ($R$), `ratio_denominator` = held shares ($H$), `offer_price` = subscription price ($P_{\text{sub}}$).
    - Theoretical Ex-Rights Price: $\text{TERP} = (H \cdot P_{t-1} + R \cdot P_{\text{sub}}) / (H + R)$.
    - Price factor for `trading_date < ex_date`: $f_{\text{price}} = \text{TERP} / P_{t-1}$.
    - Volume factor: $f_{\text{vol}} = 1$ (historical traded volume is not scaled for rights subscriptions).
+   - **Guardrail**: At-the-money and out-of-the-money rights (`offer_price >= prior_close`) are rejected rather than producing an upward adjustment factor (`>= 1.0`).
 5. **`OTHER`**: Stored for audit completeness; excluded from automatic adjustment and flagged if encountered.
 
 ## Adjustment Rules and Precision
 
 - **Ex-date boundary**: Adjustments apply strictly to `trading_date < ex_date`. Observations on or after `ex_date` receive factor `1` for that action.
-- **Multiple / overlapping actions**: Cumulative factors for date $t$ are the product of all applicable `verified` actions with `ex_date > t`. Full `Decimal` precision is preserved across intermediate products and rounded (`ROUND_HALF_UP`) to `0.0001` (`NUMERIC(18, 4)`) only when persisting adjusted prices, and `ROUND_HALF_UP` to integer for adjusted volume.
+- **Currency consistency**: Cash-denominated actions (`DIVIDEND`, `RIGHTS`) must match the unadjusted price-series currency; mismatches are rejected without implicit FX conversion.
+- **Same-day corporate actions**: When a `DIVIDEND` shares an `ex_date` with a `SPLIT` or `BONUS` without an explicit pre/post-split share basis, the `SPLIT`/`BONUS` is applied and the ambiguous `DIVIDEND` is skipped with a warning.
+- **Multiple / overlapping actions**: Cumulative factors for date $t$ are the product of all applicable `verified` actions with `ex_date > t` in full `Decimal` precision, rounded (`ROUND_HALF_UP`) to `0.0001` (`NUMERIC(18, 4)`) only when persisting adjusted prices, and `ROUND_HALF_UP` to integer for adjusted volume.
 - **No double-adjustment**: Adjusted series are always derived from `adjustment_policy = 'unadjusted'` `market_observations`, never from previously adjusted rows.
-- **Unverified / incomplete actions**: `unverified` actions are never applied automatically and are surfaced as warnings. Incomplete actions (missing ratios, cash amounts, or prior-close $P_{t-1}$ for dividends/rights) raise a validation error rather than guessing.
+- **UTC & provenance separation**: Adjusted observations record `retrieved_at` in UTC, and derived adjustment `SourceRetrieval` records are tagged with `metadata_json.derived_operation = "corporate_action_adjustment"` so `/api/v1/market-data/ingestion-status` reports external provider ingestions only.
 
 ## Data Model and Provenance
 

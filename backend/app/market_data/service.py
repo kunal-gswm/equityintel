@@ -304,6 +304,12 @@ def list_ingestion_status(
     now_ref = as_of or datetime.now(UTC)
     items: list[IngestionStatusItem] = []
     for ret in retrievals:
+        meta = ret.metadata_json or {}
+        if (
+            meta.get("derived_operation")
+            or meta.get("operation") == "corporate_action_registration"
+        ):
+            continue
         is_stale, freshness_status = provenance_service.evaluate_freshness(
             ret, ret.data_source, as_of=now_ref
         )
