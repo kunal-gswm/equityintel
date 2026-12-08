@@ -15,7 +15,8 @@ The authoritative task list and acceptance criteria live in [`EQUITYINTEL_Projec
 | Fundamental and technical analysis | T12 | Financial growth and trend analytics (`growth.v1`) | Verified |
 | Fundamental and technical analysis | T13 | Technical indicators engine (`technicals.v1`) | Verified |
 | Valuation and risk | T14 | Sector templates and valuation suitability (`sector_templates.v1`) | Verified |
-| Valuation and risk | T15–T16 | Sector-aware valuation models and risk analysis | Not started |
+| Valuation and risk | T15 | Valuation engine Stage 1 (`valuation.v1`: P/E, P/B, FCFF DCF, Residual Income) | Verified |
+| Valuation and risk | T16 | Risk analysis | Not started |
 | Investor frameworks | T17 | Principles-based framework checklists | Not started |
 | Research report | T18–T20 | Structured non-AI report, PDF export, connected dashboard | Not started |
 | Hardening | T21–T24 | Reproducibility, pilot validation, operational hardening, final docs | Not started |

@@ -14,6 +14,7 @@ from app.ratios.router import router as ratios_router
 from app.sector_templates.router import router as sector_templates_router
 from app.securities.router import router as securities_router
 from app.technicals.router import router as technicals_router
+from app.valuations.router import router as valuations_router
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -55,6 +56,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(growth_router)
     application.include_router(technicals_router)
     application.include_router(sector_templates_router)
+    application.include_router(valuations_router)
 
     return application
 

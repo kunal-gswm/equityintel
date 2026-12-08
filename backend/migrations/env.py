@@ -17,6 +17,7 @@ from app.ratios import models as _ratios_models  # noqa: F401
 from app.sector_templates import models as _sector_templates_models  # noqa: F401
 from app.securities import models as _securities_models  # noqa: F401
 from app.technicals import models as _technicals_models  # noqa: F401
+from app.valuations import models as _valuations_models  # noqa: F401
 
 config = context.config
 
