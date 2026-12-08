@@ -6,15 +6,16 @@ EQUITYINTEL is an equity research platform for Indian securities listed on NSE a
 
 This repository contains the initial application foundation:
 
-- **Backend (`backend/`)**: FastAPI application with validated environment configuration, `GET /api/v1/health`, SQLAlchemy + Alembic schema migrations, the NSE/BSE company and security master (`/api/v1/securities`), and the source registry and provenance layer (`/api/v1/provenance`).
+- **Backend (`backend/`)**: FastAPI application with validated environment configuration, `GET /api/v1/health`, SQLAlchemy + Alembic schema migrations, the NSE/BSE company and security master (`/api/v1/securities`), the source registry and provenance layer (`/api/v1/provenance`), and historical daily OHLCV ingestion and queries (`/api/v1/market-data`).
 - **Frontend (`frontend/`)**: Next.js TypeScript workspace shell with a grey and violet design-token system and live backend health status check.
-- **Documentation (`docs/`)**: Architecture decision records ([ADR-0001](docs/architecture/ADR-0001-initial-foundation.md), [ADR-0002](docs/architecture/ADR-0002-company-security-master.md), [ADR-0003](docs/architecture/ADR-0003-source-registry-and-provenance.md)) and task index ([docs/tasks/INDEX.md](docs/tasks/INDEX.md)).
+- **Documentation (`docs/`)**: Architecture decision records ([ADR-0001](docs/architecture/ADR-0001-initial-foundation.md), [ADR-0002](docs/architecture/ADR-0002-company-security-master.md), [ADR-0003](docs/architecture/ADR-0003-source-registry-and-provenance.md), [ADR-0004](docs/architecture/ADR-0004-historical-market-data-ingestion.md)) and task index ([docs/tasks/INDEX.md](docs/tasks/INDEX.md)).
 
 ### Not Implemented
 
 The following capabilities are scheduled in later tasks and are not present in this build:
 
-- Market-data and financial-statement ingestion adapters
+- Corporate actions and adjusted-price series
+- Financial-statement ingestion adapters
 - Data-quality checks and normalization
 - Fundamental, technical, valuation, risk, and investor-framework engines
 - Deterministic report generation and PDF export
