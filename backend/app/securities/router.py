@@ -1,0 +1,88 @@
+"""API routes for company and security master operations."""
+
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy.orm import Session
+
+from app.db import get_db
+from app.securities import service
+from app.securities.schemas import (
+    CompanyCreate,
+    CompanyRead,
+    SecurityCreate,
+    SecurityDetailRead,
+    SecurityRead,
+    SecuritySearchResponse,
+    SymbolChangeCreate,
+)
+
+router = APIRouter(prefix="/api/v1/securities", tags=["securities"])
+
+DbSession = Annotated[Session, Depends(get_db)]
+
+
+def _raise_http(exc: service.DomainError) -> None:
+    if isinstance(exc, service.NotFoundError):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    if isinstance(exc, service.ConflictError):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    if isinstance(exc, service.ValidationDomainError):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
+        ) from exc
+    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.get("/search", response_model=SecuritySearchResponse)
+def search_securities(
+    db: DbSession,
+    q: Annotated[str, Query(min_length=1, max_length=120)],
+) -> SecuritySearchResponse:
+    """Search securities by company name, symbol, BSE code, or ISIN."""
+    return service.search_securities(db, q)
+
+
+@router.post("/companies", response_model=CompanyRead, status_code=status.HTTP_201_CREATED)
+def create_company(payload: CompanyCreate, db: DbSession) -> CompanyRead:
+    """Register a corporate issuer."""
+    try:
+        company = service.create_company(db, payload)
+    except service.DomainError as exc:
+        _raise_http(exc)
+    return CompanyRead.model_validate(company)
+
+
+@router.post("", response_model=SecurityRead, status_code=status.HTTP_201_CREATED)
+def create_security(payload: SecurityCreate, db: DbSession) -> SecurityRead:
+    """Register an NSE or BSE listed security for an existing company."""
+    try:
+        security = service.create_security(db, payload)
+    except service.DomainError as exc:
+        _raise_http(exc)
+    return SecurityRead.model_validate(security)
+
+
+@router.get("/{security_id}", response_model=SecurityDetailRead)
+def get_security(security_id: UUID, db: DbSession) -> SecurityDetailRead:
+    """Return security metadata, issuer details, and symbol change history."""
+    try:
+        security = service.get_security_detail(db, security_id)
+    except service.DomainError as exc:
+        _raise_http(exc)
+    return SecurityDetailRead.model_validate(security)
+
+
+@router.post("/{security_id}/symbol-changes", response_model=SecurityDetailRead)
+def add_symbol_change(
+    security_id: UUID,
+    payload: SymbolChangeCreate,
+    db: DbSession,
+) -> SecurityDetailRead:
+    """Record a symbol change and update the security's current trading symbol."""
+    try:
+        security = service.record_symbol_change(db, security_id, payload)
+    except service.DomainError as exc:
+        _raise_http(exc)
+    return SecurityDetailRead.model_validate(security)

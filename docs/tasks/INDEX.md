@@ -4,8 +4,9 @@ The authoritative task list and acceptance criteria live in [`EQUITYINTEL_Projec
 
 | Group | Tasks | Scope | Status |
 | :--- | :--- | :--- | :--- |
-| Foundation | T00–T04 | Repo inspection, structure, FastAPI shell, Next.js shell, smoke checks | In progress |
-| Security identity and data | T05–T10 | NSE/BSE security master, data sources, market/financial ingestion, normalization, QA | Not started |
+| Foundation | T00–T04 | Repo inspection, structure, FastAPI shell, Next.js shell, smoke checks | Verified |
+| Security identity and data | T05 | Company and security master (NSE/BSE, ISIN, symbol history, search) | Verified |
+| Security identity and data | T06–T10 | Source provenance, market/financial ingestion, normalization, QA | Not started |
 | Fundamental and technical analysis | T11–T13 | Deterministic fundamental metrics and technical indicators | Not started |
 | Valuation and risk | T14–T16 | Sector-aware valuation models and risk analysis | Not started |
 | Investor frameworks | T17 | Principles-based framework checklists | Not started |

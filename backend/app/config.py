@@ -21,13 +21,14 @@ class Settings(BaseSettings):
     host: str = "127.0.0.1"
     port: int = Field(default=8000, ge=1, le=65535)
     cors_origins: str = "http://localhost:3000"
+    database_url: str = "sqlite:///./equityintel.db"
 
-    @field_validator("host")
+    @field_validator("host", "database_url")
     @classmethod
-    def validate_host(cls, value: str) -> str:
+    def validate_non_empty(cls, value: str) -> str:
         cleaned = value.strip()
         if not cleaned:
-            raise ValueError("host must not be empty")
+            raise ValueError("value must not be empty")
         return cleaned
 
     def parsed_cors_origins(self) -> list[str]:

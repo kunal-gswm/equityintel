@@ -4,6 +4,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import Settings, get_settings
+from app.securities.router import router as securities_router
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -22,7 +23,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             CORSMiddleware,
             allow_origins=origins,
             allow_credentials=False,
-            allow_methods=["GET"],
+            allow_methods=["GET", "POST"],
             allow_headers=["*"],
         )
 
@@ -34,6 +35,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "service": "equityintel-api",
             "environment": resolved_settings.env,
         }
+
+    application.include_router(securities_router)
 
     return application
 
