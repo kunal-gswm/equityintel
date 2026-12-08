@@ -54,4 +54,5 @@ Security master records are designed to align with official exchange directories
 
 ## Persistence Strategy
 
-- SQLAlchemy 2.0 ORM models + Alembic migrations support PostgreSQL (`postgresql+psycopg://...`) via `EQUITYINTEL_DATABASE_URL` and local SQLite (`sqlite:///...`) with `PRAGMA foreign_keys=ON` for zero-dependency local development and automated testing.
+- SQLAlchemy 2.0 ORM models + Alembic migrations preserve PostgreSQL compatibility (`postgresql+psycopg://...`) via `EQUITYINTEL_DATABASE_URL`, while all local development and automated verification currently run against local SQLite (`sqlite:///...`) with `PRAGMA foreign_keys=ON`.
+- Live PostgreSQL runtime verification is explicitly deferred.

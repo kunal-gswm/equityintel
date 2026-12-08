@@ -51,7 +51,7 @@ equityintel/
 
 ## Setup and Running Locally
 
-Copy `.env.example` to `.env` if you need custom local values. Default settings work for local development without a `.env` file.
+Copy `.env.example` to `.env` if you need custom local values. Default settings use local SQLite (`sqlite:///./equityintel.db`) and work without a `.env` file. PostgreSQL-compatible SQLAlchemy models and Alembic migrations are preserved, while live PostgreSQL runtime verification is deferred.
 
 ### Backend
 
