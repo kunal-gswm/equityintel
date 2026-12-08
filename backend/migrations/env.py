@@ -11,6 +11,7 @@ from app.db import Base
 from app.financials import models as _financials_models  # noqa: F401
 from app.market_data import models as _market_data_models  # noqa: F401
 from app.provenance import models as _provenance_models  # noqa: F401
+from app.quality import models as _quality_models  # noqa: F401
 from app.securities import models as _securities_models  # noqa: F401
 
 config = context.config
