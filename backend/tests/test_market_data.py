@@ -18,6 +18,7 @@ from app.market_data.adapter import NseBhavcopyAdapter, ProviderFetchError
 from app.market_data.models import MarketObservation
 from app.market_data.schemas import MarketDataIngestRequest
 from app.market_data.service import UpstreamProviderError, ingest_daily_ohlcv
+from app.provenance.models import NormalizedRecord, RawPayload, SourceRetrieval
 
 
 @pytest.fixture()
@@ -138,8 +139,9 @@ def test_valid_ohlcv_ingestion_provenance_and_idempotency(client: TestClient) ->
     assert q_data["currency"] == "INR"
     assert q_data["price_unit"] == "INR_PER_SHARE"
     assert q_data["adjustment_policy"] == "unadjusted"
+    assert q_data["holiday_calendar_applied"] is False
     assert q_data["observed_sessions"] == 3
-    assert q_data["missing_weekday_sessions"] == ["2026-12-03"]
+    assert q_data["unobserved_weekdays"] == ["2026-12-03"]
     assert [b["trading_date"] for b in q_data["bars"]] == [
         "2026-12-01",
         "2026-12-02",
@@ -272,19 +274,40 @@ def test_provider_failure_and_stale_data_visibility(
     assert status_items[0]["freshness_status"] == "failed"
     assert "503" in status_items[0]["error_detail"]
 
-    # Stale publication timestamp is flagged
-    stale_pub = (datetime.now(UTC) - timedelta(hours=72)).isoformat()
-    stale_resp = client.post(
+    # Historical backfill retrieved now is NOT falsely marked stale
+    historical_pub = (datetime.now(UTC) - timedelta(hours=72)).isoformat()
+    backfill_resp = client.post(
         "/api/v1/market-data/ingest",
         json={
             "security_id": security_id,
             "data_source_id": source_id,
             "start_date": "2026-12-01",
             "end_date": "2026-12-01",
-            "published_at": stale_pub,
+            "published_at": historical_pub,
             "raw_csv": (
                 "SYMBOL,SERIES,OPEN,HIGH,LOW,CLOSE,TOTTRDQTY,TIMESTAMP\n"
                 "RELIANCE,EQ,1250.00,1260.00,1245.00,1255.00,10000,2026-12-01\n"
+            ),
+        },
+    )
+    assert backfill_resp.status_code == 201
+    assert backfill_resp.json()["is_stale"] is False
+    assert backfill_resp.json()["freshness_status"] == "fresh"
+
+    # Genuinely delayed retrieval (retrieved_at > expected_freshness_hours ago) IS marked stale
+    stale_retrieved = (datetime.now(UTC) - timedelta(hours=36)).isoformat()
+    stale_resp = client.post(
+        "/api/v1/market-data/ingest",
+        json={
+            "security_id": security_id,
+            "data_source_id": source_id,
+            "start_date": "2026-12-02",
+            "end_date": "2026-12-02",
+            "retrieved_at": stale_retrieved,
+            "published_at": historical_pub,
+            "raw_csv": (
+                "SYMBOL,SERIES,OPEN,HIGH,LOW,CLOSE,TOTTRDQTY,TIMESTAMP\n"
+                "RELIANCE,EQ,1255.00,1265.00,1250.00,1260.00,12000,2026-12-02\n"
             ),
         },
     )
@@ -341,3 +364,186 @@ def test_invalid_date_range_and_db_constraints(client: TestClient, db_session: S
     with pytest.raises(IntegrityError):
         db_session.commit()
     db_session.rollback()
+
+
+def test_query_ohlcv_filters_by_adjustment_policy_and_data_source(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    security_id, source1_id = _seed_security_and_source(client)
+    source2_id = client.post(
+        "/api/v1/provenance/sources",
+        json={
+            "provider_name": "Secondary EOD Source",
+            "source_type": "MARKET_DATA",
+            "licensing_status": "restricted",
+        },
+    ).json()["id"]
+
+    csv1 = (
+        "SYMBOL,SERIES,OPEN,HIGH,LOW,CLOSE,TOTTRDQTY,TIMESTAMP\n"
+        "RELIANCE,EQ,1250.00,1260.00,1245.00,1255.00,10000,2026-12-01\n"
+    )
+    csv2 = (
+        "SYMBOL,SERIES,OPEN,HIGH,LOW,CLOSE,TOTTRDQTY,TIMESTAMP\n"
+        "RELIANCE,EQ,1251.00,1261.00,1246.00,1256.00,10005,2026-12-01\n"
+    )
+    ing1 = client.post(
+        "/api/v1/market-data/ingest",
+        json={
+            "security_id": security_id,
+            "data_source_id": source1_id,
+            "start_date": "2026-12-01",
+            "end_date": "2026-12-01",
+            "raw_csv": csv1,
+        },
+    ).json()
+    client.post(
+        "/api/v1/market-data/ingest",
+        json={
+            "security_id": security_id,
+            "data_source_id": source2_id,
+            "start_date": "2026-12-01",
+            "end_date": "2026-12-01",
+            "raw_csv": csv2,
+        },
+    )
+
+    # Insert a split_bonus_adjusted bar for the same date/source
+    db_session.add(
+        MarketObservation(
+            security_id=UUID(security_id),
+            data_source_id=UUID(source1_id),
+            retrieval_id=UUID(ing1["retrieval_id"]),
+            normalized_record_id=UUID(ing1["normalized_record_id"]),
+            trading_date=date(2026, 12, 1),
+            open=Decimal("625.0000"),
+            high=Decimal("630.0000"),
+            low=Decimal("622.5000"),
+            close=Decimal("627.5000"),
+            volume=20000,
+            adjustment_policy="split_bonus_adjusted",
+            retrieved_at=datetime.now(UTC),
+        )
+    )
+    db_session.commit()
+
+    # Default query returns unadjusted only and counts unique trading dates
+    default_q = client.get(
+        "/api/v1/market-data/ohlcv",
+        params={
+            "security_id": security_id,
+            "start_date": "2026-12-01",
+            "end_date": "2026-12-01",
+        },
+    ).json()
+    assert default_q["adjustment_policy"] == "unadjusted"
+    assert default_q["observed_sessions"] == 1
+    assert len(default_q["bars"]) == 2
+    assert all(b["adjustment_policy"] == "unadjusted" for b in default_q["bars"])
+
+    # Filter by specific data_source_id
+    src1_q = client.get(
+        "/api/v1/market-data/ohlcv",
+        params={
+            "security_id": security_id,
+            "data_source_id": source1_id,
+            "start_date": "2026-12-01",
+            "end_date": "2026-12-01",
+        },
+    ).json()
+    assert src1_q["data_source_id"] == source1_id
+    assert len(src1_q["bars"]) == 1
+    assert Decimal(src1_q["bars"][0]["close"]) == Decimal("1255.0000")
+
+    # Filter by split_bonus_adjusted
+    adj_q = client.get(
+        "/api/v1/market-data/ohlcv",
+        params={
+            "security_id": security_id,
+            "adjustment_policy": "split_bonus_adjusted",
+            "start_date": "2026-12-01",
+            "end_date": "2026-12-01",
+        },
+    ).json()
+    assert adj_q["adjustment_policy"] == "split_bonus_adjusted"
+    assert len(adj_q["bars"]) == 1
+    assert Decimal(adj_q["bars"][0]["close"]) == Decimal("627.5000")
+
+
+def test_atomic_rollback_when_observation_commit_fails(
+    client: TestClient,
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    security_id, source_id = _seed_security_and_source(client)
+
+    def _fail_commit() -> None:
+        raise IntegrityError("simulated constraint failure", params=None, orig=Exception("boom"))
+
+    monkeypatch.setattr(db_session, "commit", _fail_commit)
+
+    resp = client.post(
+        "/api/v1/market-data/ingest",
+        json={
+            "security_id": security_id,
+            "data_source_id": source_id,
+            "start_date": "2026-12-01",
+            "end_date": "2026-12-01",
+            "raw_csv": (
+                "SYMBOL,SERIES,OPEN,HIGH,LOW,CLOSE,TOTTRDQTY,TIMESTAMP\n"
+                "RELIANCE,EQ,1250.00,1260.00,1245.00,1255.00,10000,2026-12-01\n"
+            ),
+        },
+    )
+    assert resp.status_code == 409
+
+    # No misleading 'succeeded' retrieval, raw payload, normalized record, or bar left behind
+    assert db_session.query(SourceRetrieval).count() == 0
+    assert db_session.query(RawPayload).count() == 0
+    assert db_session.query(NormalizedRecord).count() == 0
+    assert db_session.query(MarketObservation).count() == 0
+
+
+def test_ingestion_status_excludes_non_market_data_sources(client: TestClient) -> None:
+    security_id, market_source_id = _seed_security_and_source(client)
+    filing_source_id = client.post(
+        "/api/v1/provenance/sources",
+        json={
+            "provider_name": "BSE Corporate Filings",
+            "source_type": "EXCHANGE_FILING",
+            "licensing_status": "restricted",
+        },
+    ).json()["id"]
+
+    # Record a non-market-data retrieval for the same security
+    client.post(
+        "/api/v1/provenance/retrievals",
+        json={
+            "data_source_id": filing_source_id,
+            "security_id": security_id,
+            "retrieval_status": "succeeded",
+            "raw_payload": {"content_type": "text/plain", "raw_content": "filing"},
+        },
+    )
+    # Record a market-data ingestion
+    client.post(
+        "/api/v1/market-data/ingest",
+        json={
+            "security_id": security_id,
+            "data_source_id": market_source_id,
+            "start_date": "2026-12-01",
+            "end_date": "2026-12-01",
+            "raw_csv": (
+                "SYMBOL,SERIES,OPEN,HIGH,LOW,CLOSE,TOTTRDQTY,TIMESTAMP\n"
+                "RELIANCE,EQ,1250.00,1260.00,1245.00,1255.00,10000,2026-12-01\n"
+            ),
+        },
+    )
+
+    status_items = client.get(
+        "/api/v1/market-data/ingestion-status",
+        params={"security_id": security_id},
+    ).json()
+    assert len(status_items) == 1
+    assert status_items[0]["data_source_id"] == market_source_id

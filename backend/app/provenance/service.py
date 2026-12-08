@@ -39,14 +39,14 @@ def evaluate_freshness(
     data_source: DataSource,
     as_of: datetime | None = None,
 ) -> tuple[bool, FreshnessStatus]:
-    """Return (is_stale, freshness_status) for a retrieval against its source policy."""
+    """Return (is_stale, freshness_status) from retrieval age vs. source freshness policy."""
     if retrieval.retrieval_status == "failed":
         return False, "failed"
 
     if data_source.expected_freshness_hours is None:
         return False, "unknown_schedule"
 
-    reference_time = _as_utc(retrieval.published_at or retrieval.retrieved_at)
+    reference_time = _as_utc(retrieval.retrieved_at)
     now_utc = _as_utc(as_of or datetime.now(UTC))
     max_age = timedelta(hours=data_source.expected_freshness_hours)
     if now_utc - reference_time > max_age:
@@ -117,7 +117,11 @@ def get_data_source(db: Session, source_id: UUID) -> DataSource:
     return source
 
 
-def record_retrieval(db: Session, payload: SourceRetrievalCreate) -> SourceRetrievalRead:
+def record_retrieval(
+    db: Session,
+    payload: SourceRetrievalCreate,
+    commit: bool = True,
+) -> SourceRetrievalRead:
     """Record a retrieval attempt and optional immutable raw payload."""
     source = db.get(DataSource, payload.data_source_id)
     if source is None:
@@ -157,6 +161,7 @@ def record_retrieval(db: Session, payload: SourceRetrievalCreate) -> SourceRetri
     db.add(retrieval)
     db.flush()
 
+    raw: RawPayload | None = None
     if payload.raw_payload is not None and computed_checksum is not None:
         raw = RawPayload(
             retrieval_id=retrieval.id,
@@ -166,14 +171,18 @@ def record_retrieval(db: Session, payload: SourceRetrievalCreate) -> SourceRetri
             byte_size=len(payload.raw_payload.raw_content.encode("utf-8")),
         )
         db.add(raw)
+        db.flush()
 
-    try:
-        db.commit()
-    except IntegrityError as exc:
-        db.rollback()
-        raise ConflictError("retrieval violates database integrity constraints") from exc
+    if commit:
+        try:
+            db.commit()
+        except IntegrityError as exc:
+            db.rollback()
+            raise ConflictError("retrieval violates database integrity constraints") from exc
+        return get_retrieval_detail(db, retrieval.id)
 
-    return get_retrieval_detail(db, retrieval.id)
+    retrieval.raw_payload = raw
+    return to_retrieval_read(retrieval, source)
 
 
 def get_retrieval_detail(
@@ -199,6 +208,7 @@ def get_retrieval_detail(
 def create_normalized_record(
     db: Session,
     payload: NormalizedRecordCreate,
+    commit: bool = True,
 ) -> NormalizedRecord:
     """Create a normalized record after validating its provenance chain."""
     source = db.get(DataSource, payload.data_source_id)
@@ -241,12 +251,16 @@ def create_normalized_record(
         notes=payload.notes,
     )
     db.add(record)
-    try:
-        db.commit()
-    except IntegrityError as exc:
-        db.rollback()
-        raise ConflictError("normalized record violates database integrity constraints") from exc
-    db.refresh(record)
+    db.flush()
+    if commit:
+        try:
+            db.commit()
+        except IntegrityError as exc:
+            db.rollback()
+            raise ConflictError(
+                "normalized record violates database integrity constraints"
+            ) from exc
+        db.refresh(record)
     return record
 
 

@@ -4,11 +4,13 @@ from datetime import UTC, date, datetime, timedelta
 from uuid import UUID
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
 from app.market_data.adapter import NseBhavcopyAdapter, ProviderFetchError, ProviderParseError
 from app.market_data.models import MarketObservation
 from app.market_data.schemas import (
+    AdjustmentPolicy,
     IngestionStatusItem,
     MarketBarRead,
     MarketDataIngestRequest,
@@ -16,10 +18,15 @@ from app.market_data.schemas import (
     MarketOhlcvQueryResponse,
 )
 from app.provenance import service as provenance_service
-from app.provenance.models import SourceRetrieval
+from app.provenance.models import DataSource, SourceRetrieval
 from app.provenance.schemas import NormalizedRecordCreate, RawPayloadCreate, SourceRetrievalCreate
 from app.securities.models import Security
-from app.securities.service import DomainError, NotFoundError, ValidationDomainError
+from app.securities.service import (
+    ConflictError,
+    DomainError,
+    NotFoundError,
+    ValidationDomainError,
+)
 
 
 class UpstreamProviderError(DomainError):
@@ -104,6 +111,7 @@ def ingest_daily_ohlcv(
         SourceRetrievalCreate(
             data_source_id=payload.data_source_id,
             security_id=payload.security_id,
+            retrieved_at=payload.retrieved_at,
             published_at=payload.published_at,
             retrieval_status="succeeded",
             source_reference=payload.source_reference,
@@ -115,12 +123,13 @@ def ingest_daily_ohlcv(
             },
             raw_payload=RawPayloadCreate(content_type="text/csv", raw_content=raw_csv),
         ),
+        commit=False,
     )
     assert retrieval_read.raw_payload_id is not None
 
     norm_status = "stale" if retrieval_read.is_stale else "normalized"
     if retrieval_read.is_stale:
-        warnings.append("source observation is stale relative to expected_freshness_hours")
+        warnings.append("retrieval is stale relative to expected_freshness_hours")
 
     norm_record = provenance_service.create_normalized_record(
         db,
@@ -141,6 +150,7 @@ def ingest_daily_ohlcv(
             },
             notes="; ".join(warnings) if warnings else None,
         ),
+        commit=False,
     )
 
     existing_dates = set(
@@ -181,7 +191,16 @@ def ingest_daily_ohlcv(
         )
         inserted += 1
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise ConflictError(
+            "market observation persistence failed due to integrity conflict"
+        ) from exc
+    except Exception:
+        db.rollback()
+        raise
 
     return MarketDataIngestResponse(
         retrieval_id=retrieval_read.id,
@@ -204,6 +223,8 @@ def query_ohlcv(
     security_id: UUID,
     start_date: date,
     end_date: date,
+    adjustment_policy: AdjustmentPolicy = "unadjusted",
+    data_source_id: UUID | None = None,
 ) -> MarketOhlcvQueryResponse:
     """Query daily OHLCV bars for a security and date range without fabricating gaps."""
     if end_date < start_date:
@@ -213,42 +234,48 @@ def query_ohlcv(
     if security is None:
         raise NotFoundError(f"security {security_id} not found")
 
-    rows = list(
-        db.scalars(
-            select(MarketObservation)
-            .where(
-                MarketObservation.security_id == security_id,
-                MarketObservation.trading_date >= start_date,
-                MarketObservation.trading_date <= end_date,
-            )
-            .order_by(MarketObservation.trading_date.asc())
-        ).all()
+    stmt = (
+        select(MarketObservation)
+        .where(
+            MarketObservation.security_id == security_id,
+            MarketObservation.trading_date >= start_date,
+            MarketObservation.trading_date <= end_date,
+            MarketObservation.adjustment_policy == adjustment_policy,
+        )
+        .order_by(MarketObservation.trading_date.asc(), MarketObservation.data_source_id.asc())
     )
+    if data_source_id is not None:
+        stmt = stmt.where(MarketObservation.data_source_id == data_source_id)
+
+    rows = list(db.scalars(stmt).all())
 
     observed_dates = {row.trading_date for row in rows}
-    missing_weekdays: list[date] = []
+    unobserved_weekdays: list[date] = []
     cursor = start_date
     while cursor <= end_date:
         if cursor.weekday() < 5 and cursor not in observed_dates:
-            missing_weekdays.append(cursor)
+            unobserved_weekdays.append(cursor)
         cursor += timedelta(days=1)
 
     warnings: list[str] = []
-    if missing_weekdays:
+    if unobserved_weekdays:
         warnings.append(
-            f"{len(missing_weekdays)} weekday session(s) have no stored observation "
-            "(exchange holiday, suspension, or missing data; not interpolated)"
+            f"{len(unobserved_weekdays)} weekday(s) have no stored observation "
+            "(may include exchange holidays, suspensions, or missing data; "
+            "holiday calendar not applied and values not interpolated)"
         )
 
     return MarketOhlcvQueryResponse(
         security_id=security_id,
+        data_source_id=data_source_id,
         start_date=start_date,
         end_date=end_date,
         currency="INR",
         price_unit="INR_PER_SHARE",
-        adjustment_policy="unadjusted",
-        observed_sessions=len(rows),
-        missing_weekday_sessions=missing_weekdays,
+        adjustment_policy=adjustment_policy,
+        observed_sessions=len(observed_dates),
+        holiday_calendar_applied=False,
+        unobserved_weekdays=unobserved_weekdays,
         bars=[MarketBarRead.model_validate(r) for r in rows],
         warnings=warnings,
     )
@@ -263,7 +290,9 @@ def list_ingestion_status(
     """Inspect market-data ingestion retrievals, errors, and staleness."""
     stmt = (
         select(SourceRetrieval)
+        .join(DataSource, SourceRetrieval.data_source_id == DataSource.id)
         .options(joinedload(SourceRetrieval.data_source))
+        .where(DataSource.source_type == "MARKET_DATA")
         .order_by(SourceRetrieval.retrieved_at.desc())
     )
     if security_id is not None:

@@ -28,7 +28,7 @@ EQUITYINTEL requires every imported market bar, corporate action, financial fact
 - **Licensing enforcement**: `licensing_status` defaults to `unknown`. Successful or partial retrievals against a `prohibited` source are rejected.
 - **Checksum verification**: SHA-256 checksums are computed from UTF-8 encoded `raw_content` and verified against any caller-supplied checksum.
 - **Provenance chain validation**: A `normalized_records` entry must reference a consistent `(data_source_id, retrieval_id, raw_payload_id)` chain and cannot be marked `normalized` if the underlying retrieval `failed`.
-- **Staleness and unknown timestamps**: Retrievals expose `has_unknown_publication_time` (`published_at IS NULL`) and `freshness_status` (`fresh`, `stale`, `unknown_schedule`, `failed`) based on `data_sources.expected_freshness_hours`.
+- **Staleness and unknown timestamps**: Retrievals expose `has_unknown_publication_time` (`published_at IS NULL`) and `freshness_status` (`fresh`, `stale`, `unknown_schedule`, `failed`). Retrieval freshness is computed from `now_utc - retrieved_at > expected_freshness_hours` so historical backfills with past `published_at` timestamps are not falsely marked stale when newly retrieved.
 
 ## Persistence Note
 

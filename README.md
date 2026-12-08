@@ -6,7 +6,7 @@ EQUITYINTEL is an equity research platform for Indian securities listed on NSE a
 
 This repository contains the initial application foundation:
 
-- **Backend (`backend/`)**: FastAPI application with validated environment configuration, `GET /api/v1/health`, SQLAlchemy + Alembic schema migrations, the NSE/BSE company and security master (`/api/v1/securities`), the source registry and provenance layer (`/api/v1/provenance`), and historical daily OHLCV ingestion and queries (`/api/v1/market-data`).
+- **Backend (`backend/`)**: FastAPI application with validated environment configuration, `GET /api/v1/health`, SQLAlchemy + Alembic schema migrations, the NSE/BSE company and security master (`/api/v1/securities`), the source registry and provenance layer (`/api/v1/provenance`), and historical daily unadjusted OHLCV ingestion and queries (`/api/v1/market-data`, reporting `unobserved_weekdays` with `holiday_calendar_applied: false`).
 - **Frontend (`frontend/`)**: Next.js TypeScript workspace shell with a grey and violet design-token system and live backend health status check.
 - **Documentation (`docs/`)**: Architecture decision records ([ADR-0001](docs/architecture/ADR-0001-initial-foundation.md), [ADR-0002](docs/architecture/ADR-0002-company-security-master.md), [ADR-0003](docs/architecture/ADR-0003-source-registry-and-provenance.md), [ADR-0004](docs/architecture/ADR-0004-historical-market-data-ingestion.md)) and task index ([docs/tasks/INDEX.md](docs/tasks/INDEX.md)).
 

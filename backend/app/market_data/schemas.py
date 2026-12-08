@@ -22,6 +22,7 @@ class MarketDataIngestRequest(BaseModel):
     raw_csv: str | None = None
     source_reference: str | None = Field(default=None, max_length=512)
     published_at: datetime | None = None
+    retrieved_at: datetime | None = None
 
     @model_validator(mode="after")
     def validate_date_range(self) -> "MarketDataIngestRequest":
@@ -72,16 +73,18 @@ class MarketBarRead(BaseModel):
 
 
 class MarketOhlcvQueryResponse(BaseModel):
-    """Date-range OHLCV query response with explicit missing-session visibility."""
+    """Date-range OHLCV query response with explicit unobserved-weekday visibility."""
 
     security_id: UUID
+    data_source_id: UUID | None
     start_date: date
     end_date: date
     currency: str
     price_unit: str
     adjustment_policy: AdjustmentPolicy
     observed_sessions: int
-    missing_weekday_sessions: list[date]
+    holiday_calendar_applied: bool = False
+    unobserved_weekdays: list[date]
     bars: list[MarketBarRead]
     warnings: list[str]
 

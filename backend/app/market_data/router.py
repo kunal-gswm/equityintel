@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from app.db import get_db
 from app.market_data import service
 from app.market_data.schemas import (
+    AdjustmentPolicy,
     IngestionStatusItem,
     MarketDataIngestRequest,
     MarketDataIngestResponse,
@@ -58,10 +59,19 @@ def query_ohlcv(
     security_id: Annotated[UUID, Query()],
     start_date: Annotated[date, Query()],
     end_date: Annotated[date, Query()],
+    adjustment_policy: Annotated[AdjustmentPolicy, Query()] = "unadjusted",
+    data_source_id: Annotated[UUID | None, Query()] = None,
 ) -> MarketOhlcvQueryResponse:
     """Query daily OHLCV bars for a security and date range."""
     try:
-        return service.query_ohlcv(db, security_id, start_date, end_date)
+        return service.query_ohlcv(
+            db,
+            security_id,
+            start_date,
+            end_date,
+            adjustment_policy=adjustment_policy,
+            data_source_id=data_source_id,
+        )
     except DomainError as exc:
         _raise_http(exc)
 
