@@ -1034,3 +1034,107 @@ def test_pe_zero_and_negative_diluted_shares_validation(
             json={"method_id": "pe", "valuation_date": "2026-06-01", "security_id": sid},
         ).json()
         assert res["status"] == "not_calculable"
+
+
+def test_t10_validation_scope_filtering(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    company_id, sec_id, src, ret, norm = _seed_issuer_security_and_provenance(
+        client, "Scope Co", sector="Manufacturing", symbol="SCOPE", isin="INE001A01012"
+    )
+    other_company_id, _, _, _, _ = _seed_issuer_security_and_provenance(
+        client, "Other Co", sector="Manufacturing", symbol="OTHER", isin="INE001A01013"
+    )
+    period_id = _add_period(
+        client,
+        company_id,
+        src,
+        ret,
+        norm,
+        validate=False,
+        items=[
+            {
+                "statement_type": "income_statement",
+                "metric_key": "profit_after_tax",
+                "original_label": "PAT",
+                "reported_value": "100.00",
+                "unit": "crores",
+            },
+            {
+                "statement_type": "income_statement",
+                "metric_key": "weighted_average_diluted_shares",
+                "original_label": "Shares",
+                "reported_value": "10.00",
+                "unit": "crores",
+            },
+        ],
+    )
+    _add_price(db_session, sec_id, src, ret, norm, date(2026, 6, 1), "200.00")
+
+    required = (
+        "PRV_RETRIEVAL_STATUS",
+        "PRV_LICENSING_STATUS",
+        "FIN_IS_TOTAL_INCOME",
+        "FIN_IS_PROFIT_BEFORE_TAX",
+    )
+    # 1. Rules from another rule_set_id, company entity_type, or other company_id are ignored
+    for rule_id in required:
+        db_session.add(
+            ValidationResult(
+                entity_type="financial_period",
+                entity_id=UUID(period_id),
+                company_id=UUID(company_id),
+                financial_period_id=UUID(period_id),
+                rule_id=rule_id,
+                rule_set_id="other_ruleset.v1",
+                severity="info",
+                status="passed",
+                explanation="Wrong rule set.",
+            )
+        )
+        db_session.add(
+            ValidationResult(
+                entity_type="company",
+                entity_id=UUID(company_id),
+                company_id=UUID(company_id),
+                financial_period_id=UUID(period_id),
+                rule_id=rule_id,
+                rule_set_id="fin_quality.v1",
+                severity="info",
+                status="passed",
+                explanation="Wrong entity type.",
+            )
+        )
+        db_session.add(
+            ValidationResult(
+                entity_type="financial_period",
+                entity_id=UUID(period_id),
+                company_id=UUID(other_company_id),
+                financial_period_id=UUID(period_id),
+                rule_id=rule_id,
+                rule_set_id="fin_quality.v1",
+                severity="info",
+                status="passed",
+                explanation="Wrong company.",
+            )
+        )
+    db_session.commit()
+
+    unscoped = client.post(
+        f"/api/v1/valuations/companies/{company_id}/calculate",
+        json={"method_id": "pe", "valuation_date": "2026-06-01", "security_id": sec_id},
+    ).json()
+    assert unscoped["status"] == "insufficient_data"
+    assert unscoped["validation_refs_json"]["rules"] == []
+    assert set(unscoped["validation_refs_json"]["missing_required_rules"]) == set(required)
+
+    # 2. Exact fin_quality.v1 financial_period results satisfy completeness
+    client.post(f"/api/v1/quality/financial-periods/{period_id}/validate")
+    ok = client.post(
+        f"/api/v1/valuations/companies/{company_id}/calculate",
+        json={"method_id": "pe", "valuation_date": "2026-06-01", "security_id": sec_id},
+    ).json()
+    assert ok["status"] == "calculated"
+    assert Decimal(ok["multiple_value"]) == Decimal("20.000000")
+    assert ok["validation_refs_json"]["missing_required_rules"] == []

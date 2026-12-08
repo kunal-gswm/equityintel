@@ -272,7 +272,13 @@ def _evaluate_t10_gates(
     """Evaluate T10 validation completeness and blocking rules for a period and method."""
     validations = list(
         db.scalars(
-            select(ValidationResult).where(ValidationResult.financial_period_id == period.id)
+            select(ValidationResult).where(
+                ValidationResult.rule_set_id == quality_rules.RULE_SET_ID,
+                ValidationResult.entity_type == "financial_period",
+                ValidationResult.entity_id == period.id,
+                ValidationResult.financial_period_id == period.id,
+                ValidationResult.company_id == period.company_id,
+            )
         ).all()
     )
     required_rules = _METHOD_BLOCKERS[method_id]
