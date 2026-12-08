@@ -1,0 +1,1 @@
+"""EQUITYINTEL backend package."""

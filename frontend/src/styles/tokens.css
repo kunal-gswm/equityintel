@@ -1,0 +1,47 @@
+/* Shared grey and violet design tokens for EQUITYINTEL.
+ * Light, calm base with subtle neomorphic surfaces and high-contrast text.
+ */
+:root {
+  /* Surfaces */
+  --bg-canvas: #efedf4;
+  --bg-surface: #f5f4f9;
+  --bg-surface-recessed: #e6e3ee;
+
+  /* Borders and shadows */
+  --border-subtle: #d6d1e2;
+  --border-strong: #b8b0cb;
+  --shadow-raised: 4px 4px 10px rgba(74, 65, 97, 0.10), -4px -4px 10px rgba(255, 255, 255, 0.85);
+  --shadow-inset: inset 2px 2px 5px rgba(74, 65, 97, 0.12), inset -2px -2px 5px rgba(255, 255, 255, 0.80);
+
+  /* Text */
+  --text-primary: #262232;
+  --text-secondary: #534d66;
+  --text-muted: #6e6782;
+
+  /* Accent (restrained violet) */
+  --accent-primary: #5e4b8b;
+  --accent-primary-hover: #4d3c75;
+  --accent-tint: #eae5f5;
+
+  /* Status */
+  --status-ok-bg: #e7efe9;
+  --status-ok-text: #274e36;
+  --status-warn-bg: #f3ece2;
+  --status-warn-text: #5d431e;
+  --status-error-bg: #f4e6e8;
+  --status-error-text: #6a2832;
+
+  /* Typography */
+  --font-sans: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", ui-monospace, monospace;
+
+  /* Spacing and radius */
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-6: 1.5rem;
+  --space-8: 2rem;
+  --radius-sm: 6px;
+  --radius-md: 10px;
+}
