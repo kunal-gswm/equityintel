@@ -6,6 +6,7 @@ from alembic import context
 from sqlalchemy import engine_from_config, pool
 
 from app.config import get_settings
+from app.corporate_actions import models as _corporate_actions_models  # noqa: F401
 from app.db import Base
 from app.market_data import models as _market_data_models  # noqa: F401
 from app.provenance import models as _provenance_models  # noqa: F401
