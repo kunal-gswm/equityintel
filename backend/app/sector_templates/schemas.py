@@ -2,7 +2,7 @@
 
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -78,6 +78,8 @@ class SectorTemplateAssignmentRead(BaseModel):
     template_id: str
     previous_template_id: str | None
     template_definition_version: str
+    template_revision: str
+    template_snapshot_json: dict[str, Any]
     assignment_reason: str
     effective_date: date
     assigned_by: str
@@ -94,6 +96,8 @@ class MetricApplicabilityRead(BaseModel):
     applicability: MetricApplicabilityTier
     availability_status: MetricAvailabilityStatus
     source_kind: str
+    required_inputs: list[str] = Field(default_factory=list)
+    missing_inputs: list[str] = Field(default_factory=list)
     value: Decimal | None = None
     unit: str | None = None
     blocking_rule_ids: list[str]
@@ -118,11 +122,15 @@ class CompanySuitabilityReportRead(BaseModel):
     """Full metric-applicability and valuation-suitability report for a company."""
 
     company_id: UUID
+    company_sector: str | None = None
+    company_industry: str | None = None
+    as_of_date: date | None = None
     resolution_status: Literal["resolved", "unresolved"]
     resolution_source: Literal["persisted_assignment", "exact_classification", "unresolved"]
     template_id: str | None = None
     template_name: str | None = None
     template_definition_version: str | None = None
+    template_revision: str | None = None
     unresolved_reason: str | None = None
     financial_period_id: UUID | None = None
     period_end: date | None = None

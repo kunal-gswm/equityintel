@@ -55,3 +55,16 @@ The centralized catalogue in `backend/app/sector_templates/catalogue.py` starts 
 - Valuation calculations (DCF, Residual Income, DDM, multiples) are deferred to T15.
 - Lender-specific regulatory and asset-quality metrics (e.g., `gross_npa`, `net_npa`, `capital_adequacy_ratio`) remain `unavailable` until corresponding T09/xbrl/filing line items are ingested.
 - Verified locally on SQLite (`PRAGMA foreign_keys=ON`); live PostgreSQL runtime verification remains deferred.
+
+## Post-Implementation Review & Remediation
+
+A post-implementation review against T14 requirements identified and resolved the following gaps:
+
+1. **Template Definition Immutability (High — Remediated)**: Added `template_revision` and `template_snapshot_json` to `SectorTemplateAssignment` (`0012_sector_template_immutability`), pinning the exact serialized template definition at assignment time so later catalogue edits cannot silently alter historical assignments or historical `as_of_date` evaluations.
+2. **Current Assignment Uniqueness & Backdated/Historical Resolution (High — Remediated)**:
+   - Added partial unique index `uq_sector_template_assignments_one_current` on `(company_id)` where `is_current` is true (`sqlite_where=is_current = 1`, `postgresql_where=is_current IS TRUE`).
+   - Backdated assignments with `effective_date < current.effective_date` are explicitly rejected (`422`) to preserve a linear, unambiguous `previous_template_id` audit chain; same-effective-date reassignments are allowed and ordered by `(effective_date DESC, changed_at DESC, created_at DESC)`.
+   - Added `as_of_date` query support on `/assignment` and `/suitability`; querying an `as_of_date` earlier than a company's earliest persisted assignment returns `unresolved`.
+3. **Three-Tier Required Metric Semantics & Classification Preservation (Medium — Remediated)**:
+   - `MetricApplicabilityRead` now exposes `required_inputs` and `missing_inputs` per metric calculation, separating template applicability (`required` / `optional` / `inapplicable`), metric calculation inputs, and valuation-method readiness.
+   - `CompanySuitabilityReportRead` now preserves original `company_sector` and `company_industry` values alongside `template_revision` and `as_of_date`.

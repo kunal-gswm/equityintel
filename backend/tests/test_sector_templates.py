@@ -10,6 +10,7 @@ from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
 from sqlalchemy import inspect
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.config import Settings
@@ -17,6 +18,7 @@ from app.db import Base, create_db_engine, create_session_factory, get_db
 from app.main import create_app
 from app.quality.models import ValidationResult
 from app.sector_templates import service as st_service
+from app.sector_templates.models import SectorTemplateAssignment
 
 
 @pytest.fixture()
@@ -501,3 +503,299 @@ def test_alembic_upgrade_and_downgrade_sqlite(
         engine.dispose()
     finally:
         get_settings.cache_clear()
+
+
+def test_required_metric_semantics_and_classification_controls(client: TestClient) -> None:
+    # 1. Lender with NO financial data at all is still resolved to lender_nbfc,
+    #    while P/B valuation is insufficient_data (3-tier distinction).
+    lender_id, _, _, _ = _seed_company_and_provenance(
+        client, "Zero Data Bank", sector="Banking", industry="Scheduled Commercial Bank"
+    )
+    resp = client.get(f"/api/v1/sector-templates/companies/{lender_id}/suitability")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["resolution_status"] == "resolved"
+    assert data["template_id"] == "lender_nbfc"
+    assert data["company_sector"] == "Banking"
+    assert data["company_industry"] == "Scheduled Commercial Bank"
+    req_map = {m["metric_id"]: m for m in data["required_metrics"]}
+    assert req_map["roe"]["required_inputs"] == [
+        "income_statement.profit_after_tax",
+        "balance_sheet.total_equity",
+    ]
+    assert req_map["roe"]["missing_inputs"] == [
+        "income_statement.profit_after_tax",
+        "balance_sheet.total_equity",
+    ]
+    supported = {m["method_id"]: m for m in data["supported_valuation_methods"]}
+    assert supported["pb"]["suitability"] == "primary"
+    assert supported["pb"]["readiness_status"] == "insufficient_data"
+
+    # 2. Fuzzy / substring classification never matches ("Manufactur" != "Manufacturing")
+    fuzzy_id, _, _, _ = _seed_company_and_provenance(
+        client, "Fuzzy Co", sector="Manufactur", industry="Bank"
+    )
+    assert (
+        client.get(f"/api/v1/sector-templates/companies/{fuzzy_id}/suitability").status_code
+        == 422
+    )
+
+    # 3. Conflicting sector and industry -> unresolved
+    conflict_id, _, _, _ = _seed_company_and_provenance(
+        client, "Conflict Co", sector="Banking", industry="Manufacturing"
+    )
+    assert (
+        client.get(f"/api/v1/sector-templates/companies/{conflict_id}/suitability").status_code
+        == 422
+    )
+
+    # 4. Explicit assignment overrides exact classification
+    override_resp = client.post(
+        f"/api/v1/sector-templates/companies/{lender_id}/assign",
+        json={
+            "template_id": "non_financial_operating_company",
+            "assignment_reason": "Override classification for test",
+            "effective_date": "2026-04-01",
+            "assigned_by": "reviewer",
+        },
+    )
+    assert override_resp.status_code == 201
+    after_override = client.get(
+        f"/api/v1/sector-templates/companies/{lender_id}/suitability"
+    ).json()
+    assert after_override["resolution_source"] == "persisted_assignment"
+    assert after_override["template_id"] == "non_financial_operating_company"
+
+
+def test_quality_gating_across_domains_and_periods(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    company_id, source_id, ret_id, norm_id = _seed_company_and_provenance(
+        client, "Multi Domain Co", sector="Manufacturing"
+    )
+    period_1_id = _create_period(
+        client,
+        company_id,
+        source_id,
+        ret_id,
+        norm_id,
+        line_items=[
+            {
+                "statement_type": "income_statement",
+                "metric_key": "revenue_from_operations",
+                "reported_label": "Revenue",
+                "reported_value": "500.00",
+                "unit": "crores",
+            },
+            {
+                "statement_type": "income_statement",
+                "metric_key": "ebit",
+                "reported_label": "EBIT",
+                "reported_value": "80.00",
+                "unit": "crores",
+            },
+            {
+                "statement_type": "balance_sheet",
+                "metric_key": "total_assets",
+                "reported_label": "Assets",
+                "reported_value": "400.00",
+                "unit": "crores",
+            },
+            {
+                "statement_type": "cash_flow",
+                "metric_key": "operating_cash_flow",
+                "reported_label": "OCF",
+                "reported_value": "90.00",
+                "unit": "crores",
+            },
+        ],
+    )
+
+    # Income-statement failure blocks IS metrics, leaving BS and CF metrics available
+    is_fail = ValidationResult(
+        entity_type="financial_period",
+        entity_id=UUID(period_1_id),
+        company_id=UUID(company_id),
+        financial_period_id=UUID(period_1_id),
+        rule_id="FIN_IS_TOTAL_INCOME",
+        rule_set_id="fin_quality.v1",
+        severity="error",
+        status="failed",
+        explanation="Total income mismatch.",
+    )
+    db_session.add(is_fail)
+    db_session.commit()
+
+    r1 = client.get(
+        f"/api/v1/sector-templates/companies/{company_id}/suitability"
+        f"?financial_period_id={period_1_id}"
+    ).json()
+    m1 = {m["metric_id"]: m for m in r1["applicable_metrics"]}
+    assert m1["revenue_from_operations"]["availability_status"] == "blocked_by_quality"
+    assert m1["total_assets"]["availability_status"] == "available"
+    assert m1["operating_cash_flow"]["availability_status"] == "available"
+
+    # Replace with cash-flow failure: CF blocked, IS and BS available
+    db_session.delete(is_fail)
+    cf_fail = ValidationResult(
+        entity_type="financial_period",
+        entity_id=UUID(period_1_id),
+        company_id=UUID(company_id),
+        financial_period_id=UUID(period_1_id),
+        rule_id="FIN_CF_NET_CHANGE",
+        rule_set_id="fin_quality.v1",
+        severity="error",
+        status="failed",
+        explanation="Cash flow reconciliation failed.",
+    )
+    db_session.add(cf_fail)
+    db_session.commit()
+
+    r2 = client.get(
+        f"/api/v1/sector-templates/companies/{company_id}/suitability"
+        f"?financial_period_id={period_1_id}"
+    ).json()
+    m2 = {m["metric_id"]: m for m in r2["applicable_metrics"]}
+    assert m2["operating_cash_flow"]["availability_status"] == "blocked_by_quality"
+    assert m2["revenue_from_operations"]["availability_status"] == "available"
+    assert m2["total_assets"]["availability_status"] == "available"
+
+    # Replace with provenance/licensing failure: ALL statement domains blocked
+    db_session.delete(cf_fail)
+    db_session.add(
+        ValidationResult(
+            entity_type="financial_period",
+            entity_id=UUID(period_1_id),
+            company_id=UUID(company_id),
+            financial_period_id=UUID(period_1_id),
+            rule_id="PRV_LICENSING_STATUS",
+            rule_set_id="fin_quality.v1",
+            severity="error",
+            status="failed",
+            explanation="Prohibited source licensing.",
+        )
+    )
+    db_session.commit()
+
+    r3 = client.get(
+        f"/api/v1/sector-templates/companies/{company_id}/suitability"
+        f"?financial_period_id={period_1_id}"
+    ).json()
+    m3 = {m["metric_id"]: m for m in r3["applicable_metrics"]}
+    assert m3["revenue_from_operations"]["availability_status"] == "blocked_by_quality"
+    assert m3["total_assets"]["availability_status"] == "blocked_by_quality"
+    assert m3["operating_cash_flow"]["availability_status"] == "blocked_by_quality"
+
+
+def test_assignment_history_backdating_as_of_date_uniqueness_and_immutability(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    company_id, _, _, _ = _seed_company_and_provenance(client, "History & Snapshot Co")
+
+    # 1. Assign effective 2026-04-01
+    r1 = client.post(
+        f"/api/v1/sector-templates/companies/{company_id}/assign",
+        json={
+            "template_id": "non_financial_operating_company",
+            "assignment_reason": "Initial operating assignment",
+            "effective_date": "2026-04-01",
+            "assigned_by": "analyst_1",
+        },
+    )
+    assert r1.status_code == 201
+    a1 = r1.json()
+    assert a1["template_revision"] == "1.0.0"
+    assert a1["template_snapshot_json"]["template_id"] == "non_financial_operating_company"
+
+    # 2. Reassign effective 2026-10-01
+    r2 = client.post(
+        f"/api/v1/sector-templates/companies/{company_id}/assign",
+        json={
+            "template_id": "lender_nbfc",
+            "assignment_reason": "Transitioned to NBFC",
+            "effective_date": "2026-10-01",
+            "assigned_by": "analyst_2",
+        },
+    )
+    assert r2.status_code == 201
+
+    # 3. Same-effective-date reassignment (2026-10-01 -> 2026-10-01) is allowed
+    r3 = client.post(
+        f"/api/v1/sector-templates/companies/{company_id}/assign",
+        json={
+            "template_id": "lender_nbfc",
+            "assignment_reason": "Confirmed NBFC governance sign-off",
+            "effective_date": "2026-10-01",
+            "assigned_by": "committee",
+        },
+    )
+    assert r3.status_code == 201
+    assert r3.json()["previous_template_id"] == "lender_nbfc"
+
+    # 4. Backdated assignment (2026-07-01 < 2026-10-01) is rejected with 422
+    backdated = client.post(
+        f"/api/v1/sector-templates/companies/{company_id}/assign",
+        json={
+            "template_id": "non_financial_operating_company",
+            "assignment_reason": "Backdated attempt",
+            "effective_date": "2026-07-01",
+            "assigned_by": "analyst_1",
+        },
+    )
+    assert backdated.status_code == 422
+    assert "Backdated assignment" in backdated.json()["detail"]
+
+    # 5. Historical template resolution as_of_date
+    hist_op = client.get(
+        f"/api/v1/sector-templates/companies/{company_id}/suitability?as_of_date=2026-06-01"
+    )
+    assert hist_op.status_code == 200
+    assert hist_op.json()["template_id"] == "non_financial_operating_company"
+
+    hist_lender = client.get(
+        f"/api/v1/sector-templates/companies/{company_id}/assignment?as_of_date=2026-10-01"
+    )
+    assert hist_lender.status_code == 200
+    assert hist_lender.json()["template_id"] == "lender_nbfc"
+
+    pre_history = client.get(
+        f"/api/v1/sector-templates/companies/{company_id}/suitability?as_of_date=2026-01-01"
+    )
+    assert pre_history.status_code == 422
+
+    # 6. Snapshot immutability: modifying historical snapshot keeps historical evaluation pinned
+    first_row = db_session.get(SectorTemplateAssignment, UUID(a1["id"]))
+    assert first_row is not None
+    pinned = dict(first_row.template_snapshot_json)
+    pinned["revision"] = "0.9.0-historical"
+    pinned["required_metrics"] = ["revenue_from_operations"]
+    first_row.template_snapshot_json = pinned
+    db_session.commit()
+
+    pinned_eval = client.get(
+        f"/api/v1/sector-templates/companies/{company_id}/suitability?as_of_date=2026-06-01"
+    ).json()
+    assert pinned_eval["template_revision"] == "0.9.0-historical"
+    assert [m["metric_id"] for m in pinned_eval["required_metrics"]] == ["revenue_from_operations"]
+
+    # 7. Partial unique index prevents two is_current=True rows for the same company
+    db_session.add(
+        SectorTemplateAssignment(
+            company_id=UUID(company_id),
+            template_id="lender_nbfc",
+            previous_template_id=None,
+            template_definition_version="sector_templates.v1",
+            template_revision="1.0.0",
+            template_snapshot_json={},
+            assignment_reason="Duplicate current attempt",
+            effective_date=date(2026, 11, 1),
+            assigned_by="test",
+            assignment_source="manual",
+            is_current=True,
+        )
+    )
+    with pytest.raises(IntegrityError):
+        db_session.commit()
+    db_session.rollback()

@@ -1,5 +1,6 @@
 """API routes for sector templates, assignments, and valuation suitability."""
 
+from datetime import date
 from typing import Annotated
 from uuid import UUID
 
@@ -73,10 +74,11 @@ def assign_company_template(
 def get_company_current_template(
     company_id: UUID,
     db: DbSession,
+    as_of_date: Annotated[date | None, Query()] = None,
 ) -> SectorTemplateAssignmentRead:
-    """Retrieve a company's current persisted sector-template assignment."""
+    """Retrieve a company's current (or as-of-date) persisted sector-template assignment."""
     try:
-        assignment = service.get_current_assignment(db, company_id)
+        assignment = service.get_current_assignment(db, company_id, as_of_date=as_of_date)
     except DomainError as exc:
         _raise_http(exc)
     if assignment is None:
@@ -112,6 +114,7 @@ def get_company_suitability(
     db: DbSession,
     financial_period_id: Annotated[UUID | None, Query()] = None,
     reporting_basis: Annotated[ReportingBasis | None, Query()] = None,
+    as_of_date: Annotated[date | None, Query()] = None,
     allow_unresolved: Annotated[bool, Query()] = False,
 ) -> CompanySuitabilityReportRead:
     """Evaluate metric applicability and valuation suitability for a company."""
@@ -121,6 +124,7 @@ def get_company_suitability(
             company_id,
             financial_period_id=financial_period_id,
             reporting_basis=reporting_basis,
+            as_of_date=as_of_date,
         )
     except DomainError as exc:
         _raise_http(exc)

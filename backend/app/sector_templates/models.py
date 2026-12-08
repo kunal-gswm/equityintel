@@ -1,9 +1,11 @@
 """SQLAlchemy model for persisted, auditable company sector-template assignments."""
 
 from datetime import UTC, date, datetime
+from typing import Any
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
+    JSON,
     Boolean,
     CheckConstraint,
     Date,
@@ -13,6 +15,7 @@ from sqlalchemy import (
     String,
     Text,
     Uuid,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -42,9 +45,11 @@ class SectorTemplateAssignment(Base):
             name="ck_sector_template_assignments_source",
         ),
         Index(
-            "ix_sector_template_assignments_company_current",
+            "uq_sector_template_assignments_one_current",
             "company_id",
-            "is_current",
+            unique=True,
+            sqlite_where=text("is_current = 1"),
+            postgresql_where=text("is_current IS TRUE"),
         ),
         Index(
             "ix_sector_template_assignments_company_effective",
@@ -63,6 +68,8 @@ class SectorTemplateAssignment(Base):
     template_id: Mapped[str] = mapped_column(String(64), nullable=False)
     previous_template_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     template_definition_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    template_revision: Mapped[str] = mapped_column(String(32), nullable=False)
+    template_snapshot_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
     assignment_reason: Mapped[str] = mapped_column(Text, nullable=False)
     effective_date: Mapped[date] = mapped_column(Date, nullable=False)
     assigned_by: Mapped[str] = mapped_column(String(120), nullable=False, default="system")

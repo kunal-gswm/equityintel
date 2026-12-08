@@ -1,7 +1,7 @@
 """Deterministic sector-template assignment, applicability, and suitability service."""
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from uuid import UUID
 
@@ -17,6 +17,8 @@ from app.sector_templates.catalogue import (
     METRIC_REGISTRY,
     TEMPLATE_CATALOGUE,
     SectorTemplateDefinition,
+    TemplateChangeEntry,
+    ValuationMethodSpec,
     blocking_rules_for_metric,
 )
 from app.sector_templates.models import SectorTemplateAssignment
@@ -143,15 +145,25 @@ def assign_sector_template(
         ).all()
     )
     previous_template_id = current_rows[0].template_id if current_rows else None
+    if current_rows and payload.effective_date < current_rows[0].effective_date:
+        raise ValidationDomainError(
+            f"Backdated assignment effective_date ({payload.effective_date}) cannot precede "
+            f"current assignment effective_date ({current_rows[0].effective_date})."
+        )
     for row in current_rows:
         row.is_current = False
+    if current_rows:
+        db.flush()
 
     now = datetime.now(UTC)
+    snapshot = serialize_template_definition(defn).model_dump(mode="json")
     assignment = SectorTemplateAssignment(
         company_id=company_id,
         template_id=defn.template_id,
         previous_template_id=previous_template_id,
         template_definition_version=defn.definition_version,
+        template_revision=defn.revision,
+        template_snapshot_json=snapshot,
         assignment_reason=payload.assignment_reason.strip(),
         effective_date=payload.effective_date,
         assigned_by=payload.assigned_by.strip(),
@@ -165,9 +177,28 @@ def assign_sector_template(
     return assignment
 
 
-def get_current_assignment(db: Session, company_id: UUID) -> SectorTemplateAssignment | None:
-    """Return the active persisted sector-template assignment for a company, if any."""
+def get_current_assignment(
+    db: Session,
+    company_id: UUID,
+    *,
+    as_of_date: date | None = None,
+) -> SectorTemplateAssignment | None:
+    """Return the active (or as-of-date) persisted sector-template assignment for a company."""
     _get_company_or_404(db, company_id)
+    if as_of_date is not None:
+        return db.scalars(
+            select(SectorTemplateAssignment)
+            .where(
+                SectorTemplateAssignment.company_id == company_id,
+                SectorTemplateAssignment.effective_date <= as_of_date,
+            )
+            .order_by(
+                SectorTemplateAssignment.effective_date.desc(),
+                SectorTemplateAssignment.changed_at.desc(),
+                SectorTemplateAssignment.created_at.desc(),
+            )
+        ).first()
+
     return db.scalars(
         select(SectorTemplateAssignment)
         .where(
@@ -177,6 +208,7 @@ def get_current_assignment(db: Session, company_id: UUID) -> SectorTemplateAssig
         .order_by(
             SectorTemplateAssignment.effective_date.desc(),
             SectorTemplateAssignment.changed_at.desc(),
+            SectorTemplateAssignment.created_at.desc(),
         )
     ).first()
 
@@ -203,18 +235,89 @@ def _normalize_classification_key(value: str | None) -> str | None:
     return cleaned or None
 
 
-def resolve_company_template(db: Session, company_id: UUID) -> TemplateResolution:
+def _definition_from_assignment(
+    assignment: SectorTemplateAssignment,
+) -> SectorTemplateDefinition:
+    """Reconstruct an immutable template definition from a persisted assignment snapshot."""
+    snap = assignment.template_snapshot_json
+    if not snap or "template_id" not in snap:
+        return TEMPLATE_CATALOGUE[assignment.template_id]
+
+    methods = [
+        ValuationMethodSpec(
+            method_id=m["method_id"],
+            name=m["name"],
+            suitability=m["suitability"],
+            rationale=m["rationale"],
+            required_metrics=tuple(m.get("required_metrics", ())),
+            limitations=tuple(m.get("limitations", ())),
+        )
+        for m in (
+            *snap.get("supported_valuation_methods", ()),
+            *snap.get("restricted_valuation_methods", ()),
+        )
+    ]
+    history = [
+        TemplateChangeEntry(
+            revision=h["revision"],
+            effective_date=date.fromisoformat(h["effective_date"]),
+            summary=h["summary"],
+        )
+        for h in snap.get("change_history", ())
+    ]
+    return SectorTemplateDefinition(
+        template_id=snap["template_id"],
+        name=snap["name"],
+        description=snap["description"],
+        definition_version=snap["definition_version"],
+        revision=snap["revision"],
+        effective_date=date.fromisoformat(snap["effective_date"]),
+        applicable_classifications=tuple(snap.get("applicable_classifications", ())),
+        required_metrics=tuple(snap.get("required_metrics", ())),
+        optional_metrics=tuple(snap.get("optional_metrics", ())),
+        inapplicable_metrics=tuple(snap.get("inapplicable_metrics", ())),
+        valuation_methods=tuple(methods),
+        required_input_data=tuple(snap.get("required_input_data", ())),
+        known_limitations=tuple(snap.get("known_limitations", ())),
+        change_history=tuple(history),
+    )
+
+
+def resolve_company_template(
+    db: Session,
+    company_id: UUID,
+    *,
+    as_of_date: date | None = None,
+) -> TemplateResolution:
     """Resolve a company to a sector template without fuzzy matching or silent defaults."""
     company = _get_company_or_404(db, company_id)
-    current = get_current_assignment(db, company_id)
-    if current is not None:
+    selected = get_current_assignment(db, company_id, as_of_date=as_of_date)
+    if selected is not None:
         return TemplateResolution(
             status="resolved",
             source="persisted_assignment",
-            template=TEMPLATE_CATALOGUE[current.template_id],
-            assignment=current,
+            template=_definition_from_assignment(selected),
+            assignment=selected,
             reason=None,
         )
+
+    if as_of_date is not None:
+        has_any = db.scalars(
+            select(SectorTemplateAssignment.id).where(
+                SectorTemplateAssignment.company_id == company_id
+            )
+        ).first()
+        if has_any is not None:
+            return TemplateResolution(
+                status="unresolved",
+                source="unresolved",
+                template=None,
+                assignment=None,
+                reason=(
+                    f"Requested as_of_date ({as_of_date}) precedes the earliest recorded "
+                    "template assignment for this company."
+                ),
+            )
 
     candidates: set[str] = set()
     for raw_val in (company.sector, company.industry):
@@ -352,12 +455,17 @@ def evaluate_company_suitability(
     *,
     financial_period_id: UUID | None = None,
     reporting_basis: str | None = None,
+    as_of_date: date | None = None,
 ) -> CompanySuitabilityReportRead:
     """Evaluate metric applicability, T10 quality gating, and valuation suitability."""
-    resolution = resolve_company_template(db, company_id)
+    company = _get_company_or_404(db, company_id)
+    resolution = resolve_company_template(db, company_id, as_of_date=as_of_date)
     if resolution.status != "resolved" or resolution.template is None:
         return CompanySuitabilityReportRead(
             company_id=company_id,
+            company_sector=company.sector,
+            company_industry=company.industry,
+            as_of_date=as_of_date,
             resolution_status="unresolved",
             resolution_source="unresolved",
             unresolved_reason=resolution.reason,
@@ -403,6 +511,7 @@ def evaluate_company_suitability(
         tier: str,
     ) -> MetricApplicabilityRead:
         spec = METRIC_REGISTRY[metric_id]
+        req_input_keys = [f"{stmt}.{key}" for stmt, key in spec.required_line_items]
         if tier == "inapplicable":
             return MetricApplicabilityRead(
                 metric_id=metric_id,
@@ -410,9 +519,17 @@ def evaluate_company_suitability(
                 applicability="inapplicable",
                 availability_status="inapplicable",
                 source_kind=spec.source_kind,
+                required_inputs=req_input_keys,
+                missing_inputs=[],
                 blocking_rule_ids=[],
                 notes=spec.notes,
             )
+
+        missing_input_keys = [
+            f"{stmt}.{key}"
+            for stmt, key in spec.required_line_items
+            if (stmt, key) not in items_by_key or items_by_key[(stmt, key)].reported_value is None
+        ]
 
         blockers = [r for r in blocking_rules_for_metric(metric_id) if r in failed_rules]
         if blockers:
@@ -422,6 +539,8 @@ def evaluate_company_suitability(
                 applicability=tier,  # type: ignore[arg-type]
                 availability_status="blocked_by_quality",
                 source_kind=spec.source_kind,
+                required_inputs=req_input_keys,
+                missing_inputs=missing_input_keys if period is not None else req_input_keys,
                 blocking_rule_ids=blockers,
                 notes=spec.notes,
             )
@@ -433,6 +552,8 @@ def evaluate_company_suitability(
                 applicability=tier,  # type: ignore[arg-type]
                 availability_status="unavailable",
                 source_kind=spec.source_kind,
+                required_inputs=req_input_keys,
+                missing_inputs=req_input_keys,
                 blocking_rule_ids=[],
                 notes=spec.notes,
             )
@@ -446,6 +567,8 @@ def evaluate_company_suitability(
             applicability=tier,  # type: ignore[arg-type]
             availability_status="available" if available else "unavailable",
             source_kind=spec.source_kind,
+            required_inputs=req_input_keys,
+            missing_inputs=[] if available else missing_input_keys,
             value=value,
             unit=unit,
             blocking_rule_ids=[],
@@ -511,11 +634,15 @@ def evaluate_company_suitability(
 
     return CompanySuitabilityReportRead(
         company_id=company_id,
+        company_sector=company.sector,
+        company_industry=company.industry,
+        as_of_date=as_of_date,
         resolution_status="resolved",
         resolution_source=resolution.source,  # type: ignore[arg-type]
         template_id=defn.template_id,
         template_name=defn.name,
         template_definition_version=defn.definition_version,
+        template_revision=defn.revision,
         financial_period_id=period.id if period else None,
         period_end=period.period_end if period else None,
         reporting_basis=period.reporting_basis if period else None,
