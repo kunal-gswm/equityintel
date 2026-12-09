@@ -90,6 +90,22 @@ export async function apiRequestJson<T>(
   return (await response.json()) as T;
 }
 
+function sanitizeDownloadFilename(raw: string, fallbackFilename: string): string {
+  const leaf = raw
+    .trim()
+    .replace(/^["']|["']$/g, "")
+    .split(/[/\\]/)
+    .pop();
+  if (!leaf) {
+    return fallbackFilename;
+  }
+  const cleaned = leaf.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^[._]+|[._]+$/g, "");
+  if (!cleaned || cleaned.includes("..")) {
+    return fallbackFilename;
+  }
+  return cleaned;
+}
+
 export function extractFilenameFromContentDisposition(
   headerValue: string | null,
   fallbackFilename: string,
@@ -100,17 +116,15 @@ export function extractFilenameFromContentDisposition(
   const utfMatch = headerValue.match(/filename\*=UTF-8''([^;]+)/i);
   if (utfMatch?.[1]) {
     try {
-      return decodeURIComponent(utfMatch[1].trim().replace(/^["']|["']$/g, ""));
+      const decoded = decodeURIComponent(utfMatch[1].trim().replace(/^["']|["']$/g, ""));
+      return sanitizeDownloadFilename(decoded, fallbackFilename);
     } catch {
       return fallbackFilename;
     }
   }
   const basicMatch = headerValue.match(/filename=([^;]+)/i);
   if (basicMatch?.[1]) {
-    const cleaned = basicMatch[1].trim().replace(/^["']|["']$/g, "");
-    if (cleaned) {
-      return cleaned;
-    }
+    return sanitizeDownloadFilename(basicMatch[1], fallbackFilename);
   }
   return fallbackFilename;
 }

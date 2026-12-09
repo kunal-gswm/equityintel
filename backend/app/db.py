@@ -40,12 +40,15 @@ def create_session_factory(engine: Engine) -> sessionmaker[Session]:
 
 
 def get_db() -> Generator[Session, None, None]:
-    """FastAPI dependency yielding a database session."""
+    """FastAPI dependency yielding a database session with rollback on error."""
     settings = get_settings()
     engine = create_db_engine(settings.database_url)
     session_factory = create_session_factory(engine)
     db = session_factory()
     try:
         yield db
+    except Exception:
+        db.rollback()
+        raise
     finally:
         db.close()

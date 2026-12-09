@@ -2,9 +2,12 @@
 
 from functools import lru_cache
 from typing import Literal
+from urllib.parse import urlparse
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from app.security import redact_secrets
 
 
 class Settings(BaseSettings):
@@ -31,9 +34,47 @@ class Settings(BaseSettings):
             raise ValueError("value must not be empty")
         return cleaned
 
+    @field_validator("cors_origins")
+    @classmethod
+    def validate_cors_origins(cls, value: str) -> str:
+        origins = [origin.strip() for origin in value.split(",") if origin.strip()]
+        for origin in origins:
+            if origin == "*":
+                raise ValueError("wildcard '*' CORS origin is not permitted")
+            parsed = urlparse(origin)
+            if (
+                parsed.scheme not in {"http", "https"}
+                or not parsed.netloc
+                or parsed.path not in {"", "/"}
+            ):
+                raise ValueError(f"invalid CORS origin: '{origin}'")
+        return value
+
+    @model_validator(mode="after")
+    def validate_production_safety(self) -> "Settings":
+        if self.env == "production":
+            if "cors_origins" not in self.model_fields_set or not self.parsed_cors_origins():
+                raise ValueError(
+                    "EQUITYINTEL_CORS_ORIGINS must be explicitly configured in production"
+                )
+            if (
+                "database_url" not in self.model_fields_set
+                or self.database_url == "sqlite:///./equityintel.db"
+            ):
+                raise ValueError(
+                    "EQUITYINTEL_DATABASE_URL must be explicitly configured in production"
+                )
+        return self
+
     def parsed_cors_origins(self) -> list[str]:
         """Return non-empty CORS origin strings."""
-        return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+        return [
+            origin.strip().rstrip("/") for origin in self.cors_origins.split(",") if origin.strip()
+        ]
+
+    def redacted_database_url(self) -> str:
+        """Return database_url with any embedded credentials redacted."""
+        return redact_secrets(self.database_url)
 
 
 @lru_cache(maxsize=1)

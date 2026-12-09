@@ -8,6 +8,8 @@ from decimal import Decimal, InvalidOperation
 
 import httpx
 
+from app.security import redact_secrets, validate_http_url
+
 
 class ProviderFetchError(Exception):
     """Raised when the upstream market-data provider fails or times out."""
@@ -73,17 +75,23 @@ class NseBhavcopyAdapter:
 
     def fetch_csv(self, url: str, timeout_seconds: float = 15.0) -> str:
         """Fetch raw CSV text from an NSE endpoint."""
+        try:
+            validated_url = validate_http_url(url)
+        except ValueError as exc:
+            raise ProviderFetchError(str(exc)) from exc
         headers = {
             "User-Agent": "EQUITYINTEL-Research/1.0",
             "Accept": "text/csv,application/csv,text/plain,*/*",
         }
         try:
             with httpx.Client(timeout=timeout_seconds, follow_redirects=True) as client:
-                response = client.get(url, headers=headers)
+                response = client.get(validated_url, headers=headers)
                 response.raise_for_status()
                 return response.text
         except httpx.HTTPError as exc:
-            raise ProviderFetchError(f"NSE provider request failed: {exc}") from exc
+            raise ProviderFetchError(
+                f"NSE provider request failed: {redact_secrets(str(exc))}"
+            ) from exc
 
     def parse_csv(
         self,
@@ -110,11 +118,7 @@ class NseBhavcopyAdapter:
                 for norm_key, orig_key in normalized_fields.items()
             }
             symbol = _pick(row, "SYMBOL", "TCKRSYMB").upper()
-            series = (
-                row.get("SERIES")
-                or row.get("SCTYSRS")
-                or ""
-            ).upper()
+            series = (row.get("SERIES") or row.get("SCTYSRS") or "").upper()
 
             if symbol != target_symbol.upper():
                 continue

@@ -1,5 +1,6 @@
 """FastAPI router for T18 structured non-AI research reports and T19 PDF export."""
 
+import logging
 import re
 from typing import Annotated
 from uuid import UUID
@@ -18,6 +19,11 @@ from app.reports.schemas import (
     ResearchReportSummaryRead,
 )
 from app.securities.service import NotFoundError, ValidationDomainError
+from app.security import SecretRedactingFilter, redact_secrets, sanitize_download_filename
+
+logger = logging.getLogger("equityintel.reports")
+if not any(isinstance(f, SecretRedactingFilter) for f in logger.filters):
+    logger.addFilter(SecretRedactingFilter())
 
 router = APIRouter(prefix="/api/v1/reports", tags=["reports"])
 DbSession = Annotated[Session, Depends(get_db)]
@@ -112,9 +118,10 @@ def export_report_pdf(
     try:
         pdf_bytes = render_research_report_pdf(run)
     except Exception as exc:  # pragma: no cover - defensive 500 handler
+        logger.error("PDF render failed for report %s: %s", report_id, redact_secrets(str(exc)))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to render PDF for report {report_id}: {exc}",
+            detail="Failed to render PDF for the requested report.",
         ) from exc
 
     cover_sc = next(
@@ -126,7 +133,10 @@ def export_report_pdf(
         sec_info.get("symbol") or cover_sc.get("company_name") or str(run.company_id)[:8]
     )
     slug = re.sub(r"[^A-Za-z0-9_-]+", "_", raw_label).strip("_") or "report"
-    filename = f"{slug}_{run.as_of_date.isoformat()}_{str(run.id)[:8]}.pdf"
+    filename = sanitize_download_filename(
+        f"{slug}_{run.as_of_date.isoformat()}_{str(run.id)[:8]}.pdf",
+        fallback="research_report.pdf",
+    )
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
