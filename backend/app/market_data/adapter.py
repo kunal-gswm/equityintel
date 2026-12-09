@@ -20,6 +20,7 @@ ALLOWED_NSE_HOSTS: frozenset[str] = frozenset(
         "nsearchives.nseindia.com",
     }
 )
+ALLOWED_PROVIDER_PORTS: frozenset[int] = frozenset({443})
 MAX_PROVIDER_REDIRECTS = 3
 
 
@@ -101,8 +102,9 @@ class NseBhavcopyAdapter:
         try:
             current_url = validate_public_destination(
                 url,
-                require_https=False,
+                require_https=True,
                 allowed_hosts=self.allowed_hosts,
+                allowed_ports=ALLOWED_PROVIDER_PORTS,
             )
         except ValueError as exc:
             raise ProviderFetchError(str(exc)) from exc
@@ -139,6 +141,7 @@ class NseBhavcopyAdapter:
                                 candidate_url,
                                 require_https=True,
                                 allowed_hosts=self.allowed_hosts,
+                                allowed_ports=ALLOWED_PROVIDER_PORTS,
                             )
                         except ValueError as exc:
                             raise ProviderFetchError(str(exc)) from exc

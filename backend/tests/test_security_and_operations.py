@@ -253,7 +253,55 @@ def test_provider_fetch_normal_and_approved_https_redirect(
     with httpx.Client(transport=httpx.MockTransport(_handler), follow_redirects=False) as client:
         adapter = NseBhavcopyAdapter(client=client)
         assert "INFY,EQ" in adapter.fetch_csv("https://archives.nseindia.com/final.csv")
+        assert "INFY,EQ" in adapter.fetch_csv("https://archives.nseindia.com:443/final.csv")
         assert "INFY,EQ" in adapter.fetch_csv("https://www.nseindia.com/start.csv")
+
+    # Redirect to approved HTTPS hostname on explicit port 443 succeeds
+    def _port443_redirect(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://www.nseindia.com/start443.csv":
+            return httpx.Response(
+                302, headers={"Location": "https://archives.nseindia.com:443/final.csv"}
+            )
+        return httpx.Response(200, text="SYMBOL,SERIES,DATE1\nINFY,EQ,2026-12-08\n")
+
+    with httpx.Client(
+        transport=httpx.MockTransport(_port443_redirect), follow_redirects=False
+    ) as client:
+        adapter = NseBhavcopyAdapter(client=client)
+        assert "INFY,EQ" in adapter.fetch_csv("https://www.nseindia.com/start443.csv")
+
+
+@pytest.mark.parametrize(
+    ("initial_url", "expected_msg"),
+    [
+        ("http://www.nseindia.com/bhav.csv", "https"),
+        ("https://archives.nseindia.com:8443/bhav.csv", "port 8443"),
+        ("https://archives.nseindia.com:99999/bhav.csv", "invalid port"),
+    ],
+)
+def test_provider_initial_http_and_bad_ports_rejected_before_transport(
+    monkeypatch: pytest.MonkeyPatch,
+    initial_url: str,
+    expected_msg: str,
+) -> None:
+    """Initial HTTP URLs, non-443 ports, and malformed ports never reach HTTP transport."""
+    _mock_dns(
+        monkeypatch, {"www.nseindia.com": "93.184.216.34", "archives.nseindia.com": "93.184.216.35"}
+    )
+    transport_calls = 0
+
+    def _never_called(_request: httpx.Request) -> httpx.Response:
+        nonlocal transport_calls
+        transport_calls += 1
+        return httpx.Response(200, text="unexpected")
+
+    with httpx.Client(
+        transport=httpx.MockTransport(_never_called), follow_redirects=False
+    ) as client:
+        adapter = NseBhavcopyAdapter(client=client)
+        with pytest.raises(ProviderFetchError, match=expected_msg):
+            adapter.fetch_csv(initial_url)
+    assert transport_calls == 0
 
 
 @pytest.mark.parametrize(
@@ -268,6 +316,8 @@ def test_provider_fetch_normal_and_approved_https_redirect(
             "public",
         ),
         ("http://archives.nseindia.com/downgrade.csv", {}, "https"),
+        ("https://archives.nseindia.com:8443/altport.csv", {}, "port 8443"),
+        ("https://archives.nseindia.com:99999/badport.csv", {}, "invalid port"),
         ("https://evil.example.com/steal.csv", {}, "allowlist"),
         ("file:///etc/passwd", {}, "http or https"),
         ("", {}, "Location"),

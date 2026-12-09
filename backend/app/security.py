@@ -71,18 +71,27 @@ def validate_public_destination(
     *,
     require_https: bool = False,
     allowed_hosts: frozenset[str] | None = None,
+    allowed_ports: frozenset[int] | None = None,
 ) -> str:
-    """Validate URL scheme, allowlist membership, and that resolved IPs are public."""
+    """Validate URL scheme, port, allowlist membership, and that resolved IPs are public."""
     cleaned = validate_http_url(url)
     parsed = urlparse(cleaned)
     if require_https and parsed.scheme != "https":
-        raise ValueError("Redirect target must use https.")
+        raise ValueError("Destination URL must use https.")
+
+    try:
+        explicit_port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Destination URL has an invalid port.") from exc
+
+    port = explicit_port if explicit_port is not None else (443 if parsed.scheme == "https" else 80)
+    if allowed_ports is not None and port not in allowed_ports:
+        raise ValueError(f"Destination port {port} is not permitted.")
 
     hostname = (parsed.hostname or "").lower()
     if allowed_hosts is not None and hostname not in allowed_hosts:
         raise ValueError(f"Destination host '{hostname}' is not in the permitted host allowlist.")
 
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
     try:
         addr_infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
     except OSError as exc:
