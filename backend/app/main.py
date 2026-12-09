@@ -12,6 +12,7 @@ from app.market_data.router import router as market_data_router
 from app.provenance.router import router as provenance_router
 from app.quality.router import router as quality_router
 from app.ratios.router import router as ratios_router
+from app.reports.router import router as reports_router
 from app.risks.router import router as risks_router
 from app.sector_templates.router import router as sector_templates_router
 from app.securities.router import router as securities_router
@@ -61,6 +62,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(valuations_router)
     application.include_router(risks_router)
     application.include_router(frameworks_router)
+    application.include_router(reports_router)
 
     return application
 
