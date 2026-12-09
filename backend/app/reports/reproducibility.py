@@ -40,6 +40,7 @@ REPORT_CATALOGUE_REVISION = "1.0.0"
 
 SUPPORTED_CALCULATION_VERSIONS: dict[str, set[str]] = {
     "report_catalogue_version": {REPORT_CATALOGUE_VERSION},
+    "report_catalogue_revision": {REPORT_CATALOGUE_REVISION},
     "quality_rule_set_id": {quality_rules.RULE_SET_ID},
     "sector_template_catalogue_version": {sector_template_catalogue.CATALOGUE_VERSION},
     "ratio_catalogue_version": {ratios_catalogue.CATALOGUE_VERSION},
@@ -48,6 +49,12 @@ SUPPORTED_CALCULATION_VERSIONS: dict[str, set[str]] = {
     "valuation_formula_version": {valuations_catalogue.FORMULA_VERSION},
     "risk_rule_set_id": {risks_catalogue.RULE_SET_ID},
     "framework_catalogue_version": {frameworks_catalogue.CATALOGUE_VERSION},
+    "framework_catalogue_revision": {frameworks_catalogue.CATALOGUE_REVISION},
+}
+
+SUPPORTED_SECTOR_TEMPLATE_REVISIONS: dict[str, set[str]] = {
+    tid: {tmpl.revision}
+    for tid, tmpl in sector_template_catalogue.TEMPLATE_CATALOGUE.items()
 }
 
 
@@ -93,6 +100,34 @@ def canonical_json(data: Any) -> str:
 def compute_reproducibility_hash(manifest: dict[str, Any]) -> str:
     """Compute SHA-256 hex digest of a canonicalized reproducibility manifest."""
     return hashlib.sha256(canonical_json(manifest).encode("utf-8")).hexdigest()
+
+
+def compute_report_content_checksum(run: ResearchReportRun) -> str:
+    """Reconstruct canonical report payload from persisted run + sections and hash it."""
+    ordered_sections = sorted(run.sections, key=lambda s: s.section_order)
+    sections_spec = [
+        {
+            "section_key": s.section_key,
+            "section_title": s.section_title,
+            "section_order": s.section_order,
+            "coverage_status": s.coverage_status,
+            "summary_text": s.summary_text,
+            "structured_content_json": s.structured_content_json,
+            "claims_json": s.claims_json,
+            "missing_data_json": s.missing_data_json,
+            "limitations_json": s.limitations_json,
+        }
+        for s in ordered_sections
+    ]
+    canonical_payload = {
+        "input_snapshot": run.input_snapshot_json,
+        "data_coverage": run.data_coverage_json,
+        "missing_data": run.missing_data_json,
+        "limitations": run.limitations_json,
+        "methodology": run.methodology_json,
+        "sections": sections_spec,
+    }
+    return hashlib.sha256(canonical_json(canonical_payload).encode("utf-8")).hexdigest()
 
 
 def build_reproducibility_manifest(
@@ -349,14 +384,23 @@ def _find_unavailable_versions(calc_ids: dict[str, Any]) -> list[str]:
     unavailable: list[str] = []
     single_checks = [
         ("report_catalogue_version", calc_ids.get("report_catalogue_version")),
+        ("report_catalogue_revision", calc_ids.get("report_catalogue_revision")),
         ("quality_rule_set_id", calc_ids.get("quality_rule_set_id")),
         ("sector_template_catalogue_version", calc_ids.get("sector_template_catalogue_version")),
         ("risk_rule_set_id", calc_ids.get("risk_rule_set_id")),
         ("framework_catalogue_version", calc_ids.get("framework_catalogue_version")),
+        ("framework_catalogue_revision", calc_ids.get("framework_catalogue_revision")),
     ]
     for key, val in single_checks:
         if val is not None and val not in SUPPORTED_CALCULATION_VERSIONS[key]:
             unavailable.append(f"{key}:{val}")
+
+    tmpl_id = calc_ids.get("sector_template_id")
+    tmpl_rev = calc_ids.get("sector_template_revision")
+    if tmpl_id is not None:
+        supported_revs = SUPPORTED_SECTOR_TEMPLATE_REVISIONS.get(tmpl_id, set())
+        if tmpl_rev not in supported_revs:
+            unavailable.append(f"sector_template_revision:{tmpl_id}:{tmpl_rev}")
 
     list_checks = [
         ("ratio_catalogue_version", calc_ids.get("ratio_catalogue_versions") or []),
@@ -489,6 +533,24 @@ def verify_report_reproducibility(
             ],
         }
 
+    if compute_report_content_checksum(baseline) != baseline.content_checksum:
+        return {
+            "report_id": baseline.id,
+            "compared_report_id": candidate.id if candidate else None,
+            "status": "content_integrity_failed",
+            "manifest_valid": True,
+            "reproducibility_hash": baseline.reproducibility_hash,
+            "compared_reproducibility_hash": candidate.reproducibility_hash if candidate else None,
+            "content_checksum": baseline.content_checksum,
+            "compared_content_checksum": candidate.content_checksum if candidate else None,
+            "differences": [
+                "Persisted baseline report content_checksum does not match recomputed checksum "
+                "from stored run metadata and sections."
+            ],
+            "unavailable_calculation_versions": [],
+            "limitations": ["Baseline report output integrity validation failed."],
+        }
+
     if candidate is None:
         return {
             "report_id": baseline.id,
@@ -548,6 +610,24 @@ def verify_report_reproducibility(
             "limitations": [
                 "Compared run references unavailable calculation implementation version(s)."
             ],
+        }
+
+    if compute_report_content_checksum(candidate) != candidate.content_checksum:
+        return {
+            "report_id": baseline.id,
+            "compared_report_id": candidate.id,
+            "status": "content_integrity_failed",
+            "manifest_valid": True,
+            "reproducibility_hash": baseline.reproducibility_hash,
+            "compared_reproducibility_hash": candidate.reproducibility_hash,
+            "content_checksum": baseline.content_checksum,
+            "compared_content_checksum": candidate.content_checksum,
+            "differences": [
+                "Persisted compared report content_checksum does not match recomputed checksum "
+                "from stored run metadata and sections."
+            ],
+            "unavailable_calculation_versions": [],
+            "limitations": ["Compared report output integrity validation failed."],
         }
 
     m1 = baseline.reproducibility_manifest_json

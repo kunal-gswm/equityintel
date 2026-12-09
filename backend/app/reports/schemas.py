@@ -94,6 +94,7 @@ ReproducibilityStatus = Literal[
     "assumptions_or_config_changed",
     "output_mismatch_same_inputs",
     "manifest_integrity_failed",
+    "content_integrity_failed",
     "calculation_implementation_unavailable",
     "legacy_unverified",
 ]

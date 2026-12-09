@@ -54,21 +54,22 @@ Volatile audit timestamps (`ResearchReportRun.generated_at`) are excluded from t
 - **`reproducibility_hash`**: SHA-256 hex digest of the canonicalized `reproducibility_manifest_json`. Identifies the exact inputs, upstream artifacts, calculation versions, configuration, and assumptions.
 - **`content_checksum`**: SHA-256 hex digest of the canonicalized generated report payload (`input_snapshot`, `data_coverage`, `missing_data`, `limitations`, `methodology`, and `sections`). Identifies the generated structured report output.
 
-Keeping both hashes distinct enables `GET /api/v1/reports/{report_id}/reproducibility?compare_to={other_id}` to distinguish:
-- `exact_match`: identical `reproducibility_hash` and `content_checksum`.
-- `output_mismatch_same_inputs`: identical `reproducibility_hash` but differing `content_checksum`.
-- `calculation_version_changed`, `upstream_changed`, and `assumptions_or_config_changed`.
+Keeping both hashes distinct enables `GET /api/v1/reports/{report_id}/reproducibility?compare_to={other_id}` to:
+- Independently reconstruct the canonical report payload from the persisted `ResearchReportRun` and ordered `ResearchReportSection` records, recompute its SHA-256 checksum (`compute_report_content_checksum`), and fail with `content_integrity_failed` if any section summary, structured content, claims, or report metadata was modified without matching the stored `content_checksum`.
+- Classify verified runs into `exact_match`, `output_mismatch_same_inputs`, `calculation_version_changed`, `upstream_changed`, and `assumptions_or_config_changed`.
 
 ---
 
 ## 5. Immutable Runs, Scenarios, and Legacy Handling
 
-- `ResearchReportRun` remains strictly append-only; no update or delete endpoints exist.
+- `ResearchReportRun` and `ResearchReportSection` are strictly append-only; no update or delete endpoints exist, and SQLAlchemy `before_update` / `before_delete` ORM event listeners reject mutations or deletions through normal application persistence.
 - Scenarios are created via `POST /api/v1/reports/companies/{company_id}/generate` with optional `parent_run_id` and `scenario_label`. `parent_run_id` is validated to exist and belong to the same `company_id`. The parent run is never mutated.
 - Migration `0017_reproducibility_manifest` adds `parent_run_id`, `scenario_label`, `reproducibility_hash`, and `reproducibility_manifest_json` as nullable columns so pre-T21 historical runs remain readable without fabricating manifests. Verification of pre-T21 runs returns `legacy_unverified`.
 
 ---
 
-## 6. Historical Calculation-Version Limitations
+## 6. Historical Calculation-Version and Revision Limitations
 
-If a saved manifest references a calculation or catalogue version not present in `SUPPORTED_CALCULATION_VERSIONS`, verification returns `calculation_implementation_unavailable` and lists the unavailable version(s). The engine never silently substitutes a newer formula version and claims an exact historical replay.
+- `SUPPORTED_CALCULATION_VERSIONS` and `SUPPORTED_SECTOR_TEMPLATE_REVISIONS` validate every version and revision that materially affects report output: `report_catalogue_version` + `report_catalogue_revision`, `sector_template_catalogue_version` + `sector_template_revision` (per `sector_template_id`), `framework_catalogue_version` + `framework_catalogue_revision`, `quality_rule_set_id`, `ratio_catalogue_versions`, `growth_catalogue_versions`, `technical_catalogue_versions`, `valuation_formula_versions`, and `risk_rule_set_id`.
+- Systems that do not define a separate revision field (`fin_quality.v1`, `ratios.v1`, `growth.v1`, `technicals.v1`, `valuation.v1`, `risk_register.v1`) are validated by their exact version/rule-set identifier without inventing synthetic revision strings.
+- If a saved manifest references an unsupported version or revision, verification returns `calculation_implementation_unavailable` and lists the exact unsupported identifiers. The engine never silently substitutes a newer version or revision and claims an exact historical replay.

@@ -15,6 +15,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     Uuid,
+    event,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -125,3 +126,14 @@ class ResearchReportSection(Base):
     )
 
     report_run: Mapped["ResearchReportRun"] = relationship(back_populates="sections")
+
+
+def _reject_report_mutation(_mapper: Any, _connection: Any, target: Any) -> None:
+    raise ValueError(
+        f"{type(target).__name__} is append-only and cannot be updated or deleted."
+    )
+
+
+for _immutable_model in (ResearchReportRun, ResearchReportSection):
+    event.listen(_immutable_model, "before_update", _reject_report_mutation)
+    event.listen(_immutable_model, "before_delete", _reject_report_mutation)

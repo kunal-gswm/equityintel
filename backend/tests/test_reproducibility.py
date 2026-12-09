@@ -10,15 +10,19 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
-from sqlalchemy import inspect
+from sqlalchemy import inspect, text
 from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
 from app.db import Base, create_db_engine, create_session_factory, get_db
 from app.financials.models import FinancialPeriod
 from app.main import create_app
-from app.reports.models import ResearchReportRun
-from app.reports.reproducibility import canonical_json, compute_reproducibility_hash
+from app.reports.models import ResearchReportRun, ResearchReportSection
+from app.reports.reproducibility import (
+    canonical_json,
+    compute_report_content_checksum,
+    compute_reproducibility_hash,
+)
 from app.valuations.models import ValuationRun
 
 
@@ -411,10 +415,12 @@ def test_missing_mismatched_parent_and_tampered_manifest_validation(
     assert r_cross.status_code == 422
 
     # Tampered manifest hash -> manifest_integrity_failed
-    row = db_session.get(ResearchReportRun, UUID(parent_b["id"]))
-    assert row is not None
-    row.reproducibility_hash = "0" * 64
+    db_session.execute(
+        text("UPDATE research_report_runs SET reproducibility_hash = :h WHERE id = :id"),
+        {"h": "0" * 64, "id": UUID(parent_b["id"]).hex},
+    )
     db_session.commit()
+    db_session.expire_all()
     v_tampered = client.get(f"/api/v1/reports/{parent_b['id']}/reproducibility").json()
     assert v_tampered["status"] == "manifest_integrity_failed"
     assert v_tampered["manifest_valid"] is False
@@ -433,16 +439,173 @@ def test_output_mismatch_with_same_inputs_detected(
         json={"as_of_date": "2026-06-15", "security_id": ids["security_id"]},
     ).json()
 
+    # Simulate an output drift where r2's stored content and checksum are internally consistent
+    # yet differ from r1 despite identical reproducibility_hash.
+    db_session.execute(
+        text(
+            "UPDATE research_report_sections SET summary_text = :s "
+            "WHERE report_run_id = :rid AND section_key = 'executive_summary'"
+        ),
+        {"s": "Drifted output text", "rid": UUID(r2["id"]).hex},
+    )
+    db_session.flush()
+    db_session.expire_all()
     row2 = db_session.get(ResearchReportRun, UUID(r2["id"]))
     assert row2 is not None
-    row2.content_checksum = "f" * 64
+    new_cs = compute_report_content_checksum(row2)
+    db_session.execute(
+        text("UPDATE research_report_runs SET content_checksum = :cs WHERE id = :id"),
+        {"cs": new_cs, "id": UUID(r2["id"]).hex},
+    )
     db_session.commit()
+    db_session.expire_all()
 
     res = client.get(
         f"/api/v1/reports/{r1['id']}/reproducibility",
         params={"compare_to": r2["id"]},
     ).json()
     assert res["status"] == "output_mismatch_same_inputs"
+
+
+def test_content_integrity_verification_and_tampering_detection(
+    client: TestClient, db_session: Session
+) -> None:
+    ids = _seed_base_company(client, db_session, symbol="CINT", isin="INE001R01009")
+    base = client.post(
+        f"/api/v1/reports/companies/{ids['company_id']}/generate",
+        json={"as_of_date": "2026-06-15", "security_id": ids["security_id"]},
+    ).json()
+    cand = client.post(
+        f"/api/v1/reports/companies/{ids['company_id']}/generate",
+        json={"as_of_date": "2026-06-15", "security_id": ids["security_id"]},
+    ).json()
+
+    # 1. Unmodified persisted report passes output-integrity verification
+    ok_res = client.get(f"/api/v1/reports/{base['id']}/reproducibility").json()
+    assert ok_res["status"] == "verified_manifest"
+    assert ok_res["manifest_valid"] is True
+
+    # 2. Mutated candidate section summary_text without updating checksum -> detected
+    db_session.execute(
+        text(
+            "UPDATE research_report_sections SET summary_text = :s "
+            "WHERE report_run_id = :rid AND section_key = 'executive_summary'"
+        ),
+        {"s": "Tampered summary", "rid": UUID(cand["id"]).hex},
+    )
+    db_session.commit()
+    db_session.expire_all()
+    cand_tampered = client.get(
+        f"/api/v1/reports/{base['id']}/reproducibility",
+        params={"compare_to": cand["id"]},
+    ).json()
+    assert cand_tampered["status"] == "content_integrity_failed"
+
+    # 3. Mutated structured_content_json / claims_json on baseline -> detected
+    db_session.execute(
+        text(
+            "UPDATE research_report_sections SET claims_json = :c "
+            "WHERE report_run_id = :rid AND section_key = 'cover'"
+        ),
+        {
+            "c": '[{"claim_type":"reported_fact","label":"tampered","statement":"X"}]',
+            "rid": UUID(base["id"]).hex,
+        },
+    )
+    db_session.commit()
+    db_session.expire_all()
+    base_claims_tampered = client.get(
+        f"/api/v1/reports/{base['id']}/reproducibility"
+    ).json()
+    assert base_claims_tampered["status"] == "content_integrity_failed"
+
+    # 4. Mutated report metadata (limitations_json) on a fresh run -> detected
+    fresh = client.post(
+        f"/api/v1/reports/companies/{ids['company_id']}/generate",
+        json={"as_of_date": "2026-06-15", "security_id": ids["security_id"]},
+    ).json()
+    db_session.execute(
+        text("UPDATE research_report_runs SET limitations_json = :lim WHERE id = :id"),
+        {"lim": '["Tampered limitation"]', "id": UUID(fresh["id"]).hex},
+    )
+    db_session.commit()
+    db_session.expire_all()
+    meta_tampered = client.get(
+        f"/api/v1/reports/{fresh['id']}/reproducibility"
+    ).json()
+    assert meta_tampered["status"] == "content_integrity_failed"
+
+
+def test_unsupported_catalogue_and_template_revisions_rejected(
+    client: TestClient, db_session: Session
+) -> None:
+    ids = _seed_base_company(client, db_session, symbol="REVS", isin="INE001R01010")
+    cases = [
+        ("report_catalogue_revision", "0.9.0", "report_catalogue_revision:0.9.0"),
+        (
+            "sector_template_revision",
+            "0.9.0",
+            "sector_template_revision:non_financial_operating_company:0.9.0",
+        ),
+        ("framework_catalogue_revision", "0.9.0", "framework_catalogue_revision:0.9.0"),
+    ]
+    for field, bad_rev, expected_entry in cases:
+        rep = client.post(
+            f"/api/v1/reports/companies/{ids['company_id']}/generate",
+            json={"as_of_date": "2026-06-15", "security_id": ids["security_id"]},
+        ).json()
+        manifest = dict(rep["reproducibility_manifest_json"])
+        calc_ids = dict(manifest["calculation_identifiers"])
+        calc_ids[field] = bad_rev
+        manifest["calculation_identifiers"] = calc_ids
+        new_hash = compute_reproducibility_hash(manifest)
+        import json
+
+        db_session.execute(
+            text(
+                "UPDATE research_report_runs "
+                "SET reproducibility_manifest_json = :m, reproducibility_hash = :h "
+                "WHERE id = :id"
+            ),
+            {"m": json.dumps(manifest), "h": new_hash, "id": UUID(rep["id"]).hex},
+        )
+        db_session.commit()
+        db_session.expire_all()
+
+        res = client.get(f"/api/v1/reports/{rep['id']}/reproducibility").json()
+        assert res["status"] == "calculation_implementation_unavailable"
+        assert expected_entry in res["unavailable_calculation_versions"]
+
+
+def test_orm_update_and_delete_on_persisted_reports_rejected(
+    client: TestClient, db_session: Session
+) -> None:
+    ids = _seed_base_company(client, db_session, symbol="IMMU", isin="INE001R01011")
+    rep = client.post(
+        f"/api/v1/reports/companies/{ids['company_id']}/generate",
+        json={"as_of_date": "2026-06-15", "security_id": ids["security_id"]},
+    ).json()
+
+    run = db_session.get(ResearchReportRun, UUID(rep["id"]))
+    assert run is not None
+    run.scenario_label = "mutated_via_orm"
+    with pytest.raises(ValueError, match="append-only"):
+        db_session.commit()
+    db_session.rollback()
+
+    sec = db_session.query(ResearchReportSection).filter_by(report_run_id=UUID(rep["id"])).first()
+    assert sec is not None
+    sec.summary_text = "mutated_section"
+    with pytest.raises(ValueError, match="append-only"):
+        db_session.commit()
+    db_session.rollback()
+
+    run = db_session.get(ResearchReportRun, UUID(rep["id"]))
+    assert run is not None
+    db_session.delete(run)
+    with pytest.raises(ValueError, match="append-only"):
+        db_session.commit()
+    db_session.rollback()
 
 
 def test_legacy_run_readable_and_marked_legacy_unverified(
