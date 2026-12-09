@@ -1,8 +1,12 @@
-"""Fetch and SHA-256 verify TejHQ secondary market/actions fixtures atomically.
+"""Fetch and SHA-256 verify TejHQ secondary market/actions fixtures.
 
 TejHQ dataset artifacts (`tejhq/indian-markets`) are not redistributed in Git because
 the upstream MIT license covers pipeline code only, not exchange-derived data.
 Run this script before executing `tests/test_t22_pilot_validation.py` on a clean clone.
+
+Publication uses portable backup-and-replace with rollback on handled exceptions; it
+guarantees all-or-nothing staged validation prior to publication, not crash-atomic
+directory visibility across OS processes.
 """
 
 from __future__ import annotations
@@ -217,20 +221,32 @@ def _verify_staged_inventory(staged_dir: Path, expected: dict[str, str]) -> None
 
 
 def _publish_staged_dir(staged_dir: Path, target_dir: Path) -> None:
-    """Atomically replace target_dir with staged_dir, preserving target_dir on error."""
+    """Publish staged_dir via backup-and-replace with rollback on handled exceptions.
+
+    Note: Because `target_dir` is moved to a backup path before `staged_dir` is moved
+    into place, there is a brief window where `target_dir` is absent; this is not
+    crash-atomic directory replacement. If rollback itself fails, the backup directory
+    is preserved and an explicit error naming its path is raised.
+    """
     backup_dir: Path | None = None
     if target_dir.exists():
         backup_dir = Path(
             tempfile.mkdtemp(prefix=f".{target_dir.name}_backup_", dir=target_dir.parent)
         )
-        # Remove empty mkdtemp dir so os.replace/rename can move target_dir onto backup_dir
+        # Remove empty mkdtemp dir so os.replace can move target_dir onto backup_dir
         backup_dir.rmdir()
         os.replace(target_dir, backup_dir)
     try:
         os.replace(staged_dir, target_dir)
-    except Exception:
+    except Exception as publish_exc:
         if backup_dir is not None and backup_dir.exists() and not target_dir.exists():
-            os.replace(backup_dir, target_dir)
+            try:
+                os.replace(backup_dir, target_dir)
+            except Exception as rollback_exc:
+                raise RuntimeError(
+                    f"Fixture publication failed ({publish_exc}) and rollback failed; "
+                    f"preserved backup at '{backup_dir}'."
+                ) from rollback_exc
         raise
     else:
         if backup_dir is not None and backup_dir.exists():
@@ -242,7 +258,7 @@ def prepare_fixtures(
     manifest_path: Path = TEJHQ_MANIFEST,
     client: httpx.Client | None = None,
 ) -> dict[str, int]:
-    """Atomically download, verify, and publish all TejHQ dataset artifacts."""
+    """Stage, verify, and publish all TejHQ dataset artifacts with rollback on error."""
     tejhq_dir.parent.mkdir(parents=True, exist_ok=True)
     expected = load_expected_hashes(manifest_path)
 

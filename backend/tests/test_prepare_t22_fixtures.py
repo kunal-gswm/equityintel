@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 import pytest
 
-from scripts.prepare_t22_fixtures import fetch_paginated, prepare_fixtures
+from scripts.prepare_t22_fixtures import _publish_staged_dir, fetch_paginated, prepare_fixtures
 
 
 def _make_page_bytes(rows: list[dict[str, object]], num_rows_total: int) -> bytes:
@@ -314,4 +314,118 @@ def test_prepare_fixtures_cleans_staging_on_transport_error(
         prepare_fixtures(tejhq_dir=target_dir, manifest_path=manifest, client=client)
 
     assert not target_dir.exists()
+    assert [p for p in tmp_path.iterdir() if p.name.startswith(".tejhq")] == []
+
+
+def test_publish_backup_move_failure_leaves_original_intact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Failure moving existing target to backup leaves the original target intact."""
+    target_dir = tmp_path / "tejhq"
+    target_dir.mkdir()
+    (target_dir / "marker.txt").write_text("old", encoding="utf-8")
+    staged_dir = tmp_path / "staged"
+    staged_dir.mkdir()
+    (staged_dir / "marker.txt").write_text("new", encoding="utf-8")
+
+    def _fail_backup(src: Path, dst: Path) -> None:
+        raise OSError("backup move failed")
+
+    monkeypatch.setattr("scripts.prepare_t22_fixtures.os.replace", _fail_backup)
+    with pytest.raises(OSError, match="backup move failed"):
+        _publish_staged_dir(staged_dir, target_dir)
+
+    assert (target_dir / "marker.txt").read_text(encoding="utf-8") == "old"
+    assert [p for p in tmp_path.iterdir() if p.name.startswith(".tejhq")] == []
+
+
+def test_publish_staged_move_failure_restores_previous_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Failure moving staged dir into target restores the previous target and cleans backup."""
+    target_dir = tmp_path / "tejhq"
+    target_dir.mkdir()
+    (target_dir / "marker.txt").write_text("old", encoding="utf-8")
+    staged_dir = tmp_path / "staged"
+    staged_dir.mkdir()
+    (staged_dir / "marker.txt").write_text("new", encoding="utf-8")
+
+    real_replace = __import__("os").replace
+
+    def _fail_on_staged(src: Path, dst: Path) -> None:
+        if Path(src) == staged_dir:
+            raise OSError("publish move failed")
+        real_replace(src, dst)
+
+    monkeypatch.setattr("scripts.prepare_t22_fixtures.os.replace", _fail_on_staged)
+    with pytest.raises(OSError, match="publish move failed"):
+        _publish_staged_dir(staged_dir, target_dir)
+
+    assert (target_dir / "marker.txt").read_text(encoding="utf-8") == "old"
+    assert [p for p in tmp_path.iterdir() if p.name.startswith(".tejhq")] == []
+
+
+def test_publish_staged_move_failure_without_previous_target_leaves_no_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Failed publication when no previous target exists leaves no incomplete target dir."""
+    target_dir = tmp_path / "tejhq"
+    staged_dir = tmp_path / "staged"
+    staged_dir.mkdir()
+    (staged_dir / "marker.txt").write_text("new", encoding="utf-8")
+
+    def _fail_publish(src: Path, dst: Path) -> None:
+        raise OSError("publish failed")
+
+    monkeypatch.setattr("scripts.prepare_t22_fixtures.os.replace", _fail_publish)
+    with pytest.raises(OSError, match="publish failed"):
+        _publish_staged_dir(staged_dir, target_dir)
+
+    assert not target_dir.exists()
+    assert [p for p in tmp_path.iterdir() if p.name.startswith(".tejhq")] == []
+
+
+def test_publish_rollback_failure_preserves_backup_and_names_location(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If both publish and rollback fail, backup is preserved and named in the error."""
+    target_dir = tmp_path / "tejhq"
+    target_dir.mkdir()
+    (target_dir / "marker.txt").write_text("old", encoding="utf-8")
+    staged_dir = tmp_path / "staged"
+    staged_dir.mkdir()
+    (staged_dir / "marker.txt").write_text("new", encoding="utf-8")
+
+    real_replace = __import__("os").replace
+
+    def _fail_publish_and_rollback(src: Path, dst: Path) -> None:
+        if Path(src) == staged_dir:
+            raise OSError("publish failed")
+        if ".tejhq_backup_" in Path(src).name:
+            raise OSError("rollback failed")
+        real_replace(src, dst)
+
+    monkeypatch.setattr("scripts.prepare_t22_fixtures.os.replace", _fail_publish_and_rollback)
+    with pytest.raises(RuntimeError, match="preserved backup at") as exc_info:
+        _publish_staged_dir(staged_dir, target_dir)
+
+    backups = [p for p in tmp_path.iterdir() if p.name.startswith(".tejhq_backup_")]
+    assert len(backups) == 1
+    assert str(backups[0]) in str(exc_info.value)
+    assert (backups[0] / "marker.txt").read_text(encoding="utf-8") == "old"
+
+
+def test_publish_success_replaces_target_and_cleans_backup(tmp_path: Path) -> None:
+    """Successful publication leaves the complete new set and cleans backup directories."""
+    target_dir = tmp_path / "tejhq"
+    target_dir.mkdir()
+    (target_dir / "marker.txt").write_text("old", encoding="utf-8")
+    staged_dir = tmp_path / "staged"
+    staged_dir.mkdir()
+    (staged_dir / "marker.txt").write_text("new", encoding="utf-8")
+
+    _publish_staged_dir(staged_dir, target_dir)
+
+    assert (target_dir / "marker.txt").read_text(encoding="utf-8") == "new"
+    assert not staged_dir.exists()
     assert [p for p in tmp_path.iterdir() if p.name.startswith(".tejhq")] == []
