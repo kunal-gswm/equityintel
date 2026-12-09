@@ -220,7 +220,8 @@ def test_t22_actual_pilot_fixture_and_provenance(pilot_e2e_db: Session) -> None:
         ("2023-24", "consolidated", date(2024, 3, 31)),
         ("2024-25", "consolidated", date(2025, 3, 31)),
     ]
-    # Both FY25 and comparative FY24 come from 0001067491-25-000008/exv99w03.htm (filed 2025-04-17)
+    # Both FY25 and comparative FY24 come from 0001067491-25-000008/exv99w03.htm (filed 2025-04-17).
+    # 12:00 UTC is a normalized date-only timestamp convention, not an observed SEC filing time.
     assert infy_periods[0].published_at == datetime(2025, 4, 17, 12, 0)
     assert infy_periods[1].published_at == datetime(2025, 4, 17, 12, 0)
 

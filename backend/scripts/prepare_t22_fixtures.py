@@ -26,29 +26,42 @@ SPLIT = "train"
 PAGE_LENGTH = 100
 
 
-def _load_expected_hashes() -> dict[str, str]:
+def load_expected_hashes(manifest_path: Path = TEJHQ_MANIFEST) -> dict[str, str]:
+    """Load pinned filename -> SHA-256 mappings from TEJHQ_SHA256SUMS.txt."""
     expected: dict[str, str] = {}
-    for line in TEJHQ_MANIFEST.read_text(encoding="utf-8").splitlines():
+    for line in manifest_path.read_text(encoding="utf-8").splitlines():
         if line.strip():
             sha, fname = line.split(None, 1)
             expected[fname] = sha
     return expected
 
 
-def _fetch_paginated(
+def fetch_paginated(
     client: httpx.Client,
     *,
     config: str,
     where: str,
     prefix: str,
     expected: dict[str, str],
-) -> None:
+    out_dir: Path = TEJHQ_DIR,
+) -> list[dict[str, object]]:
+    """Fetch paginated HF datasets-server responses with fail-closed validation."""
+    expected_prefix_pages = {k for k in expected if k.startswith(f"{prefix}_page_")}
+    if not expected_prefix_pages:
+        raise ValueError(f"No expected page entries found in manifest for prefix '{prefix}'.")
+
     pages_meta: list[dict[str, object]] = []
     combined_rows: list[dict[str, object]] = []
+    staged_pages: dict[str, bytes] = {}
+    seen_offsets: set[int] = set()
     offset = 0
     total: int | None = None
 
     while True:
+        if offset in seen_offsets:
+            raise ValueError(f"Duplicate page offset {offset} for '{prefix}'.")
+        seen_offsets.add(offset)
+
         query = urlencode(
             {
                 "dataset": DATASET,
@@ -61,27 +74,57 @@ def _fetch_paginated(
         )
         url = f"{HF_FILTER_URL}?{query}"
         resp: httpx.Response | None = None
+        last_exc: Exception | None = None
         for attempt in range(4):
-            resp = client.get(url, timeout=30)
-            if resp.status_code not in {429, 500, 502, 503, 504}:
-                break
+            try:
+                resp = client.get(url, timeout=30)
+                if resp.status_code not in {429, 500, 502, 503, 504}:
+                    break
+            except httpx.TimeoutException as exc:
+                last_exc = exc
+                resp = None
             time.sleep(1.5 * (attempt + 1))
-        assert resp is not None
+        if resp is None:
+            raise RuntimeError(f"Request timed out for '{url}'") from last_exc
         resp.raise_for_status()
+
         page_file = f"{prefix}_page_{offset}.json"
+        if page_file not in expected_prefix_pages:
+            raise ValueError(
+                f"Unexpected page filename '{page_file}' not in expected manifest entries."
+            )
+
         page_bytes = resp.content
         sha = hashlib.sha256(page_bytes).hexdigest()
-        if page_file in expected and sha != expected[page_file]:
+        if sha != expected[page_file]:
             raise RuntimeError(
                 f"SHA-256 mismatch for {page_file}: expected {expected[page_file]}, got {sha}"
             )
-        (TEJHQ_DIR / page_file).write_bytes(page_bytes)
 
         payload = json.loads(page_bytes.decode("utf-8"))
-        rows = [item["row"] for item in payload.get("rows", [])]
+        if "num_rows_total" not in payload or "rows" not in payload:
+            raise ValueError(f"Malformed response payload for {page_file}.")
         num_rows_total = int(payload["num_rows_total"])
+        if num_rows_total <= 0:
+            raise ValueError(f"Non-positive num_rows_total={num_rows_total} for {page_file}.")
         if total is None:
             total = num_rows_total
+        elif num_rows_total != total:
+            raise ValueError(
+                f"Inconsistent num_rows_total on {page_file}: "
+                f"expected {total}, got {num_rows_total}."
+            )
+
+        rows = [item["row"] for item in payload["rows"]]
+        expected_rows = min(PAGE_LENGTH, total - offset)
+        if not rows and offset < total:
+            raise ValueError(f"Empty page {page_file} before expected total {total}.")
+        if len(rows) != expected_rows:
+            raise ValueError(
+                f"Unexpected row count on {page_file}: expected {expected_rows}, got {len(rows)}."
+            )
+
+        staged_pages[page_file] = page_bytes
         combined_rows.extend(rows)
         pages_meta.append(
             {
@@ -101,46 +144,65 @@ def _fetch_paginated(
             }
         )
         offset += len(rows)
-        if offset >= total or not rows:
+        if offset == total:
             break
 
-    (TEJHQ_DIR / f"{prefix}_pages.json").write_text(
+    assert total is not None
+    if len(combined_rows) != total:
+        raise ValueError(
+            f"Combined row count {len(combined_rows)} does not match num_rows_total={total}."
+        )
+    if set(staged_pages.keys()) != expected_prefix_pages:
+        missing = sorted(expected_prefix_pages - set(staged_pages.keys()))
+        extra = sorted(set(staged_pages.keys()) - expected_prefix_pages)
+        raise ValueError(
+            f"Fetched page set mismatch for '{prefix}': missing={missing}, extra={extra}."
+        )
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for page_file, page_bytes in staged_pages.items():
+        (out_dir / page_file).write_bytes(page_bytes)
+    (out_dir / f"{prefix}_pages.json").write_text(
         json.dumps(pages_meta, indent=2), encoding="utf-8"
     )
-    combined_file = f"{prefix}.json"
-    combined_bytes = json.dumps(combined_rows, indent=2).encode("utf-8")
-    (TEJHQ_DIR / combined_file).write_bytes(combined_bytes)
+    (out_dir / f"{prefix}.json").write_bytes(json.dumps(combined_rows, indent=2).encode("utf-8"))
+    return pages_meta
 
 
-def prepare_fixtures() -> dict[str, int]:
+def prepare_fixtures(
+    tejhq_dir: Path = TEJHQ_DIR,
+    manifest_path: Path = TEJHQ_MANIFEST,
+) -> dict[str, int]:
     """Download and verify all TejHQ dataset artifacts into the gitignored fixture cache."""
-    TEJHQ_DIR.mkdir(parents=True, exist_ok=True)
-    expected = _load_expected_hashes()
+    expected = load_expected_hashes(manifest_path)
     with httpx.Client() as client:
-        _fetch_paginated(
+        fetch_paginated(
             client,
             config="nse",
             where='"symbol"=\'IREDA\' AND "year">=2024',
             prefix="tejhq_nse_IREDA",
             expected=expected,
+            out_dir=tejhq_dir,
         )
-        _fetch_paginated(
+        fetch_paginated(
             client,
             config="nse",
             where='"symbol"=\'INFY\' AND "year">=2024',
             prefix="tejhq_nse_INFY",
             expected=expected,
+            out_dir=tejhq_dir,
         )
-        _fetch_paginated(
+        fetch_paginated(
             client,
             config="actions",
             where="\"symbol\"='INFY'",
             prefix="tejhq_actions_INFY",
             expected=expected,
+            out_dir=tejhq_dir,
         )
 
     for fname, exp_sha in expected.items():
-        path = TEJHQ_DIR / fname
+        path = tejhq_dir / fname
         if not path.is_file():
             raise RuntimeError(f"Missing prepared fixture: {path}")
         actual_sha = hashlib.sha256(path.read_bytes()).hexdigest()
