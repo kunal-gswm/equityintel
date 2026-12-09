@@ -1,4 +1,4 @@
-"""Fetch and SHA-256 verify TejHQ secondary market/actions fixtures for T22 validation.
+"""Fetch and SHA-256 verify TejHQ secondary market/actions fixtures atomically.
 
 TejHQ dataset artifacts (`tejhq/indian-markets`) are not redistributed in Git because
 the upstream MIT license covers pipeline code only, not exchange-derived data.
@@ -9,7 +9,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shutil
+import tempfile
 import time
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlencode
@@ -24,6 +28,13 @@ HF_FILTER_URL = "https://datasets-server.huggingface.co/filter"
 DATASET = "tejhq/indian-markets"
 SPLIT = "train"
 PAGE_LENGTH = 100
+TRANSIENT_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+MAX_HTTP_ATTEMPTS = 4
+QUERY_SPECS: tuple[tuple[str, str, str], ...] = (
+    ("nse", '"symbol"=\'IREDA\' AND "year">=2024', "tejhq_nse_IREDA"),
+    ("nse", '"symbol"=\'INFY\' AND "year">=2024', "tejhq_nse_INFY"),
+    ("actions", "\"symbol\"='INFY'", "tejhq_actions_INFY"),
+)
 
 
 def load_expected_hashes(manifest_path: Path = TEJHQ_MANIFEST) -> dict[str, str]:
@@ -34,6 +45,27 @@ def load_expected_hashes(manifest_path: Path = TEJHQ_MANIFEST) -> dict[str, str]
             sha, fname = line.split(None, 1)
             expected[fname] = sha
     return expected
+
+
+def _get_with_bounded_retry(client: httpx.Client, url: str) -> httpx.Response:
+    """Perform GET with bounded retries on transient 429/5xx or transport errors."""
+    last_exc: Exception | None = None
+    for attempt in range(MAX_HTTP_ATTEMPTS):
+        try:
+            resp = client.get(url, timeout=30)
+            if resp.status_code not in TRANSIENT_STATUS_CODES:
+                resp.raise_for_status()
+                return resp
+            if attempt == MAX_HTTP_ATTEMPTS - 1:
+                resp.raise_for_status()
+        except httpx.TransportError as exc:
+            last_exc = exc
+            if attempt == MAX_HTTP_ATTEMPTS - 1:
+                raise RuntimeError(
+                    f"Transport error after {MAX_HTTP_ATTEMPTS} attempts: {url}"
+                ) from exc
+        time.sleep(1.5 * (attempt + 1))
+    raise RuntimeError(f"Exhausted retries for '{url}'") from last_exc
 
 
 def fetch_paginated(
@@ -73,20 +105,7 @@ def fetch_paginated(
             }
         )
         url = f"{HF_FILTER_URL}?{query}"
-        resp: httpx.Response | None = None
-        last_exc: Exception | None = None
-        for attempt in range(4):
-            try:
-                resp = client.get(url, timeout=30)
-                if resp.status_code not in {429, 500, 502, 503, 504}:
-                    break
-            except httpx.TimeoutException as exc:
-                last_exc = exc
-                resp = None
-            time.sleep(1.5 * (attempt + 1))
-        if resp is None:
-            raise RuntimeError(f"Request timed out for '{url}'") from last_exc
-        resp.raise_for_status()
+        resp = _get_with_bounded_retry(client, url)
 
         page_file = f"{prefix}_page_{offset}.json"
         if page_file not in expected_prefix_pages:
@@ -169,45 +188,81 @@ def fetch_paginated(
     return pages_meta
 
 
-def prepare_fixtures(
-    tejhq_dir: Path = TEJHQ_DIR,
-    manifest_path: Path = TEJHQ_MANIFEST,
-) -> dict[str, int]:
-    """Download and verify all TejHQ dataset artifacts into the gitignored fixture cache."""
-    expected = load_expected_hashes(manifest_path)
-    with httpx.Client() as client:
-        fetch_paginated(
-            client,
-            config="nse",
-            where='"symbol"=\'IREDA\' AND "year">=2024',
-            prefix="tejhq_nse_IREDA",
-            expected=expected,
-            out_dir=tejhq_dir,
-        )
-        fetch_paginated(
-            client,
-            config="nse",
-            where='"symbol"=\'INFY\' AND "year">=2024',
-            prefix="tejhq_nse_INFY",
-            expected=expected,
-            out_dir=tejhq_dir,
-        )
-        fetch_paginated(
-            client,
-            config="actions",
-            where="\"symbol\"='INFY'",
-            prefix="tejhq_actions_INFY",
-            expected=expected,
-            out_dir=tejhq_dir,
-        )
-
+def _verify_staged_inventory(staged_dir: Path, expected: dict[str, str]) -> None:
+    """Verify all pinned pages, manifests, and combined row counts in staged_dir."""
     for fname, exp_sha in expected.items():
-        path = tejhq_dir / fname
+        path = staged_dir / fname
         if not path.is_file():
-            raise RuntimeError(f"Missing prepared fixture: {path}")
+            raise RuntimeError(f"Missing staged fixture: {path}")
         actual_sha = hashlib.sha256(path.read_bytes()).hexdigest()
         if actual_sha != exp_sha:
             raise RuntimeError(f"Checksum mismatch for {fname}: {actual_sha} != {exp_sha}")
+
+    for _, _, prefix in QUERY_SPECS:
+        manifest_file = staged_dir / f"{prefix}_pages.json"
+        combined_file = staged_dir / f"{prefix}.json"
+        if not manifest_file.is_file() or not combined_file.is_file():
+            raise RuntimeError(f"Missing staged manifest or combined dataset for '{prefix}'.")
+        pages_meta = json.loads(manifest_file.read_text(encoding="utf-8"))
+        combined_rows = json.loads(combined_file.read_text(encoding="utf-8"))
+        if not pages_meta:
+            raise RuntimeError(f"Empty manifest for '{prefix}'.")
+        advertised_total = int(pages_meta[0]["num_rows_total"])
+        if sum(int(p["returned_rows"]) for p in pages_meta) != advertised_total:
+            raise RuntimeError(f"Manifest row sum mismatch for '{prefix}'.")
+        if len(combined_rows) != advertised_total:
+            raise RuntimeError(
+                f"Combined row count {len(combined_rows)} != {advertised_total} for '{prefix}'."
+            )
+
+
+def _publish_staged_dir(staged_dir: Path, target_dir: Path) -> None:
+    """Atomically replace target_dir with staged_dir, preserving target_dir on error."""
+    backup_dir: Path | None = None
+    if target_dir.exists():
+        backup_dir = Path(
+            tempfile.mkdtemp(prefix=f".{target_dir.name}_backup_", dir=target_dir.parent)
+        )
+        # Remove empty mkdtemp dir so os.replace/rename can move target_dir onto backup_dir
+        backup_dir.rmdir()
+        os.replace(target_dir, backup_dir)
+    try:
+        os.replace(staged_dir, target_dir)
+    except Exception:
+        if backup_dir is not None and backup_dir.exists() and not target_dir.exists():
+            os.replace(backup_dir, target_dir)
+        raise
+    else:
+        if backup_dir is not None and backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+
+
+def prepare_fixtures(
+    tejhq_dir: Path = TEJHQ_DIR,
+    manifest_path: Path = TEJHQ_MANIFEST,
+    client: httpx.Client | None = None,
+) -> dict[str, int]:
+    """Atomically download, verify, and publish all TejHQ dataset artifacts."""
+    tejhq_dir.parent.mkdir(parents=True, exist_ok=True)
+    expected = load_expected_hashes(manifest_path)
+
+    with (
+        tempfile.TemporaryDirectory(prefix=".tejhq_staging_", dir=tejhq_dir.parent) as tmp_root,
+        nullcontext(client) if client is not None else httpx.Client() as http_client,
+    ):
+        staged_dir = Path(tmp_root) / "staged"
+        staged_dir.mkdir(parents=True, exist_ok=True)
+        for config, where, prefix in QUERY_SPECS:
+            fetch_paginated(
+                http_client,
+                config=config,
+                where=where,
+                prefix=prefix,
+                expected=expected,
+                out_dir=staged_dir,
+            )
+        _verify_staged_inventory(staged_dir, expected)
+        _publish_staged_dir(staged_dir, tejhq_dir)
 
     return {"verified_tejhq_files": len(expected)}
 
