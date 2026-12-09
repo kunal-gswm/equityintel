@@ -193,23 +193,50 @@ export function CompanyOnboardingPanel({
       )}
 
       {classification.onboarding_state === "classification_awaiting_review" && (
-        <div className="form-actions">
-          <button
-            type="button"
-            className="btn-primary"
-            disabled={submitting}
-            onClick={() => void handleReview("approve")}
-          >
-            Approve &amp; Assign Template
-          </button>
-          <button
-            type="button"
-            className="btn-secondary"
-            disabled={submitting}
-            onClick={() => void handleReview("reject")}
-          >
-            Reject Classification
-          </button>
+        <div className="surface-inset panel-stack">
+          <h3 className="sub-heading">Proposed Classification Evidence</h3>
+          <div className="meta-grid">
+            <span>
+              <strong>Source:</strong>{" "}
+              <span className="mono">{classification.classification_source ?? "Unavailable"}</span>
+            </span>
+            <span>
+              <strong>Source Reference:</strong>{" "}
+              <span className="mono">{classification.source_reference ?? "Unavailable"}</span>
+            </span>
+            <span>
+              <strong>Effective Date:</strong>{" "}
+              <span className="mono">{classification.effective_date ?? "Unavailable"}</span>
+            </span>
+            <span>
+              <strong>Review Status:</strong>{" "}
+              <span className="mono">{classification.review_status}</span>
+            </span>
+          </div>
+          {classification.raw_reported_text && (
+            <p className="muted-text">
+              <strong>Reported Classification:</strong>{" "}
+              <span className="mono">{classification.raw_reported_text}</span>
+            </p>
+          )}
+          <div className="form-actions">
+            <button
+              type="button"
+              className="btn-primary"
+              disabled={submitting}
+              onClick={() => void handleReview("approve")}
+            >
+              Approve &amp; Assign Template
+            </button>
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={submitting}
+              onClick={() => void handleReview("reject")}
+            >
+              Reject Classification
+            </button>
+          </div>
         </div>
       )}
 

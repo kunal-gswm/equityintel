@@ -6,6 +6,7 @@ import {
   extractFilenameFromContentDisposition,
 } from "@/lib/api/client";
 import type {
+  ClassificationCoverageRead,
   CompanyClassificationRead,
   CompanyClassificationReviewRequest,
   CompanyClassificationUpsertRequest,
@@ -78,6 +79,15 @@ export async function getCompanyClassification(
 ): Promise<CompanyClassificationRead> {
   return apiRequestJson<CompanyClassificationRead>(
     `/api/v1/securities/companies/${encodeURIComponent(companyId)}/classification`,
+    { signal },
+  );
+}
+
+export async function getClassificationCoverage(
+  signal?: AbortSignal,
+): Promise<ClassificationCoverageRead> {
+  return apiRequestJson<ClassificationCoverageRead>(
+    "/api/v1/securities/classification-coverage",
     { signal },
   );
 }

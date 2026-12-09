@@ -378,6 +378,7 @@ class CompanyClassificationRead(BaseModel):
     retrieved_at: datetime | None
     reviewed_by: str | None
     review_notes: str | None
+    raw_reported_text: str | None = None
     applicable_template_id: str | None
     applicable_template_name: str | None
     assignment_status: AssignmentStatus
@@ -386,3 +387,147 @@ class CompanyClassificationRead(BaseModel):
     active_assignment_effective_date: date | None
     onboarding_state: OnboardingState
     blocking_reason: str | None
+
+
+class ClassificationCoverageRead(BaseModel):
+    """Aggregate company classification and research-readiness coverage counts."""
+
+    total_companies: int
+    total_securities: int
+    classified_companies: int
+    pending_companies: int
+    verified_classifications: int
+    awaiting_review: int
+    unsupported_classifications: int
+    ambiguous_classifications: int
+    active_template_assignments: int
+    research_ready_companies: int
+
+
+class EnrichmentCandidatePreview(BaseModel):
+    """Candidate company eligible for profile enrichment."""
+
+    company_id: UUID
+    legal_name: str
+    common_name: str
+    symbols: list[str]
+    isins: list[str]
+    onboarding_state: OnboardingState
+
+
+class EnrichmentPreviewResponse(BaseModel):
+    """Bounded preview of companies missing classification."""
+
+    total_eligible: int
+    limit: int
+    exchange: ExchangeCode | None = None
+    candidates: list[EnrichmentCandidatePreview]
+
+
+class EnrichmentRecordInput(BaseModel):
+    """Single normalized or reported company classification record in a batch."""
+
+    company_id: UUID | None = None
+    isin: str | None = Field(default=None, min_length=12, max_length=12)
+    symbol: str | None = Field(default=None, max_length=32)
+    legal_name: str | None = Field(default=None, max_length=255)
+    sector: str | None = Field(default=None, max_length=120)
+    industry: str | None = Field(default=None, max_length=120)
+    source_classification_text: str | None = Field(default=None, max_length=2000)
+    source_reference: str = Field(min_length=1, max_length=512)
+    effective_date: date | None = None
+    classification_source: Literal[
+        "external_filing",
+        "exchange_disclosure",
+        "analyst_reviewed",
+    ] = "exchange_disclosure"
+    require_review: bool | None = None
+
+
+class BatchEnrichmentRequest(BaseModel):
+    """Bounded request to run or dry-run batch company profile enrichment."""
+
+    exchange: ExchangeCode | None = None
+    limit: int = Field(default=100, ge=1, le=500)
+    dry_run: bool = False
+    require_review: bool = True
+    auto_assign_template: bool = False
+    allow_overwrite_verified: bool = False
+    data_source_id: UUID | None = None
+    source_reference: str | None = Field(default=None, max_length=512)
+    csv_content: str | None = Field(default=None, min_length=1)
+    records: list[EnrichmentRecordInput] = Field(default_factory=list)
+    assigned_by: str = Field(default="batch_enrichment", min_length=1, max_length=120)
+
+    @model_validator(mode="after")
+    def validate_batch_input(self) -> "BatchEnrichmentRequest":
+        if not self.csv_content and not self.records:
+            raise ValueError("either csv_content or records must be provided")
+        if self.csv_content and self.records:
+            raise ValueError("provide either csv_content or records, not both")
+        if len(self.records) > self.limit:
+            raise ValueError(
+                f"records count ({len(self.records)}) exceeds batch limit ({self.limit})"
+            )
+        return self
+
+
+class BatchEnrichmentItemResult(BaseModel):
+    """Outcome for a single company/record in a batch enrichment run."""
+
+    row_number: int
+    company_id: UUID | None = None
+    isin: str | None = None
+    symbol: str | None = None
+    status: Literal[
+        "accepted",
+        "awaiting_review",
+        "unsupported",
+        "ambiguous",
+        "unchanged",
+        "skipped_protected",
+        "rejected",
+    ]
+    onboarding_state: OnboardingState | None = None
+    applicable_template_id: str | None = None
+    reason: str | None = None
+
+
+class BatchEnrichmentReport(BaseModel):
+    """Result summary for a controlled batch company-profile enrichment run."""
+
+    batch_id: UUID
+    dry_run: bool
+    duplicate_retrieval_skipped: bool = False
+    data_source_id: UUID | None = None
+    retrieval_id: UUID | None = None
+    raw_payload_id: UUID | None = None
+    payload_checksum: str
+    total_records: int
+    processed_count: int
+    accepted_count: int
+    awaiting_review_count: int
+    unsupported_count: int
+    ambiguous_count: int
+    unchanged_count: int
+    skipped_protected_count: int
+    rejected_count: int
+    assigned_templates_count: int
+    items: list[BatchEnrichmentItemResult] = Field(default_factory=list)
+    created_at: datetime
+
+
+class BatchEnrichmentSummary(BaseModel):
+    """Summary of a persisted batch enrichment run."""
+
+    batch_id: UUID
+    dry_run: bool
+    payload_checksum: str
+    total_records: int
+    accepted_count: int
+    awaiting_review_count: int
+    unsupported_count: int
+    ambiguous_count: int
+    rejected_count: int
+    assigned_templates_count: int
+    created_at: datetime

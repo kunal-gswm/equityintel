@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ReportHistoryList } from "@/features/reports/ReportHistoryList";
 import { ReportViewer } from "@/features/reports/ReportViewer";
+import { ClassificationCoverageBar } from "@/features/research/ClassificationCoverageBar";
 import { CompanyOnboardingPanel } from "@/features/research/CompanyOnboardingPanel";
 import { ReportGenerationForm } from "@/features/research/ReportGenerationForm";
 import { SecuritySearchPanel } from "@/features/research/SecuritySearchPanel";
@@ -40,6 +41,7 @@ export function ResearchWorkspace() {
   const [classification, setClassification] = useState<CompanyClassificationRead | null>(null);
   const [classificationLoading, setClassificationLoading] = useState(false);
   const [classificationError, setClassificationError] = useState<string | null>(null);
+  const [coverageRefreshKey, setCoverageRefreshKey] = useState(0);
   const [historyState, setHistoryState] = useState<HistoryState>({ kind: "idle" });
   const [reportState, setReportState] = useState<ReportDetailState>({ kind: "idle" });
 
@@ -195,6 +197,8 @@ export function ResearchWorkspace() {
           PDFs.
         </p>
         <div className="spacer-md" />
+        <ClassificationCoverageBar refreshKey={coverageRefreshKey} />
+        <div className="spacer-md" />
         <SecuritySearchPanel
           selectedSecurityId={selectedMatch?.security_id ?? null}
           onSelectSecurity={handleSelectSecurity}
@@ -232,7 +236,10 @@ export function ResearchWorkspace() {
             classification={classification}
             loading={classificationLoading}
             errorMessage={classificationError}
-            onClassificationUpdated={(next) => setClassification(next)}
+            onClassificationUpdated={(next) => {
+              setClassification(next);
+              setCoverageRefreshKey((k) => k + 1);
+            }}
           />
           <div className="spacer-md" />
           {classification?.onboarding_state === "research_ready" && (

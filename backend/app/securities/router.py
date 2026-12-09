@@ -7,13 +7,19 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from app.db import get_db
-from app.securities import classification, ingestion, service
+from app.securities import classification, enrichment, ingestion, service
 from app.securities.schemas import (
+    BatchEnrichmentReport,
+    BatchEnrichmentRequest,
+    BatchEnrichmentSummary,
+    ClassificationCoverageRead,
     CompanyClassificationRead,
     CompanyClassificationReviewRequest,
     CompanyClassificationUpsertRequest,
     CompanyCreate,
     CompanyRead,
+    EnrichmentPreviewResponse,
+    ExchangeCode,
     SecurityCreate,
     SecurityDetailRead,
     SecurityMasterCoverageRead,
@@ -54,6 +60,59 @@ def search_securities(
 def get_security_coverage(db: DbSession) -> SecurityMasterCoverageRead:
     """Return aggregate coverage statistics for the persisted security master."""
     return ingestion.get_security_master_coverage(db)
+
+
+@router.get("/classification-coverage", response_model=ClassificationCoverageRead)
+def get_classification_coverage_endpoint(db: DbSession) -> ClassificationCoverageRead:
+    """Return aggregate company classification and research-readiness coverage counts."""
+    return enrichment.get_classification_coverage(db)
+
+
+@router.get("/enrichment/preview", response_model=EnrichmentPreviewResponse)
+def preview_enrichment_endpoint(
+    db: DbSession,
+    exchange: Annotated[ExchangeCode | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+) -> EnrichmentPreviewResponse:
+    """Preview bounded list of companies eligible for profile enrichment."""
+    return enrichment.preview_enrichment_candidates(db, exchange=exchange, limit=limit)
+
+
+@router.post(
+    "/enrichment/batches",
+    response_model=BatchEnrichmentReport,
+    status_code=status.HTTP_201_CREATED,
+)
+def run_batch_enrichment_endpoint(
+    payload: BatchEnrichmentRequest,
+    db: DbSession,
+) -> BatchEnrichmentReport:
+    """Execute a controlled, bounded batch company-profile enrichment run."""
+    try:
+        return enrichment.run_batch_enrichment(db, payload)
+    except service.DomainError as exc:
+        _raise_http(exc)
+
+
+@router.get("/enrichment/batches", response_model=list[BatchEnrichmentSummary])
+def list_enrichment_batches_endpoint(
+    db: DbSession,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+) -> list[BatchEnrichmentSummary]:
+    """List persisted batch enrichment runs newest-first."""
+    return enrichment.list_enrichment_batches(db, limit=limit)
+
+
+@router.get("/enrichment/batches/{batch_id}", response_model=BatchEnrichmentReport)
+def get_enrichment_batch_endpoint(
+    batch_id: UUID,
+    db: DbSession,
+) -> BatchEnrichmentReport:
+    """Retrieve a persisted batch enrichment report by ID."""
+    try:
+        return enrichment.get_enrichment_batch(db, batch_id)
+    except service.DomainError as exc:
+        _raise_http(exc)
 
 
 @router.post(

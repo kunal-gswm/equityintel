@@ -1,0 +1,784 @@
+"""Controlled batch company-profile enrichment, coverage, and preview services."""
+
+import csv
+import io
+import json
+from datetime import UTC, date, datetime
+from typing import Any
+from uuid import UUID, uuid4
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.provenance.models import NormalizedRecord, RawPayload, SourceRetrieval
+from app.provenance.service import compute_sha256
+from app.sector_templates.catalogue import TEMPLATE_CATALOGUE
+from app.sector_templates.models import SectorTemplateAssignment
+from app.sector_templates.schemas import SectorTemplateAssignRequest
+from app.sector_templates.service import assign_sector_template
+from app.securities.classification import (
+    _deactivate_current_assignments,
+    _get_or_create_classification_source,
+    _match_exact_templates,
+)
+from app.securities.models import Company, IsinIssuer, Security
+from app.securities.schemas import (
+    BatchEnrichmentItemResult,
+    BatchEnrichmentReport,
+    BatchEnrichmentRequest,
+    BatchEnrichmentSummary,
+    ClassificationCoverageRead,
+    EnrichmentCandidatePreview,
+    EnrichmentPreviewResponse,
+    EnrichmentRecordInput,
+    ExchangeCode,
+    OnboardingState,
+)
+from app.securities.service import NotFoundError, ValidationDomainError
+
+
+def _latest_classification_map(db: Session) -> dict[UUID, dict[str, Any]]:
+    """Bulk-load the latest company_classification record per company_id (no N+1)."""
+    stmt = (
+        select(NormalizedRecord)
+        .where(
+            NormalizedRecord.record_domain == "company_classification",
+            NormalizedRecord.transformation_id == "company_classification.v1",
+        )
+        .order_by(NormalizedRecord.transformed_at.desc(), NormalizedRecord.created_at.desc())
+    )
+    latest_by_company: dict[UUID, dict[str, Any]] = {}
+    for rec in db.scalars(stmt).all():
+        data = rec.normalized_data_json or {}
+        raw_cid = data.get("company_id")
+        if not isinstance(raw_cid, str):
+            continue
+        try:
+            cid = UUID(raw_cid)
+        except ValueError:
+            continue
+        if cid not in latest_by_company:
+            latest_by_company[cid] = data
+    return latest_by_company
+
+
+def _evaluate_company_state(
+    company: Company,
+    cls_data: dict[str, Any] | None,
+    active_assignment: SectorTemplateAssignment | None,
+) -> tuple[str, OnboardingState]:
+    matched_id, is_ambiguous = _match_exact_templates(company.sector, company.industry)
+
+    if cls_data is not None:
+        cls_status = str(cls_data.get("classification_status", "pending"))
+        review_status = str(cls_data.get("review_status", "not_required"))
+    else:
+        if not company.sector and not company.industry:
+            cls_status = "pending"
+            review_status = "pending_review"
+        elif is_ambiguous:
+            cls_status = "ambiguous"
+            review_status = "pending_review"
+        elif matched_id is not None:
+            cls_status = "verified"
+            review_status = "not_required"
+        else:
+            cls_status = "unsupported"
+            review_status = "pending_review"
+
+    is_review_ok = review_status in {"not_required", "analyst_reviewed"}
+    is_verified_match = (
+        cls_status == "verified"
+        and is_review_ok
+        and not is_ambiguous
+        and matched_id is not None
+    )
+    has_matching_assignment = (
+        active_assignment is not None
+        and matched_id is not None
+        and active_assignment.template_id == matched_id
+    )
+
+    if is_verified_match and (has_matching_assignment or cls_data is None):
+        return cls_status, "research_ready"
+    if cls_status == "pending":
+        return cls_status, "classification_pending"
+    if cls_status in {"awaiting_review", "ambiguous"} or review_status == "pending_review":
+        return cls_status, "classification_awaiting_review"
+    if cls_status == "unsupported" or matched_id is None:
+        return cls_status, "unsupported_classification"
+    return cls_status, "template_assignment_pending"
+
+
+def get_classification_coverage(db: Session) -> ClassificationCoverageRead:
+    """Compute aggregate classification and research-readiness coverage across all companies."""
+    companies = list(db.scalars(select(Company)).all())
+    total_securities = db.scalar(select(func.count(Security.id))) or 0
+    active_assignments = {
+        a.company_id: a
+        for a in db.scalars(
+            select(SectorTemplateAssignment).where(SectorTemplateAssignment.is_current.is_(True))
+        ).all()
+    }
+    latest_cls = _latest_classification_map(db)
+
+    classified_companies = 0
+    pending_companies = 0
+    verified_classifications = 0
+    awaiting_review = 0
+    unsupported_classifications = 0
+    ambiguous_classifications = 0
+    research_ready_companies = 0
+
+    for company in companies:
+        if company.sector or company.industry:
+            classified_companies += 1
+        cls_status, onboarding_state = _evaluate_company_state(
+            company,
+            latest_cls.get(company.id),
+            active_assignments.get(company.id),
+        )
+        if cls_status == "pending":
+            pending_companies += 1
+        elif cls_status == "verified":
+            verified_classifications += 1
+        elif cls_status == "awaiting_review":
+            awaiting_review += 1
+        elif cls_status == "unsupported":
+            unsupported_classifications += 1
+        elif cls_status == "ambiguous":
+            ambiguous_classifications += 1
+
+        if onboarding_state == "research_ready":
+            research_ready_companies += 1
+
+    return ClassificationCoverageRead(
+        total_companies=len(companies),
+        total_securities=total_securities,
+        classified_companies=classified_companies,
+        pending_companies=pending_companies,
+        verified_classifications=verified_classifications,
+        awaiting_review=awaiting_review,
+        unsupported_classifications=unsupported_classifications,
+        ambiguous_classifications=ambiguous_classifications,
+        active_template_assignments=len(active_assignments),
+        research_ready_companies=research_ready_companies,
+    )
+
+
+def preview_enrichment_candidates(
+    db: Session,
+    *,
+    exchange: ExchangeCode | None = None,
+    limit: int = 100,
+) -> EnrichmentPreviewResponse:
+    """Return a bounded preview of companies currently missing classification."""
+    companies = {c.id: c for c in db.scalars(select(Company).order_by(Company.legal_name)).all()}
+    sec_stmt = select(Security)
+    if exchange is not None:
+        sec_stmt = sec_stmt.where(Security.exchange == exchange)
+    securities = list(db.scalars(sec_stmt).all())
+
+    secs_by_company: dict[UUID, list[Security]] = {}
+    for sec in securities:
+        secs_by_company.setdefault(sec.company_id, []).append(sec)
+
+    latest_cls = _latest_classification_map(db)
+    active_assignments = {
+        a.company_id: a
+        for a in db.scalars(
+            select(SectorTemplateAssignment).where(SectorTemplateAssignment.is_current.is_(True))
+        ).all()
+    }
+
+    eligible: list[EnrichmentCandidatePreview] = []
+    for cid, company in companies.items():
+        comp_secs = secs_by_company.get(cid, [])
+        if exchange is not None and not comp_secs:
+            continue
+        cls_status, onboarding_state = _evaluate_company_state(
+            company, latest_cls.get(cid), active_assignments.get(cid)
+        )
+        if cls_status != "pending":
+            continue
+        eligible.append(
+            EnrichmentCandidatePreview(
+                company_id=cid,
+                legal_name=company.legal_name,
+                common_name=company.common_name,
+                symbols=sorted({s.symbol for s in comp_secs}),
+                isins=sorted({s.isin for s in comp_secs}),
+                onboarding_state=onboarding_state,
+            )
+        )
+
+    return EnrichmentPreviewResponse(
+        total_eligible=len(eligible),
+        limit=limit,
+        exchange=exchange,
+        candidates=eligible[:limit],
+    )
+
+
+def _clean(val: str | None) -> str | None:
+    if val is None:
+        return None
+    cleaned = " ".join(val.strip().split())
+    return cleaned or None
+
+
+def _parse_enrichment_csv(
+    csv_content: str,
+    default_source_ref: str,
+    limit: int,
+) -> list[EnrichmentRecordInput]:
+    stripped = csv_content.lstrip("\ufeff")
+    reader = csv.DictReader(io.StringIO(stripped))
+    if not reader.fieldnames:
+        raise ValidationDomainError("enrichment CSV is empty or missing header row")
+
+    records: list[EnrichmentRecordInput] = []
+    for row in reader:
+        norm_row = {
+            (k.strip().upper() if k else ""): (v.strip() if v else "")
+            for k, v in row.items()
+        }
+        raw_cid = _clean(norm_row.get("COMPANY_ID"))
+        cid = UUID(raw_cid) if raw_cid else None
+        raw_eff = _clean(norm_row.get("EFFECTIVE_DATE"))
+        eff_date = date.fromisoformat(raw_eff) if raw_eff else None
+        raw_req_rev = _clean(norm_row.get("REQUIRE_REVIEW"))
+        req_rev = (
+            raw_req_rev.lower() in {"1", "true", "yes"}
+            if raw_req_rev is not None
+            else None
+        )
+        src_kind = _clean(norm_row.get("CLASSIFICATION_SOURCE")) or "exchange_disclosure"
+        if src_kind not in {"external_filing", "exchange_disclosure", "analyst_reviewed"}:
+            raise ValidationDomainError(f"unsupported classification_source '{src_kind}' in CSV")
+
+        records.append(
+            EnrichmentRecordInput(
+                company_id=cid,
+                isin=_clean(norm_row.get("ISIN") or norm_row.get("ISIN NUMBER")),
+                symbol=_clean(norm_row.get("SYMBOL")),
+                legal_name=_clean(norm_row.get("LEGAL_NAME") or norm_row.get("COMPANY_NAME")),
+                sector=_clean(norm_row.get("SECTOR")),
+                industry=_clean(norm_row.get("INDUSTRY")),
+                source_classification_text=_clean(
+                    norm_row.get("SOURCE_CLASSIFICATION_TEXT") or norm_row.get("RAW_CLASSIFICATION")
+                ),
+                source_reference=_clean(norm_row.get("SOURCE_REFERENCE")) or default_source_ref,
+                effective_date=eff_date,
+                classification_source=src_kind,  # type: ignore[arg-type]
+                require_review=req_rev,
+            )
+        )
+        if len(records) > limit:
+            raise ValidationDomainError(
+                f"CSV record count exceeds batch limit ({limit})"
+            )
+    return records
+
+
+def run_batch_enrichment(
+    db: Session,
+    payload: BatchEnrichmentRequest,
+) -> BatchEnrichmentReport:
+    """Execute a controlled, idempotent, provenance-tracked batch enrichment run."""
+    default_source_ref = payload.source_reference or "batch:company_profile_enrichment"
+    records = (
+        _parse_enrichment_csv(payload.csv_content, default_source_ref, payload.limit)
+        if payload.csv_content is not None
+        else list(payload.records)
+    )
+    if not records:
+        raise ValidationDomainError("enrichment batch contains zero records")
+
+    dominant_source_kind = records[0].classification_source
+    source = _get_or_create_classification_source(
+        db,
+        classification_source=dominant_source_kind,
+        data_source_id=payload.data_source_id,
+    )
+
+    raw_batch_text = payload.csv_content or json.dumps(
+        [r.model_dump(mode="json") for r in records],
+        sort_keys=True,
+    )
+    checksum = compute_sha256(raw_batch_text)
+    now_utc = datetime.now(UTC)
+    batch_id = uuid4()
+
+    # Prevent duplicate re-processing of identical batch payloads when not dry-run
+    if not payload.dry_run:
+        existing_retrieval = db.scalars(
+            select(SourceRetrieval).where(
+                SourceRetrieval.data_source_id == source.id,
+                SourceRetrieval.payload_checksum == checksum,
+                SourceRetrieval.retrieval_status.in_(["succeeded", "partial"]),
+            )
+        ).first()
+        if existing_retrieval is not None:
+            prior_batch_norm = db.scalars(
+                select(NormalizedRecord).where(
+                    NormalizedRecord.retrieval_id == existing_retrieval.id,
+                    NormalizedRecord.record_domain == "company_enrichment_batch",
+                )
+            ).first()
+            if prior_batch_norm is not None:
+                prior_data = prior_batch_norm.normalized_data_json or {}
+                return BatchEnrichmentReport(
+                    batch_id=UUID(prior_data["batch_id"]),
+                    dry_run=False,
+                    duplicate_retrieval_skipped=True,
+                    data_source_id=source.id,
+                    retrieval_id=existing_retrieval.id,
+                    raw_payload_id=prior_batch_norm.raw_payload_id,
+                    payload_checksum=checksum,
+                    total_records=prior_data.get("total_records", len(records)),
+                    processed_count=0,
+                    accepted_count=prior_data.get("accepted_count", 0),
+                    awaiting_review_count=prior_data.get("awaiting_review_count", 0),
+                    unsupported_count=prior_data.get("unsupported_count", 0),
+                    ambiguous_count=prior_data.get("ambiguous_count", 0),
+                    unchanged_count=len(records),
+                    skipped_protected_count=prior_data.get("skipped_protected_count", 0),
+                    rejected_count=prior_data.get("rejected_count", 0),
+                    assigned_templates_count=0,
+                    items=[],
+                    created_at=now_utc,
+                )
+
+    # Bulk-load lookups (zero N+1 queries)
+    companies_by_id = {c.id: c for c in db.scalars(select(Company)).all()}
+    isin_to_company = {
+        ii.isin: ii.company_id for ii in db.scalars(select(IsinIssuer)).all()
+    }
+    sec_stmt = select(Security)
+    if payload.exchange is not None:
+        sec_stmt = sec_stmt.where(Security.exchange == payload.exchange)
+    symbol_to_companies: dict[str, set[UUID]] = {}
+    for sec in db.scalars(sec_stmt).all():
+        symbol_to_companies.setdefault(sec.symbol.upper(), set()).add(sec.company_id)
+
+    latest_cls = _latest_classification_map(db)
+    active_assignments = {
+        a.company_id: a
+        for a in db.scalars(
+            select(SectorTemplateAssignment).where(SectorTemplateAssignment.is_current.is_(True))
+        ).all()
+    }
+
+    # Detect in-batch conflicting records for the same resolved company
+    batch_seen_cls: dict[UUID, tuple[str | None, str | None]] = {}
+    conflicting_company_ids: set[UUID] = set()
+    resolved_company_ids: list[UUID | None] = []
+    for rec in records:
+        cid: UUID | None = None
+        if rec.company_id is not None:
+            cid = rec.company_id if rec.company_id in companies_by_id else None
+        elif rec.isin is not None:
+            cid = isin_to_company.get(rec.isin.strip().upper())
+        elif rec.symbol is not None:
+            sym_matches = symbol_to_companies.get(rec.symbol.strip().upper(), set())
+            if len(sym_matches) == 1:
+                cid = next(iter(sym_matches))
+        resolved_company_ids.append(cid)
+        if cid is not None:
+            sig = (_clean(rec.sector), _clean(rec.industry))
+            name_ok = (
+                rec.legal_name is None
+                or rec.legal_name.strip().lower() == companies_by_id[cid].legal_name.strip().lower()
+            )
+            if (sig[0] or sig[1]) and name_ok:
+                if cid in batch_seen_cls and batch_seen_cls[cid] != sig:
+                    conflicting_company_ids.add(cid)
+                else:
+                    batch_seen_cls[cid] = sig
+
+    retrieval: SourceRetrieval | None = None
+    raw_payload: RawPayload | None = None
+    if not payload.dry_run:
+        retrieval = SourceRetrieval(
+            data_source_id=source.id,
+            retrieved_at=now_utc,
+            published_at=None,
+            retrieval_status="succeeded",
+            source_reference=default_source_ref,
+            payload_checksum=checksum,
+            metadata_json={"workflow": "company_enrichment_batch", "batch_id": str(batch_id)},
+        )
+        db.add(retrieval)
+        db.flush()
+
+        raw_payload = RawPayload(
+            retrieval_id=retrieval.id,
+            content_type="text/csv" if payload.csv_content is not None else "application/json",
+            raw_content=raw_batch_text,
+            payload_checksum=checksum,
+            byte_size=len(raw_batch_text.encode("utf-8")),
+        )
+        db.add(raw_payload)
+        db.flush()
+
+    items: list[BatchEnrichmentItemResult] = []
+    accepted_count = 0
+    awaiting_review_count = 0
+    unsupported_count = 0
+    ambiguous_count = 0
+    unchanged_count = 0
+    skipped_protected_count = 0
+    rejected_count = 0
+    assigned_templates_count = 0
+    processed_companies: set[UUID] = set()
+
+    for idx, (rec, cid) in enumerate(zip(records, resolved_company_ids, strict=True), start=1):
+        if cid is None:
+            rejected_count += 1
+            items.append(
+                BatchEnrichmentItemResult(
+                    row_number=idx,
+                    company_id=rec.company_id,
+                    isin=rec.isin,
+                    symbol=rec.symbol,
+                    status="rejected",
+                    reason="unable to resolve unique company from company_id, ISIN, or symbol",
+                )
+            )
+            continue
+
+        company = companies_by_id[cid]
+        if rec.isin is not None:
+            mapped_cid = isin_to_company.get(rec.isin.strip().upper())
+            if mapped_cid is not None and mapped_cid != cid:
+                rejected_count += 1
+                items.append(
+                    BatchEnrichmentItemResult(
+                        row_number=idx,
+                        company_id=cid,
+                        isin=rec.isin,
+                        symbol=rec.symbol,
+                        status="rejected",
+                        reason=f"ISIN {rec.isin} belongs to a different company",
+                    )
+                )
+                continue
+
+        if rec.legal_name is not None:
+            if rec.legal_name.strip().lower() != company.legal_name.strip().lower():
+                rejected_count += 1
+                items.append(
+                    BatchEnrichmentItemResult(
+                        row_number=idx,
+                        company_id=cid,
+                        isin=rec.isin,
+                        symbol=rec.symbol,
+                        status="rejected",
+                        reason=(
+                            f"legal_name mismatch: expected '{company.legal_name}', "
+                            f"got '{rec.legal_name}'"
+                        ),
+                    )
+                )
+                continue
+
+        if cid in conflicting_company_ids:
+            if cid in processed_companies:
+                rejected_count += 1
+                items.append(
+                    BatchEnrichmentItemResult(
+                        row_number=idx,
+                        company_id=cid,
+                        isin=rec.isin,
+                        symbol=rec.symbol,
+                        status="rejected",
+                        reason="duplicate conflicting record in batch",
+                    )
+                )
+                continue
+            processed_companies.add(cid)
+            ambiguous_count += 1
+            items.append(
+                BatchEnrichmentItemResult(
+                    row_number=idx,
+                    company_id=cid,
+                    isin=rec.isin,
+                    symbol=rec.symbol,
+                    status="ambiguous",
+                    onboarding_state="classification_awaiting_review",
+                    reason="conflicting sector/industry records within batch; requires review",
+                )
+            )
+            continue
+
+        if cid in processed_companies:
+            unchanged_count += 1
+            items.append(
+                BatchEnrichmentItemResult(
+                    row_number=idx,
+                    company_id=cid,
+                    isin=rec.isin,
+                    symbol=rec.symbol,
+                    status="unchanged",
+                    reason="duplicate identical record in batch skipped",
+                )
+            )
+            continue
+        processed_companies.add(cid)
+
+        sector = _clean(rec.sector)
+        industry = _clean(rec.industry)
+        if not sector and not industry:
+            rejected_count += 1
+            items.append(
+                BatchEnrichmentItemResult(
+                    row_number=idx,
+                    company_id=cid,
+                    isin=rec.isin,
+                    symbol=rec.symbol,
+                    status="rejected",
+                    onboarding_state="classification_pending",
+                    reason="missing sector and industry",
+                )
+            )
+            continue
+
+        existing_cls = latest_cls.get(cid)
+        if (
+            existing_cls is not None
+            and existing_cls.get("classification_status") == "verified"
+            and existing_cls.get("review_status") == "analyst_reviewed"
+            and not payload.allow_overwrite_verified
+        ):
+            skipped_protected_count += 1
+            items.append(
+                BatchEnrichmentItemResult(
+                    row_number=idx,
+                    company_id=cid,
+                    isin=rec.isin,
+                    symbol=rec.symbol,
+                    status="skipped_protected",
+                    onboarding_state="research_ready"
+                    if cid in active_assignments
+                    else "template_assignment_pending",
+                    applicable_template_id=existing_cls.get("applicable_template_id"),
+                    reason="existing analyst-reviewed verified classification preserved",
+                )
+            )
+            continue
+
+        eff_date = rec.effective_date or now_utc.date()
+        require_review = (
+            rec.require_review if rec.require_review is not None else payload.require_review
+        )
+        matched_id, is_ambiguous = _match_exact_templates(sector, industry)
+
+        if is_ambiguous:
+            cls_status = "ambiguous"
+            rev_status = "pending_review"
+            item_status: Any = "ambiguous"
+            onboarding_state: OnboardingState = "classification_awaiting_review"
+            ambiguous_count += 1
+        elif require_review:
+            cls_status = "awaiting_review"
+            rev_status = "pending_review"
+            item_status = "awaiting_review"
+            onboarding_state = "classification_awaiting_review"
+            awaiting_review_count += 1
+        elif matched_id is not None:
+            cls_status = "verified"
+            rev_status = (
+                "analyst_reviewed"
+                if rec.classification_source == "analyst_reviewed"
+                else "not_required"
+            )
+            item_status = "accepted"
+            accepted_count += 1
+            onboarding_state = (
+                "research_ready"
+                if payload.auto_assign_template
+                or (
+                    cid in active_assignments
+                    and active_assignments[cid].template_id == matched_id
+                )
+                else "template_assignment_pending"
+            )
+        else:
+            cls_status = "unsupported"
+            rev_status = "pending_review"
+            item_status = "unsupported"
+            onboarding_state = "unsupported_classification"
+            unsupported_count += 1
+
+        if not payload.dry_run and retrieval is not None and raw_payload is not None:
+            company.sector = sector
+            company.industry = industry
+            norm_data = {
+                "company_id": str(cid),
+                "sector": sector,
+                "industry": industry,
+                "classification_status": cls_status,
+                "review_status": rev_status,
+                "classification_source": rec.classification_source,
+                "effective_date": eff_date.isoformat(),
+                "reviewed_by": (
+                    payload.assigned_by if rev_status == "analyst_reviewed" else None
+                ),
+                "review_notes": rec.source_classification_text,
+                "applicable_template_id": matched_id,
+                "batch_id": str(batch_id),
+            }
+            db.add(
+                NormalizedRecord(
+                    data_source_id=source.id,
+                    retrieval_id=retrieval.id,
+                    raw_payload_id=raw_payload.id,
+                    security_id=None,
+                    record_domain="company_classification",
+                    transformation_id="company_classification.v1",
+                    transformed_at=now_utc,
+                    normalization_status="normalized",
+                    normalized_data_json=norm_data,
+                    notes=rec.source_reference,
+                )
+            )
+            if cls_status != "verified" or matched_id is None:
+                _deactivate_current_assignments(db, cid)
+            elif payload.auto_assign_template and matched_id in TEMPLATE_CATALOGUE:
+                cur_assign = active_assignments.get(cid)
+                if cur_assign is None or cur_assign.template_id != matched_id:
+                    assign_src = (
+                        "manual"
+                        if rec.classification_source == "analyst_reviewed"
+                        else "exact_classification"
+                    )
+                    new_assign = assign_sector_template(
+                        db,
+                        cid,
+                        SectorTemplateAssignRequest(
+                            template_id=matched_id,
+                            assignment_reason=(
+                                f"Batch enrichment ({batch_id}): {rec.source_reference}"
+                            ),
+                            effective_date=eff_date,
+                            assigned_by=payload.assigned_by,
+                            assignment_source=assign_src,
+                        ),
+                    )
+                    active_assignments[cid] = new_assign
+                    assigned_templates_count += 1
+
+        items.append(
+            BatchEnrichmentItemResult(
+                row_number=idx,
+                company_id=cid,
+                isin=rec.isin,
+                symbol=rec.symbol,
+                status=item_status,
+                onboarding_state=onboarding_state,
+                applicable_template_id=matched_id,
+            )
+        )
+
+    report = BatchEnrichmentReport(
+        batch_id=batch_id,
+        dry_run=payload.dry_run,
+        duplicate_retrieval_skipped=False,
+        data_source_id=source.id,
+        retrieval_id=retrieval.id if retrieval else None,
+        raw_payload_id=raw_payload.id if raw_payload else None,
+        payload_checksum=checksum,
+        total_records=len(records),
+        processed_count=len(records),
+        accepted_count=accepted_count,
+        awaiting_review_count=awaiting_review_count,
+        unsupported_count=unsupported_count,
+        ambiguous_count=ambiguous_count,
+        unchanged_count=unchanged_count,
+        skipped_protected_count=skipped_protected_count,
+        rejected_count=rejected_count,
+        assigned_templates_count=assigned_templates_count,
+        items=items,
+        created_at=now_utc,
+    )
+
+    if not payload.dry_run and retrieval is not None and raw_payload is not None:
+        has_failures = rejected_count > 0
+        retrieval.retrieval_status = (
+            "partial"
+            if has_failures and (accepted_count + awaiting_review_count + unsupported_count) > 0
+            else ("failed" if has_failures and len(records) == rejected_count else "succeeded")
+        )
+        if retrieval.retrieval_status == "failed":
+            retrieval.error_detail = f"All {rejected_count} record(s) rejected during validation."
+        retrieval.metadata_json = {
+            "workflow": "company_enrichment_batch",
+            "batch_id": str(batch_id),
+            "total_records": len(records),
+            "accepted_count": accepted_count,
+            "awaiting_review_count": awaiting_review_count,
+            "rejected_count": rejected_count,
+        }
+        db.add(
+            NormalizedRecord(
+                data_source_id=source.id,
+                retrieval_id=retrieval.id,
+                raw_payload_id=raw_payload.id,
+                security_id=None,
+                record_domain="company_enrichment_batch",
+                transformation_id="company_enrichment_batch.v1",
+                transformed_at=now_utc,
+                normalization_status="normalized" if not has_failures else "partial",
+                normalized_data_json=report.model_dump(mode="json"),
+                notes=f"Batch enrichment {batch_id}",
+            )
+        )
+        db.commit()
+
+    return report
+
+
+def list_enrichment_batches(db: Session, *, limit: int = 20) -> list[BatchEnrichmentSummary]:
+    """List persisted batch enrichment runs newest-first."""
+    stmt = (
+        select(NormalizedRecord)
+        .where(
+            NormalizedRecord.record_domain == "company_enrichment_batch",
+            NormalizedRecord.transformation_id == "company_enrichment_batch.v1",
+        )
+        .order_by(NormalizedRecord.transformed_at.desc(), NormalizedRecord.created_at.desc())
+        .limit(limit)
+    )
+    summaries: list[BatchEnrichmentSummary] = []
+    for rec in db.scalars(stmt).all():
+        data = rec.normalized_data_json or {}
+        summaries.append(
+            BatchEnrichmentSummary(
+                batch_id=UUID(data["batch_id"]),
+                dry_run=bool(data.get("dry_run", False)),
+                payload_checksum=str(data.get("payload_checksum", "")),
+                total_records=int(data.get("total_records", 0)),
+                accepted_count=int(data.get("accepted_count", 0)),
+                awaiting_review_count=int(data.get("awaiting_review_count", 0)),
+                unsupported_count=int(data.get("unsupported_count", 0)),
+                ambiguous_count=int(data.get("ambiguous_count", 0)),
+                rejected_count=int(data.get("rejected_count", 0)),
+                assigned_templates_count=int(data.get("assigned_templates_count", 0)),
+                created_at=datetime.fromisoformat(str(data["created_at"])),
+            )
+        )
+    return summaries
+
+
+def get_enrichment_batch(db: Session, batch_id: UUID) -> BatchEnrichmentReport:
+    """Retrieve a persisted batch enrichment report by batch_id."""
+    stmt = select(NormalizedRecord).where(
+        NormalizedRecord.record_domain == "company_enrichment_batch",
+        NormalizedRecord.transformation_id == "company_enrichment_batch.v1",
+    )
+    for rec in db.scalars(stmt).all():
+        data = rec.normalized_data_json or {}
+        if data.get("batch_id") == str(batch_id):
+            return BatchEnrichmentReport.model_validate(data)
+    raise NotFoundError(f"enrichment batch {batch_id} not found")

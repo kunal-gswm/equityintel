@@ -197,6 +197,7 @@ export interface CompanyClassificationRead {
   retrieved_at: string | null;
   reviewed_by: string | null;
   review_notes: string | null;
+  raw_reported_text?: string | null;
   applicable_template_id: string | null;
   applicable_template_name: string | null;
   assignment_status: AssignmentStatus;
@@ -236,4 +237,17 @@ export interface SectorTemplateAssignRequest {
   effective_date: string;
   assigned_by?: string;
   assignment_source?: "manual" | "exact_classification" | "system";
+}
+
+export interface ClassificationCoverageRead {
+  total_companies: number;
+  total_securities: number;
+  classified_companies: number;
+  pending_companies: number;
+  verified_classifications: number;
+  awaiting_review: number;
+  unsupported_classifications: number;
+  ambiguous_classifications: number;
+  active_template_assignments: number;
+  research_ready_companies: number;
 }
