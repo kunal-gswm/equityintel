@@ -199,3 +199,65 @@ class SecuritySearchResponse(BaseModel):
     query: str
     resolution_status: ResolutionStatus
     matches: list[SecuritySearchMatch]
+
+
+class SecurityMasterIngestRequest(BaseModel):
+    """Request payload to ingest a permitted NSE or BSE security-master reference CSV."""
+
+    data_source_id: UUID | None = None
+    exchange: ExchangeCode = "NSE"
+    csv_content: str | None = Field(default=None, min_length=1)
+    source_url: str | None = Field(default=None, max_length=512)
+    source_reference: str | None = Field(default=None, max_length=512)
+    as_of_date: date | None = None
+    fail_on_invalid: bool = False
+
+    @model_validator(mode="after")
+    def validate_payload_source(self) -> "SecurityMasterIngestRequest":
+        if not self.csv_content and not self.source_url:
+            raise ValueError("either csv_content or source_url must be provided")
+        if self.csv_content and self.source_url:
+            raise ValueError("provide either csv_content or source_url, not both")
+        return self
+
+
+class SecurityMasterIngestionError(BaseModel):
+    """Row-level validation or conflict error recorded during security-master ingestion."""
+
+    row_number: int
+    symbol: str | None = None
+    isin: str | None = None
+    reason: str
+
+
+class SecurityMasterIngestionReport(BaseModel):
+    """Summary report of an idempotent security-master ingestion run."""
+
+    data_source_id: UUID
+    retrieval_id: UUID
+    raw_payload_id: UUID | None = None
+    payload_checksum: str
+    exchange: ExchangeCode
+    total_rows: int
+    valid_rows: int
+    invalid_rows: int
+    created_companies: int
+    created_securities: int
+    updated_securities: int
+    unchanged_securities: int
+    symbol_changes_recorded: int
+    errors: list[SecurityMasterIngestionError] = Field(default_factory=list)
+
+
+class SecurityMasterCoverageRead(BaseModel):
+    """Aggregate coverage summary of the persisted security master."""
+
+    total_companies: int
+    total_securities: int
+    nse_securities: int
+    bse_securities: int
+    distinct_isins: int
+    active_securities: int
+    suspended_securities: int
+    delisted_securities: int
+    by_security_type: dict[str, int]

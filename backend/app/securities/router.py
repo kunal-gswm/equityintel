@@ -7,12 +7,15 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from app.db import get_db
-from app.securities import service
+from app.securities import ingestion, service
 from app.securities.schemas import (
     CompanyCreate,
     CompanyRead,
     SecurityCreate,
     SecurityDetailRead,
+    SecurityMasterCoverageRead,
+    SecurityMasterIngestionReport,
+    SecurityMasterIngestRequest,
     SecurityRead,
     SecuritySearchResponse,
     SymbolChangeCreate,
@@ -42,6 +45,28 @@ def search_securities(
 ) -> SecuritySearchResponse:
     """Search securities by company name, symbol, BSE code, or ISIN."""
     return service.search_securities(db, q)
+
+
+@router.get("/coverage", response_model=SecurityMasterCoverageRead)
+def get_security_coverage(db: DbSession) -> SecurityMasterCoverageRead:
+    """Return aggregate coverage statistics for the persisted security master."""
+    return ingestion.get_security_master_coverage(db)
+
+
+@router.post(
+    "/ingest",
+    response_model=SecurityMasterIngestionReport,
+    status_code=status.HTTP_201_CREATED,
+)
+def ingest_security_master_endpoint(
+    payload: SecurityMasterIngestRequest,
+    db: DbSession,
+) -> SecurityMasterIngestionReport:
+    """Ingest a permitted NSE or BSE security-master CSV idempotently with provenance."""
+    try:
+        return ingestion.ingest_security_master(db, payload)
+    except service.DomainError as exc:
+        _raise_http(exc)
 
 
 @router.post("/companies", response_model=CompanyRead, status_code=status.HTTP_201_CREATED)
