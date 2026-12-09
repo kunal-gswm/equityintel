@@ -7,8 +7,11 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from app.db import get_db
-from app.securities import ingestion, service
+from app.securities import classification, ingestion, service
 from app.securities.schemas import (
+    CompanyClassificationRead,
+    CompanyClassificationReviewRequest,
+    CompanyClassificationUpsertRequest,
     CompanyCreate,
     CompanyRead,
     SecurityCreate,
@@ -77,6 +80,54 @@ def create_company(payload: CompanyCreate, db: DbSession) -> CompanyRead:
     except service.DomainError as exc:
         _raise_http(exc)
     return CompanyRead.model_validate(company)
+
+
+@router.get(
+    "/companies/{company_id}/classification",
+    response_model=CompanyClassificationRead,
+)
+def get_company_classification_endpoint(
+    company_id: UUID,
+    db: DbSession,
+) -> CompanyClassificationRead:
+    """Return company classification, provenance, and template onboarding status."""
+    try:
+        return classification.get_company_classification(db, company_id)
+    except service.DomainError as exc:
+        _raise_http(exc)
+
+
+@router.post(
+    "/companies/{company_id}/classification",
+    response_model=CompanyClassificationRead,
+    status_code=status.HTTP_201_CREATED,
+)
+def upsert_company_classification_endpoint(
+    company_id: UUID,
+    payload: CompanyClassificationUpsertRequest,
+    db: DbSession,
+) -> CompanyClassificationRead:
+    """Enrich or update a company's sector/industry classification with provenance."""
+    try:
+        return classification.upsert_company_classification(db, company_id, payload)
+    except service.DomainError as exc:
+        _raise_http(exc)
+
+
+@router.post(
+    "/companies/{company_id}/classification/review",
+    response_model=CompanyClassificationRead,
+)
+def review_company_classification_endpoint(
+    company_id: UUID,
+    payload: CompanyClassificationReviewRequest,
+    db: DbSession,
+) -> CompanyClassificationRead:
+    """Approve or reject a proposed company classification."""
+    try:
+        return classification.review_company_classification(db, company_id, payload)
+    except service.DomainError as exc:
+        _raise_http(exc)
 
 
 @router.post("", response_model=SecurityRead, status_code=status.HTTP_201_CREATED)

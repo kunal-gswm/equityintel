@@ -260,7 +260,7 @@ def build_reproducibility_manifest(
                 "company_id": str(assignment.company_id),
                 "template_id": assignment.template_id,
                 "template_revision": assignment.template_revision,
-                "effective_from": assignment.effective_from.isoformat(),
+                "effective_date": assignment.effective_date.isoformat(),
                 "created_at": canonicalize_value(assignment.created_at),
             }
             if assignment is not None

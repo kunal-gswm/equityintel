@@ -3,16 +3,19 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ReportHistoryList } from "@/features/reports/ReportHistoryList";
 import { ReportViewer } from "@/features/reports/ReportViewer";
+import { CompanyOnboardingPanel } from "@/features/research/CompanyOnboardingPanel";
 import { ReportGenerationForm } from "@/features/research/ReportGenerationForm";
 import { SecuritySearchPanel } from "@/features/research/SecuritySearchPanel";
 import { createReportCoordinator } from "@/features/research/selectionCoordinator";
 import { ApiClientError } from "@/lib/api/client";
 import {
+  getCompanyClassification,
   getReportDetail,
   getSecurityDetail,
   listReportHistory,
 } from "@/lib/api/research";
 import type {
+  CompanyClassificationRead,
   ResearchReportDetailRead,
   ResearchReportSummaryRead,
   SecurityDetailRead,
@@ -34,6 +37,9 @@ type ReportDetailState =
 export function ResearchWorkspace() {
   const [selectedMatch, setSelectedMatch] = useState<SecuritySearchMatch | null>(null);
   const [securityDetail, setSecurityDetail] = useState<SecurityDetailRead | null>(null);
+  const [classification, setClassification] = useState<CompanyClassificationRead | null>(null);
+  const [classificationLoading, setClassificationLoading] = useState(false);
+  const [classificationError, setClassificationError] = useState<string | null>(null);
   const [historyState, setHistoryState] = useState<HistoryState>({ kind: "idle" });
   const [reportState, setReportState] = useState<ReportDetailState>({ kind: "idle" });
 
@@ -96,6 +102,8 @@ export function ResearchWorkspace() {
       return;
     }
     setSecurityDetail(null);
+    setClassification(null);
+    setClassificationError(null);
     setReportState({ kind: "idle" });
     setSelectedMatch(match);
   }
@@ -116,6 +124,32 @@ export function ResearchWorkspace() {
         }
       } catch {
         // Keep search match summary if detail lookup fails or aborts.
+      }
+    })();
+
+    setClassificationLoading(true);
+    setClassificationError(null);
+    void (async () => {
+      try {
+        const cls = await getCompanyClassification(selectedMatch.company_id, controller.signal);
+        if (seq === coord.getSelectionSeq()) {
+          setClassification(cls);
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          return;
+        }
+        if (seq === coord.getSelectionSeq()) {
+          setClassificationError(
+            err instanceof ApiClientError
+              ? err.detail
+              : "Failed to load company classification status.",
+          );
+        }
+      } finally {
+        if (seq === coord.getSelectionSeq()) {
+          setClassificationLoading(false);
+        }
       }
     })();
 
@@ -194,11 +228,20 @@ export function ResearchWorkspace() {
             </div>
           </div>
           <div className="spacer-md" />
-          <ReportGenerationForm
-            companyId={selectedMatch.company_id}
-            securityId={selectedMatch.security_id}
-            onReportGenerated={handleReportGenerated}
+          <CompanyOnboardingPanel
+            classification={classification}
+            loading={classificationLoading}
+            errorMessage={classificationError}
+            onClassificationUpdated={(next) => setClassification(next)}
           />
+          <div className="spacer-md" />
+          {classification?.onboarding_state === "research_ready" && (
+            <ReportGenerationForm
+              companyId={selectedMatch.company_id}
+              securityId={selectedMatch.security_id}
+              onReportGenerated={handleReportGenerated}
+            />
+          )}
         </section>
       )}
 

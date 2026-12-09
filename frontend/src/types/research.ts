@@ -146,3 +146,94 @@ export interface ResearchReportSummaryRead {
 export interface ResearchReportDetailRead extends ResearchReportSummaryRead {
   sections: ResearchReportSectionRead[];
 }
+
+export type ClassificationStatus =
+  | "pending"
+  | "awaiting_review"
+  | "verified"
+  | "ambiguous"
+  | "unsupported";
+
+export type ClassificationReviewStatus =
+  | "not_required"
+  | "pending_review"
+  | "analyst_reviewed"
+  | "rejected";
+
+export type ClassificationSourceKind =
+  | "external_filing"
+  | "exchange_disclosure"
+  | "analyst_reviewed"
+  | "legacy_company_record";
+
+export type OnboardingState =
+  | "classification_pending"
+  | "classification_awaiting_review"
+  | "template_assignment_pending"
+  | "research_ready"
+  | "unsupported_classification";
+
+export type AssignmentStatus =
+  | "assigned"
+  | "exact_classification_match"
+  | "unassigned"
+  | "unresolved";
+
+export interface CompanyClassificationRead {
+  company_id: string;
+  legal_name: string;
+  common_name: string;
+  sector: string | null;
+  industry: string | null;
+  classification_status: ClassificationStatus;
+  review_status: ClassificationReviewStatus;
+  classification_source: ClassificationSourceKind | null;
+  effective_date: string | null;
+  source_reference: string | null;
+  data_source_id: string | null;
+  retrieval_id: string | null;
+  raw_payload_id: string | null;
+  normalized_record_id: string | null;
+  retrieved_at: string | null;
+  reviewed_by: string | null;
+  review_notes: string | null;
+  applicable_template_id: string | null;
+  applicable_template_name: string | null;
+  assignment_status: AssignmentStatus;
+  active_assignment_id: string | null;
+  active_assignment_source: string | null;
+  active_assignment_effective_date: string | null;
+  onboarding_state: OnboardingState;
+  blocking_reason: string | null;
+}
+
+export interface CompanyClassificationUpsertRequest {
+  sector?: string | null;
+  industry?: string | null;
+  classification_source?: "external_filing" | "exchange_disclosure" | "analyst_reviewed";
+  source_reference?: string | null;
+  raw_reported_text?: string | null;
+  effective_date?: string | null;
+  require_review?: boolean;
+  auto_assign_template?: boolean;
+  assigned_by?: string;
+  notes?: string | null;
+}
+
+export interface CompanyClassificationReviewRequest {
+  decision: "approve" | "reject";
+  sector?: string | null;
+  industry?: string | null;
+  effective_date?: string | null;
+  reviewed_by?: string;
+  review_notes?: string | null;
+  assign_template?: boolean;
+}
+
+export interface SectorTemplateAssignRequest {
+  template_id: string;
+  assignment_reason: string;
+  effective_date: string;
+  assigned_by?: string;
+  assignment_source?: "manual" | "exact_classification" | "system";
+}

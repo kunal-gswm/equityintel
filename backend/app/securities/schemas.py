@@ -261,3 +261,128 @@ class SecurityMasterCoverageRead(BaseModel):
     suspended_securities: int
     delisted_securities: int
     by_security_type: dict[str, int]
+
+
+ClassificationStatus = Literal[
+    "pending",
+    "awaiting_review",
+    "verified",
+    "ambiguous",
+    "unsupported",
+]
+ClassificationReviewStatus = Literal[
+    "not_required",
+    "pending_review",
+    "analyst_reviewed",
+    "rejected",
+]
+ClassificationSourceKind = Literal[
+    "external_filing",
+    "exchange_disclosure",
+    "analyst_reviewed",
+    "legacy_company_record",
+]
+OnboardingState = Literal[
+    "classification_pending",
+    "classification_awaiting_review",
+    "template_assignment_pending",
+    "research_ready",
+    "unsupported_classification",
+]
+AssignmentStatus = Literal[
+    "assigned",
+    "exact_classification_match",
+    "unassigned",
+    "unresolved",
+]
+
+
+class CompanyClassificationUpsertRequest(BaseModel):
+    """Request to enrich or update a company's sector/industry classification."""
+
+    sector: str | None = Field(default=None, max_length=120)
+    industry: str | None = Field(default=None, max_length=120)
+    classification_source: Literal[
+        "external_filing",
+        "exchange_disclosure",
+        "analyst_reviewed",
+    ] = "analyst_reviewed"
+    source_reference: str | None = Field(default=None, max_length=512)
+    raw_reported_text: str | None = Field(default=None, max_length=8000)
+    data_source_id: UUID | None = None
+    effective_date: date | None = None
+    require_review: bool = False
+    auto_assign_template: bool = False
+    assigned_by: str = Field(default="analyst", min_length=1, max_length=120)
+    notes: str | None = Field(default=None, max_length=1000)
+
+    @field_validator("sector", "industry", "source_reference", "notes")
+    @classmethod
+    def strip_optional_text(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = " ".join(value.strip().split())
+        return cleaned or None
+
+    @model_validator(mode="after")
+    def validate_classification_inputs(self) -> "CompanyClassificationUpsertRequest":
+        if not self.sector and not self.industry:
+            raise ValueError("at least one of sector or industry must be provided")
+        if (
+            self.classification_source in {"external_filing", "exchange_disclosure"}
+            and not self.source_reference
+        ):
+            raise ValueError(
+                "source_reference is required for external_filing or exchange_disclosure"
+            )
+        return self
+
+
+class CompanyClassificationReviewRequest(BaseModel):
+    """Request to approve or reject a proposed company classification."""
+
+    decision: Literal["approve", "reject"]
+    sector: str | None = Field(default=None, max_length=120)
+    industry: str | None = Field(default=None, max_length=120)
+    effective_date: date | None = None
+    reviewed_by: str = Field(default="analyst", min_length=1, max_length=120)
+    review_notes: str | None = Field(default=None, max_length=1000)
+    assign_template: bool = True
+
+    @field_validator("sector", "industry", "review_notes")
+    @classmethod
+    def strip_optional(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = " ".join(value.strip().split())
+        return cleaned or None
+
+
+class CompanyClassificationRead(BaseModel):
+    """Serialized company classification, provenance, and template onboarding status."""
+
+    company_id: UUID
+    legal_name: str
+    common_name: str
+    sector: str | None
+    industry: str | None
+    classification_status: ClassificationStatus
+    review_status: ClassificationReviewStatus
+    classification_source: ClassificationSourceKind | None
+    effective_date: date | None
+    source_reference: str | None
+    data_source_id: UUID | None
+    retrieval_id: UUID | None
+    raw_payload_id: UUID | None
+    normalized_record_id: UUID | None
+    retrieved_at: datetime | None
+    reviewed_by: str | None
+    review_notes: str | None
+    applicable_template_id: str | None
+    applicable_template_name: str | None
+    assignment_status: AssignmentStatus
+    active_assignment_id: UUID | None
+    active_assignment_source: str | None
+    active_assignment_effective_date: date | None
+    onboarding_state: OnboardingState
+    blocking_reason: str | None

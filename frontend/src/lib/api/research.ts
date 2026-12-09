@@ -6,9 +6,13 @@ import {
   extractFilenameFromContentDisposition,
 } from "@/lib/api/client";
 import type {
+  CompanyClassificationRead,
+  CompanyClassificationReviewRequest,
+  CompanyClassificationUpsertRequest,
   ResearchReportDetailRead,
   ResearchReportGenerateRequest,
   ResearchReportSummaryRead,
+  SectorTemplateAssignRequest,
   SecurityDetailRead,
   SecuritySearchResponse,
 } from "@/types/research";
@@ -65,6 +69,55 @@ export async function getReportDetail(
   return apiRequestJson<ResearchReportDetailRead>(
     `/api/v1/reports/${encodeURIComponent(reportId)}`,
     { signal },
+  );
+}
+
+export async function getCompanyClassification(
+  companyId: string,
+  signal?: AbortSignal,
+): Promise<CompanyClassificationRead> {
+  return apiRequestJson<CompanyClassificationRead>(
+    `/api/v1/securities/companies/${encodeURIComponent(companyId)}/classification`,
+    { signal },
+  );
+}
+
+export async function upsertCompanyClassification(
+  companyId: string,
+  payload: CompanyClassificationUpsertRequest,
+): Promise<CompanyClassificationRead> {
+  return apiRequestJson<CompanyClassificationRead>(
+    `/api/v1/securities/companies/${encodeURIComponent(companyId)}/classification`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function reviewCompanyClassification(
+  companyId: string,
+  payload: CompanyClassificationReviewRequest,
+): Promise<CompanyClassificationRead> {
+  return apiRequestJson<CompanyClassificationRead>(
+    `/api/v1/securities/companies/${encodeURIComponent(companyId)}/classification/review`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function assignSectorTemplate(
+  companyId: string,
+  payload: SectorTemplateAssignRequest,
+): Promise<unknown> {
+  return apiRequestJson<unknown>(
+    `/api/v1/sector-templates/companies/${encodeURIComponent(companyId)}/assign`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
   );
 }
 
