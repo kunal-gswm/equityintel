@@ -1128,3 +1128,8 @@ def test_valuation_resolved_period_alignment(
     assert rep_auto_ok["data_coverage_json"]["valuation"] == "complete"
     assert rep_auto_ok["input_snapshot_json"]["valuation_run_ids"] == {"pe": str(v_p2.id)}
     assert rep_auto_ok["input_snapshot_json"]["valuation_runs"]["pe"]["financial_period_id"] == p2
+    assert "valuation_runs" not in rep_auto_ok["missing_data_json"]
+    assert "valuation_financial_period_missing" in rep_auto_ok["missing_data_json"]
+    assert "valuation_financial_period_mismatch" in rep_auto_ok["missing_data_json"]
+    assert any("NULL financial_period_id" in lim for lim in rep_auto_ok["limitations_json"])
+    assert any("different financial_period_id" in lim for lim in rep_auto_ok["limitations_json"])

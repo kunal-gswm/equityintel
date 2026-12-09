@@ -742,8 +742,9 @@ def generate_research_report(
     val_items: list[dict[str, Any]] = []
     if security is None:
         val_missing.append("security_id")
-    elif not valuations:
-        val_missing.append("valuation_runs")
+    else:
+        if not valuations:
+            val_missing.append("valuation_runs")
         if val_null_period:
             val_missing.append("valuation_financial_period_missing")
         if val_period_mismatch:
