@@ -283,6 +283,26 @@ def _definition_from_assignment(
     )
 
 
+def _latest_company_classification_data(
+    db: Session, company_id: UUID
+) -> dict[str, object] | None:
+    from app.provenance.models import NormalizedRecord
+
+    stmt = (
+        select(NormalizedRecord)
+        .where(
+            NormalizedRecord.record_domain == "company_classification",
+            NormalizedRecord.transformation_id == "company_classification.v1",
+        )
+        .order_by(NormalizedRecord.transformed_at.desc(), NormalizedRecord.created_at.desc())
+    )
+    for rec in db.scalars(stmt).all():
+        data = rec.normalized_data_json or {}
+        if data.get("company_id") == str(company_id):
+            return data
+    return None
+
+
 def resolve_company_template(
     db: Session,
     company_id: UUID,
@@ -291,8 +311,44 @@ def resolve_company_template(
 ) -> TemplateResolution:
     """Resolve a company to a sector template without fuzzy matching or silent defaults."""
     company = _get_company_or_404(db, company_id)
+    cls_data = _latest_company_classification_data(db, company_id)
+    if cls_data is not None:
+        cls_status = cls_data.get("classification_status")
+        review_status = cls_data.get("review_status")
+        expected_template_id = cls_data.get("applicable_template_id")
+        if cls_status != "verified" or review_status not in {"not_required", "analyst_reviewed"}:
+            return TemplateResolution(
+                status="unresolved",
+                source="unresolved",
+                template=None,
+                assignment=None,
+                reason=(
+                    f"Company classification is not research-ready "
+                    f"(classification_status='{cls_status}', review_status='{review_status}')."
+                ),
+            )
+        if not expected_template_id:
+            return TemplateResolution(
+                status="unresolved",
+                source="unresolved",
+                template=None,
+                assignment=None,
+                reason="Company classification does not map to a supported sector template.",
+            )
+
     selected = get_current_assignment(db, company_id, as_of_date=as_of_date)
     if selected is not None:
+        if cls_data is not None and selected.template_id != cls_data.get("applicable_template_id"):
+            return TemplateResolution(
+                status="unresolved",
+                source="unresolved",
+                template=None,
+                assignment=None,
+                reason=(
+                    f"Active template assignment ('{selected.template_id}') does not match "
+                    f"verified classification ('{cls_data.get('applicable_template_id')}')."
+                ),
+            )
         return TemplateResolution(
             status="resolved",
             source="persisted_assignment",

@@ -191,12 +191,28 @@ def _build_classification_read(
         assignment_status = "unresolved"
 
     blocking_reason: str | None = None
-    if active_assignment is not None:
+    is_review_ok = review_status in {"not_required", "analyst_reviewed"}
+    is_verified_match = (
+        cls_status == "verified"
+        and is_review_ok
+        and not is_ambiguous
+        and matched_id is not None
+    )
+    has_matching_assignment = (
+        active_assignment is not None
+        and matched_id is not None
+        and active_assignment.template_id == matched_id
+    )
+
+    if is_verified_match and (has_matching_assignment or latest_rec is None):
         onboarding_state: OnboardingState = "research_ready"
     elif cls_status == "pending":
         onboarding_state = "classification_pending"
         blocking_reason = (
-            "Company sector and industry are missing; enrich or review classification before "
+            "Company sector and industry are missing or rejected; enrich or review "
+            "classification before assigning a sector template."
+            if review_status == "rejected"
+            else "Company sector and industry are missing; enrich or review classification before "
             "assigning a sector template."
         )
     elif cls_status in {"awaiting_review", "ambiguous"} or review_status == "pending_review":
@@ -212,14 +228,11 @@ def _build_classification_read(
             f"Classification (sector={company.sector!r}, industry={company.industry!r}) does not "
             "match a supported sector template."
         )
-    elif latest_rec is None:
-        # Legacy pre-T26 pilot companies (e.g. Infosys, IREDA) with exact classification match
-        onboarding_state = "research_ready"
     else:
         onboarding_state = "template_assignment_pending"
         blocking_reason = (
-            f"Classification is verified ({applicable_id}), but no active sector-template "
-            "assignment has been persisted yet."
+            f"Classification is verified ({matched_id}), but no matching active sector-template "
+            "assignment is persisted."
         )
 
     return CompanyClassificationRead(
@@ -251,6 +264,22 @@ def _build_classification_read(
         onboarding_state=onboarding_state,
         blocking_reason=blocking_reason,
     )
+
+
+def _deactivate_current_assignments(db: Session, company_id: UUID) -> None:
+    """Mark any active sector-template assignments historical without deleting history."""
+    current_rows = list(
+        db.scalars(
+            select(SectorTemplateAssignment).where(
+                SectorTemplateAssignment.company_id == company_id,
+                SectorTemplateAssignment.is_current.is_(True),
+            )
+        ).all()
+    )
+    for row in current_rows:
+        row.is_current = False
+    if current_rows:
+        db.flush()
 
 
 def get_company_classification(db: Session, company_id: UUID) -> CompanyClassificationRead:
@@ -398,10 +427,22 @@ def upsert_company_classification(
         normalized_data=normalized_data,
         notes=payload.notes,
     )
+
+    active_assignment = get_current_assignment(db, company_id)
+    if cls_status != "verified" or matched_id is None:
+        _deactivate_current_assignments(db, company_id)
+        active_assignment = None
+    elif (
+        not payload.auto_assign_template
+        and active_assignment is not None
+        and active_assignment.template_id != matched_id
+    ):
+        _deactivate_current_assignments(db, company_id)
+        active_assignment = None
+
     db.commit()
     db.refresh(company)
 
-    active_assignment = get_current_assignment(db, company_id)
     if (
         payload.auto_assign_template
         and cls_status == "verified"
@@ -510,10 +551,22 @@ def review_company_classification(
         normalized_data=normalized_data,
         notes=payload.review_notes,
     )
+
+    active_assignment = get_current_assignment(db, company_id)
+    if payload.decision == "reject" or cls_status != "verified" or matched_id is None:
+        _deactivate_current_assignments(db, company_id)
+        active_assignment = None
+    elif (
+        not payload.assign_template
+        and active_assignment is not None
+        and active_assignment.template_id != matched_id
+    ):
+        _deactivate_current_assignments(db, company_id)
+        active_assignment = None
+
     db.commit()
     db.refresh(company)
 
-    active_assignment = get_current_assignment(db, company_id)
     if (
         payload.decision == "approve"
         and payload.assign_template
