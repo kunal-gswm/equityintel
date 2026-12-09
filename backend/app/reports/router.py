@@ -12,6 +12,7 @@ from app.db import get_db
 from app.reports import service
 from app.reports.pdf import render_research_report_pdf
 from app.reports.schemas import (
+    ReproducibilityVerificationResponse,
     ResearchReportDetailRead,
     ResearchReportGenerateRequest,
     ResearchReportSummaryRead,
@@ -79,6 +80,20 @@ def get_report_by_id(
     try:
         run = service.get_research_report_by_id(db, report_id)
         return ResearchReportDetailRead.model_validate(run)
+    except NotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+
+@router.get("/{report_id}/reproducibility", response_model=ReproducibilityVerificationResponse)
+def verify_report_reproducibility_endpoint(
+    report_id: UUID,
+    db: DbSession,
+    compare_to: UUID | None = None,
+) -> ReproducibilityVerificationResponse:
+    """Verify a report's reproducibility manifest or compare two persisted runs."""
+    try:
+        result = service.verify_research_report(db, report_id, compare_to_id=compare_to)
+        return ReproducibilityVerificationResponse.model_validate(result)
     except NotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 

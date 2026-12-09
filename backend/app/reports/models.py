@@ -32,6 +32,8 @@ class ResearchReportRun(Base):
     __table_args__ = (
         Index("ix_research_reports_company_date", "company_id", "as_of_date"),
         Index("ix_research_reports_checksum", "content_checksum"),
+        Index("ix_research_reports_repro_hash", "reproducibility_hash"),
+        Index("ix_research_reports_parent_run", "parent_run_id"),
     )
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
@@ -68,6 +70,16 @@ class ResearchReportRun(Base):
     methodology_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
     disclaimer: Mapped[str] = mapped_column(Text, nullable=False)
     content_checksum: Mapped[str] = mapped_column(String(64), nullable=False)
+    parent_run_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("research_report_runs.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    scenario_label: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    reproducibility_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    reproducibility_manifest_json: Mapped[dict[str, Any] | None] = mapped_column(
+        JSON, nullable=True
+    )
     created_by: Mapped[str] = mapped_column(String(120), nullable=False)
     generated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utc_now

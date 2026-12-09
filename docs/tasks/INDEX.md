@@ -21,4 +21,5 @@ The authoritative task list and acceptance criteria live in [`EQUITYINTEL_Projec
 | Research report | T18 | Structured non-AI research report (`research_report.v1`) | Verified |
 | Research report | T19 | Deterministic PDF export (`GET /api/v1/reports/{report_id}/pdf`) | Verified |
 | Research report | T20 | Connected research dashboard | Verified |
-| Hardening | T21–T24 | Reproducibility, pilot validation, operational hardening, final docs | Not started |
+| Hardening | T21 | Research run reproducibility (`repro_manifest.v1`, `reproducibility_hash`, scenario lineage) | Verified |
+| Hardening | T22–T24 | Pilot validation, operational hardening, final docs | Not started |

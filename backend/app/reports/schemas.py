@@ -25,6 +25,8 @@ class ResearchReportGenerateRequest(BaseModel):
     financial_period_id: UUID | None = None
     reporting_basis: ReportingBasis | None = None
     analyst_notes: dict[str, str] = Field(default_factory=dict)
+    parent_run_id: UUID | None = None
+    scenario_label: str | None = Field(default=None, min_length=1, max_length=120)
     created_by: str = Field(default="system", min_length=1, max_length=120)
 
 
@@ -70,6 +72,10 @@ class ResearchReportSummaryRead(BaseModel):
     methodology_json: dict[str, Any]
     disclaimer: str
     content_checksum: str
+    parent_run_id: UUID | None = None
+    scenario_label: str | None = None
+    reproducibility_hash: str | None = None
+    reproducibility_manifest_json: dict[str, Any] | None = None
     created_by: str
     generated_at: datetime
 
@@ -78,3 +84,32 @@ class ResearchReportDetailRead(ResearchReportSummaryRead):
     """Serialized full research report run with ordered structured sections."""
 
     sections: list[ResearchReportSectionRead]
+
+
+ReproducibilityStatus = Literal[
+    "exact_match",
+    "verified_manifest",
+    "upstream_changed",
+    "calculation_version_changed",
+    "assumptions_or_config_changed",
+    "output_mismatch_same_inputs",
+    "manifest_integrity_failed",
+    "calculation_implementation_unavailable",
+    "legacy_unverified",
+]
+
+
+class ReproducibilityVerificationResponse(BaseModel):
+    """Deterministic verification result for a saved run or run-to-run comparison."""
+
+    report_id: UUID
+    compared_report_id: UUID | None = None
+    status: ReproducibilityStatus
+    manifest_valid: bool
+    reproducibility_hash: str | None = None
+    compared_reproducibility_hash: str | None = None
+    content_checksum: str
+    compared_content_checksum: str | None = None
+    differences: list[str] = Field(default_factory=list)
+    unavailable_calculation_versions: list[str] = Field(default_factory=list)
+    limitations: list[str] = Field(default_factory=list)

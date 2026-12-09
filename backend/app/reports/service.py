@@ -1,7 +1,6 @@
 """Deterministic non-AI structured research report generation service (T18)."""
 
 import hashlib
-import json
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
@@ -17,6 +16,12 @@ from app.quality import rules as quality_rules
 from app.quality.models import ValidationResult
 from app.ratios.models import RatioResult
 from app.reports.models import ResearchReportRun, ResearchReportSection
+from app.reports.reproducibility import (
+    build_reproducibility_manifest,
+    canonical_json,
+    compute_reproducibility_hash,
+    verify_report_reproducibility,
+)
 from app.reports.schemas import ResearchReportGenerateRequest
 from app.risks.models import RiskAssessmentRun
 from app.sector_templates import service as sector_template_service
@@ -209,6 +214,16 @@ def generate_research_report(
     company = db.get(Company, company_id)
     if company is None:
         raise NotFoundError(f"Company {company_id} not found.")
+
+    if payload.parent_run_id is not None:
+        parent_run = db.get(ResearchReportRun, payload.parent_run_id)
+        if parent_run is None:
+            raise NotFoundError(f"Parent research report {payload.parent_run_id} not found.")
+        if parent_run.company_id != company_id:
+            raise ValidationDomainError(
+                f"Parent research report {payload.parent_run_id} does not belong to company "
+                f"{company_id}."
+            )
 
     resolution = sector_template_service.resolve_company_template(
         db, company_id, as_of_date=payload.as_of_date
@@ -1155,6 +1170,25 @@ def generate_research_report(
             else None
         ),
     }
+    repro_manifest = build_reproducibility_manifest(
+        company_id=company_id,
+        payload=payload,
+        security=security,
+        period=period,
+        annuals=annuals,
+        selected_basis=selected_basis,
+        defn=defn,
+        assignment=resolution.assignment,
+        ratios=ratios,
+        growths=growths,
+        latest_obs=latest_obs,
+        technicals=technicals,
+        valuations=valuations,
+        risk_run=risk_run,
+        framework_run=framework_run,
+    )
+    repro_hash = compute_reproducibility_hash(repro_manifest)
+
     canonical_payload = {
         "input_snapshot": input_snapshot,
         "data_coverage": data_coverage,
@@ -1163,9 +1197,7 @@ def generate_research_report(
         "methodology": methodology,
         "sections": sections_spec,
     }
-    checksum = hashlib.sha256(
-        json.dumps(canonical_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
+    checksum = hashlib.sha256(canonical_json(canonical_payload).encode("utf-8")).hexdigest()
 
     now = datetime.now(UTC)
     run = ResearchReportRun(
@@ -1186,6 +1218,10 @@ def generate_research_report(
         methodology_json=methodology,
         disclaimer=DISCLAIMER_TEXT,
         content_checksum=checksum,
+        parent_run_id=payload.parent_run_id,
+        scenario_label=payload.scenario_label.strip() if payload.scenario_label else None,
+        reproducibility_hash=repro_hash,
+        reproducibility_manifest_json=repro_manifest,
         created_by=payload.created_by,
         generated_at=now,
     )
@@ -1236,3 +1272,14 @@ def get_research_report_by_id(db: Session, report_id: UUID) -> ResearchReportRun
     if run is None:
         raise NotFoundError(f"Research report {report_id} not found.")
     return run
+
+
+def verify_research_report(
+    db: Session,
+    report_id: UUID,
+    compare_to_id: UUID | None = None,
+) -> dict[str, Any]:
+    """Verify reproducibility manifest integrity and optionally compare two persisted runs."""
+    baseline = get_research_report_by_id(db, report_id)
+    candidate = get_research_report_by_id(db, compare_to_id) if compare_to_id else None
+    return verify_report_reproducibility(baseline, candidate)
