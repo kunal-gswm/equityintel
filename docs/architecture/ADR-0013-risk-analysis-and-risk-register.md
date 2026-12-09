@@ -68,3 +68,10 @@ Explicit, user-supplied `stress_assumptions` (`revenue_decline`, `operating_marg
 
 - Governance concentration/related-party issues and macro exposures are not automatically extracted from unstructured filings (no AI/LLM); they rely on explicit analyst inputs until structured disclosures are ingested.
 - Verified locally on SQLite (`PRAGMA foreign_keys=ON`); live PostgreSQL runtime verification remains deferred.
+
+---
+
+## Post-Implementation Correctness Remediation
+
+1. **T10 Validation Completeness**: `assess_company_risks()` now verifies that every required `fin_quality.v1` rule for a rule's `quality_domain` (and for `RISK_GOV_DISCLOSURE_AND_QUALITY` and stress assumptions) has a matching scoped `ValidationResult` row (`rule_set_id == 'fin_quality.v1'`, `entity_type == 'financial_period'`, `entity_id == period.id`, `financial_period_id == period.id`, `company_id == period.company_id`). Missing coverage returns `unable_to_assess` (never `assessed` or low risk).
+2. **Canonical T11 Ratio Reuse**: `RISK_FIN_HIGH_LEVERAGE` (`debt_to_equity`), `RISK_FIN_LOW_INTEREST_COVERAGE` (`interest_coverage`), `RISK_LIQ_WORKING_CAPITAL_PRESSURE` (`current_ratio`), `RISK_BUS_MARGIN_COMPRESSION` (`operating_profit_margin`), and `RISK_LIQ_LENDER_FUNDING_AND_ROA` (`roa`) now strictly consume persisted T11 `RatioResult` records (preserving `ratio_id`, `calculation_method`, `value`, and `unit`) and return `missing_evidence` when unavailable rather than falling back to raw line items.

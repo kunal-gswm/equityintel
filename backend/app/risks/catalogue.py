@@ -31,7 +31,14 @@ _DOMAIN_BLOCKERS: dict[str, tuple[str, ...]] = {
         quality_rules.FIN_BS_ACCOUNTING_IDENTITY,
     ),
     "market": (),
-    "governance": (),
+    "governance": (
+        *_PROVENANCE_BLOCKERS,
+        quality_rules.PRV_PUBLICATION_DATE,
+        quality_rules.FIN_IS_TOTAL_INCOME,
+        quality_rules.FIN_IS_PROFIT_BEFORE_TAX,
+        quality_rules.FIN_BS_ACCOUNTING_IDENTITY,
+        quality_rules.FIN_CF_NET_CHANGE,
+    ),
     "analyst": (),
 }
 

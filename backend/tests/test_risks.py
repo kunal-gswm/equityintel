@@ -19,6 +19,7 @@ from app.db import Base, create_db_engine, create_session_factory, get_db
 from app.main import create_app
 from app.market_data.models import MarketObservation
 from app.quality.models import ValidationResult
+from app.ratios.models import RatioResult
 from app.risks.models import RiskRegisterEntry
 
 
@@ -118,6 +119,8 @@ def _add_period(
     *,
     items: list[dict[str, str]],
     published_at: str = "2026-05-15T10:00:00Z",
+    validate: bool = True,
+    calculate_ratios: bool = True,
 ) -> str:
     resp = client.post(
         "/api/v1/financials/periods",
@@ -143,8 +146,12 @@ def _add_period(
             json={"items": items},
         )
         assert ir.status_code == 201, ir.text
-    vr = client.post(f"/api/v1/quality/financial-periods/{period_id}/validate")
-    assert vr.status_code == 200, vr.text
+    if validate:
+        vr = client.post(f"/api/v1/quality/financial-periods/{period_id}/validate")
+        assert vr.status_code == 200, vr.text
+    if calculate_ratios:
+        rr = client.post(f"/api/v1/ratios/financial-periods/{period_id}/calculate")
+        assert rr.status_code == 200, rr.text
     return period_id
 
 
@@ -544,3 +551,292 @@ def test_unresolved_company_duplicate_constraint_and_alembic_0014(
         engine.dispose()
     finally:
         get_settings.cache_clear()
+
+
+def test_t10_coverage_completeness_scope_and_stress_gating(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    cid, sid, src, ret, norm = _seed_company_security_provenance(
+        client, "Coverage Co", sector="Manufacturing", symbol="COVCO", isin="INE002A01004"
+    )
+    other_cid, _, _, _, _ = _seed_company_security_provenance(
+        client, "Other Coverage Co", sector="Manufacturing", symbol="OTHCV", isin="INE002A01005"
+    )
+    period_id = _add_period(
+        client,
+        cid,
+        src,
+        ret,
+        norm,
+        validate=False,
+        calculate_ratios=False,
+        items=[
+            {
+                "statement_type": "income_statement",
+                "metric_key": "revenue_from_operations",
+                "original_label": "Rev",
+                "reported_value": "1000.00",
+                "unit": "crores",
+            },
+            {
+                "statement_type": "income_statement",
+                "metric_key": "ebit",
+                "original_label": "EBIT",
+                "reported_value": "200.00",
+                "unit": "crores",
+            },
+            {
+                "statement_type": "income_statement",
+                "metric_key": "finance_costs",
+                "original_label": "Interest",
+                "reported_value": "20.00",
+                "unit": "crores",
+            },
+            {
+                "statement_type": "balance_sheet",
+                "metric_key": "total_debt",
+                "original_label": "Debt",
+                "reported_value": "100.00",
+                "unit": "crores",
+            },
+            {
+                "statement_type": "balance_sheet",
+                "metric_key": "total_equity",
+                "original_label": "Equity",
+                "reported_value": "500.00",
+                "unit": "crores",
+            },
+        ],
+    )
+
+    # 1. No T10 records -> financial risks, governance quality, and stress tests cannot pass
+    no_t10 = client.post(
+        f"/api/v1/risks/companies/{cid}/assess",
+        json={
+            "assessment_date": "2026-06-01",
+            "security_id": sid,
+            "stress_assumptions": [
+                {
+                    "stress_type": "revenue_decline",
+                    "shock_value": "-0.10",
+                    "rationale": "Test incomplete T10 coverage",
+                }
+            ],
+        },
+    ).json()
+    e_no = {e["rule_id"]: e for e in no_t10["entries"]}
+    assert e_no["RISK_FIN_HIGH_LEVERAGE"]["assessment_status"] == "unable_to_assess"
+    assert e_no["RISK_FIN_LOW_INTEREST_COVERAGE"]["assessment_status"] == "unable_to_assess"
+    assert e_no["RISK_GOV_DISCLOSURE_AND_QUALITY"]["assessment_status"] == "unable_to_assess"
+    assert e_no["RISK_GOV_DISCLOSURE_AND_QUALITY"]["likelihood"] == "unknown"
+    assert no_t10["stress_results_json"][0]["status"] == "unable_to_assess"
+
+    # 2. Wrong rule_set_id, entity_type='company', and other company_id do not satisfy coverage
+    for r_id in (
+        "PRV_RETRIEVAL_STATUS",
+        "PRV_LICENSING_STATUS",
+        "FIN_IS_TOTAL_INCOME",
+        "FIN_IS_PROFIT_BEFORE_TAX",
+        "FIN_BS_ACCOUNTING_IDENTITY",
+    ):
+        db_session.add(
+            ValidationResult(
+                entity_type="financial_period",
+                entity_id=UUID(period_id),
+                company_id=UUID(cid),
+                financial_period_id=UUID(period_id),
+                rule_id=r_id,
+                rule_set_id="wrong_ruleset.v1",
+                severity="info",
+                status="passed",
+                explanation="Wrong ruleset.",
+            )
+        )
+        db_session.add(
+            ValidationResult(
+                entity_type="company",
+                entity_id=UUID(cid),
+                company_id=UUID(cid),
+                financial_period_id=UUID(period_id),
+                rule_id=r_id,
+                rule_set_id="fin_quality.v1",
+                severity="info",
+                status="passed",
+                explanation="Wrong entity.",
+            )
+        )
+        db_session.add(
+            ValidationResult(
+                entity_type="financial_period",
+                entity_id=UUID(period_id),
+                company_id=UUID(other_cid),
+                financial_period_id=UUID(period_id),
+                rule_id=r_id,
+                rule_set_id="fin_quality.v1",
+                severity="info",
+                status="passed",
+                explanation="Wrong company.",
+            )
+        )
+    db_session.commit()
+    unscoped = client.post(
+        f"/api/v1/risks/companies/{cid}/assess",
+        json={"assessment_date": "2026-06-01", "security_id": sid},
+    ).json()
+    assert unscoped["validation_refs_json"]["evaluated_rules"] == []
+    assert {e["rule_id"]: e for e in unscoped["entries"]}["RISK_FIN_HIGH_LEVERAGE"][
+        "assessment_status"
+    ] == "unable_to_assess"
+
+    # 3. Partial valid coverage (IS rules + provenance present, BS rule missing)
+    for r_id in (
+        "PRV_RETRIEVAL_STATUS",
+        "PRV_LICENSING_STATUS",
+        "FIN_IS_TOTAL_INCOME",
+        "FIN_IS_PROFIT_BEFORE_TAX",
+    ):
+        db_session.add(
+            ValidationResult(
+                entity_type="financial_period",
+                entity_id=UUID(period_id),
+                company_id=UUID(cid),
+                financial_period_id=UUID(period_id),
+                rule_id=r_id,
+                rule_set_id="fin_quality.v1",
+                severity="info",
+                status="passed",
+                explanation="Valid IS/PRV.",
+            )
+        )
+    db_session.commit()
+    client.post(f"/api/v1/ratios/financial-periods/{period_id}/calculate")
+
+    partial = client.post(
+        f"/api/v1/risks/companies/{cid}/assess",
+        json={
+            "assessment_date": "2026-06-01",
+            "security_id": sid,
+            "stress_assumptions": [
+                {
+                    "stress_type": "revenue_decline",
+                    "shock_value": "-0.10",
+                    "rationale": "IS domain covered",
+                },
+                {
+                    "stress_type": "reduced_liquidity",
+                    "shock_value": "-0.10",
+                    "rationale": "BS domain missing coverage",
+                },
+            ],
+        },
+    ).json()
+    e_part = {e["rule_id"]: e for e in partial["entries"]}
+    assert e_part["RISK_FIN_LOW_INTEREST_COVERAGE"]["assessment_status"] == "assessed"
+    assert e_part["RISK_FIN_HIGH_LEVERAGE"]["assessment_status"] == "unable_to_assess"
+    assert e_part["RISK_GOV_DISCLOSURE_AND_QUALITY"]["assessment_status"] == "unable_to_assess"
+    st_part = {s["stress_type"]: s for s in partial["stress_results_json"]}
+    assert st_part["revenue_decline"]["status"] == "calculated"
+    assert st_part["reduced_liquidity"]["status"] == "unable_to_assess"
+
+    # 4. Complete coverage + non-blocking warning remains visible
+    client.post(f"/api/v1/quality/financial-periods/{period_id}/validate")
+    db_session.add(
+        ValidationResult(
+            entity_type="financial_period",
+            entity_id=UUID(period_id),
+            company_id=UUID(cid),
+            financial_period_id=UUID(period_id),
+            rule_id="STR_PERIOD_DURATION",
+            rule_set_id="fin_quality.v1",
+            severity="warning",
+            status="failed",
+            explanation="Non-standard period length.",
+        )
+    )
+    db_session.commit()
+    complete = client.post(
+        f"/api/v1/risks/companies/{cid}/assess",
+        json={"assessment_date": "2026-06-01", "security_id": sid},
+    ).json()
+    e_comp = {e["rule_id"]: e for e in complete["entries"]}
+    assert e_comp["RISK_FIN_HIGH_LEVERAGE"]["assessment_status"] == "assessed"
+    assert e_comp["RISK_GOV_DISCLOSURE_AND_QUALITY"]["assessment_status"] == "assessed"
+    assert "STR_PERIOD_DURATION" in (
+        e_comp["RISK_GOV_DISCLOSURE_AND_QUALITY"]["explanation"] or ""
+    )
+
+
+def test_t11_canonical_ratio_reuse_and_no_fallback(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    bid, bsid, src, ret, norm = _seed_company_security_provenance(
+        client, "Canonical ROA Bank", sector="Banking", symbol="CANBK", isin="INE002A01006"
+    )
+    # Seed period with PAT=120, closing total_assets=10000 (closing ROA = 1.2% -> low risk)
+    period_id = _add_period(
+        client,
+        bid,
+        src,
+        ret,
+        norm,
+        calculate_ratios=False,
+        items=[
+            {
+                "statement_type": "income_statement",
+                "metric_key": "profit_after_tax",
+                "original_label": "PAT",
+                "reported_value": "120.00",
+                "unit": "crores",
+            },
+            {
+                "statement_type": "balance_sheet",
+                "metric_key": "total_assets",
+                "original_label": "Assets",
+                "reported_value": "10000.00",
+                "unit": "crores",
+            },
+        ],
+    )
+
+    # 1. Missing canonical T11 RatioResult -> missing_evidence (never falls back to PAT/assets)
+    no_ratio = client.post(
+        f"/api/v1/risks/companies/{bid}/assess",
+        json={"assessment_date": "2026-06-01", "security_id": bsid},
+    ).json()
+    roa_missing = {e["rule_id"]: e for e in no_ratio["entries"]}["RISK_LIQ_LENDER_FUNDING_AND_ROA"]
+    assert roa_missing["assessment_status"] == "missing_evidence"
+    assert "ratio.roa" in roa_missing["missing_evidence_json"]
+
+    # 2. Canonical T11 average-balance ROA = 0.004000 (0.4% -> high risk) overrides closing 1.2%
+    db_session.add(
+        RatioResult(
+            company_id=UUID(bid),
+            financial_period_id=UUID(period_id),
+            ratio_id="roa",
+            category="profitability",
+            ratio_value=Decimal("0.004000"),
+            status="calculated",
+            calculation_method="average_balance",
+            period_frequency="annual",
+            reporting_basis="consolidated",
+            currency="INR",
+            unit="ratio",
+            inputs_json={"profit_after_tax": "120.00", "avg_total_assets": "30000.00"},
+            validation_refs_json={},
+            catalogue_version="ratios.v1",
+        )
+    )
+    db_session.commit()
+
+    with_ratio = client.post(
+        f"/api/v1/risks/companies/{bid}/assess",
+        json={"assessment_date": "2026-06-01", "security_id": bsid},
+    ).json()
+    roa_entry = {e["rule_id"]: e for e in with_ratio["entries"]}["RISK_LIQ_LENDER_FUNDING_AND_ROA"]
+    assert roa_entry["assessment_status"] == "assessed"
+    assert roa_entry["likelihood"] == "high"
+    assert roa_entry["evidence_json"][0]["source_kind"] == "t11"
+    assert roa_entry["evidence_json"][0]["calculation_method"] == "average_balance"
+    assert Decimal(roa_entry["evidence_json"][0]["value"]) == Decimal("0.004000")

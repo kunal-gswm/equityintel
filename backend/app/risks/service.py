@@ -186,6 +186,25 @@ def _ev_calc(
     }
 
 
+def _ev_t11_ratio(
+    ratio: RatioResult,
+    period: FinancialPeriod,
+) -> dict[str, Any]:
+    return {
+        "fact_type": "calculated_metric",
+        "source_kind": "t11",
+        "ratio_id": ratio.ratio_id,
+        "metric_key": ratio.ratio_id,
+        "calculation_method": ratio.calculation_method,
+        "value": str(ratio.ratio_value),
+        "unit": ratio.unit,
+        "currency": ratio.currency,
+        "period_end": period.period_end.isoformat(),
+        "data_source_id": str(period.data_source_id),
+        "retrieval_id": str(period.retrieval_id),
+    }
+
+
 def _evaluate_analyst_rule(
     rule: RiskRuleDefinition,
     attestations: list[AnalystRiskAttestation],
@@ -351,21 +370,20 @@ def _evaluate_financial_rule(
     ev: list[dict[str, Any]] = []
 
     if rid == "RISK_FIN_HIGH_LEVERAGE":
-        debt = _item(items, "balance_sheet", "total_debt")
-        eq = _item(items, "balance_sheet", "total_equity")
-        if debt is None or eq is None:
-            miss = [
-                f"balance_sheet.{k}"
-                for k, v in (("total_debt", debt), ("total_equity", eq))
-                if v is None
-            ]
-            return "missing_evidence", "unknown", "unknown", [], miss, "Missing debt or equity."
-        ev.extend([_ev_fact(debt, period), _ev_fact(eq, period)])
-        assert debt.reported_value is not None and eq.reported_value is not None
-        if eq.reported_value <= _ZERO:
-            return "assessed", "high", "high", ev, [], "Negative or zero total_equity."
-        dte = debt.reported_value / eq.reported_value
-        ev.append(_ev_calc("debt_to_equity", dte, "ratio", period))
+        ratio = ratios.get("debt_to_equity")
+        if ratio is None or ratio.status != "calculated" or ratio.ratio_value is None:
+            return (
+                "missing_evidence",
+                "unknown",
+                "unknown",
+                [],
+                ["ratio.debt_to_equity"],
+                "Missing or non-calculable canonical T11 ratio 'debt_to_equity'.",
+            )
+        ev.append(_ev_t11_ratio(ratio, period))
+        dte = ratio.ratio_value
+        if dte < _ZERO:
+            return "assessed", "high", "high", ev, [], "Negative debt_to_equity (negative equity)."
         if dte > Decimal("2.0"):
             return "assessed", "high", "high", ev, [], None
         if dte > Decimal("1.0"):
@@ -373,22 +391,18 @@ def _evaluate_financial_rule(
         return "assessed", "low", "low", ev, [], None
 
     if rid == "RISK_FIN_LOW_INTEREST_COVERAGE":
-        ebit = _item(items, "income_statement", "ebit")
-        fin = _item(items, "income_statement", "finance_costs")
-        if ebit is None or fin is None:
-            miss = [
-                f"income_statement.{k}"
-                for k, v in (("ebit", ebit), ("finance_costs", fin))
-                if v is None
-            ]
-            return "missing_evidence", "unknown", "unknown", [], miss, "Missing EBIT/finance costs."
-        ev.extend([_ev_fact(ebit, period), _ev_fact(fin, period)])
-        assert ebit.reported_value is not None and fin.reported_value is not None
-        if fin.reported_value <= _ZERO:
-            lvl = "low" if ebit.reported_value > _ZERO else "medium"
-            return "assessed", lvl, lvl, ev, [], "Zero finance_costs."
-        ic = ebit.reported_value / fin.reported_value
-        ev.append(_ev_calc("interest_coverage", ic, "multiple", period))
+        ratio = ratios.get("interest_coverage")
+        if ratio is None or ratio.status != "calculated" or ratio.ratio_value is None:
+            return (
+                "missing_evidence",
+                "unknown",
+                "unknown",
+                [],
+                ["ratio.interest_coverage"],
+                "Missing or non-calculable canonical T11 ratio 'interest_coverage'.",
+            )
+        ev.append(_ev_t11_ratio(ratio, period))
+        ic = ratio.ratio_value
         if ic < Decimal("1.5"):
             return "assessed", "high", "high", ev, [], None
         if ic < Decimal("3.0"):
@@ -420,28 +434,18 @@ def _evaluate_financial_rule(
         return "assessed", "low", "low", ev, [], None
 
     if rid == "RISK_LIQ_WORKING_CAPITAL_PRESSURE":
-        ca = _item(items, "balance_sheet", "current_assets")
-        cl = _item(items, "balance_sheet", "current_liabilities")
-        if ca is None or cl is None:
-            miss = [
-                f"balance_sheet.{k}"
-                for k, v in (("current_assets", ca), ("current_liabilities", cl))
-                if v is None
-            ]
+        ratio = ratios.get("current_ratio")
+        if ratio is None or ratio.status != "calculated" or ratio.ratio_value is None:
             return (
                 "missing_evidence",
                 "unknown",
                 "unknown",
                 [],
-                miss,
-                "Missing current ratio inputs.",
+                ["ratio.current_ratio"],
+                "Missing or non-calculable canonical T11 ratio 'current_ratio'.",
             )
-        ev.extend([_ev_fact(ca, period), _ev_fact(cl, period)])
-        assert ca.reported_value is not None and cl.reported_value is not None
-        if cl.reported_value <= _ZERO:
-            return "assessed", "low", "low", ev, [], "Zero current liabilities."
-        cr = ca.reported_value / cl.reported_value
-        ev.append(_ev_calc("current_ratio", cr, "ratio", period))
+        ev.append(_ev_t11_ratio(ratio, period))
+        cr = ratio.ratio_value
         if cr < Decimal("1.0"):
             return "assessed", "high", "high", ev, [], None
         if cr < Decimal("1.25"):
@@ -493,24 +497,21 @@ def _evaluate_financial_rule(
         return "assessed", "low", "low", ev, [], None
 
     if rid == "RISK_BUS_MARGIN_COMPRESSION":
-        ebit = _item(items, "income_statement", "ebit")
-        rev = _item(items, "income_statement", "revenue_from_operations")
-        if ebit is None or rev is None:
-            miss = [
-                f"income_statement.{k}"
-                for k, v in (("ebit", ebit), ("revenue_from_operations", rev))
-                if v is None
-            ]
-            return "missing_evidence", "unknown", "unknown", [], miss, "Missing EBIT/revenue."
-        ev.extend([_ev_fact(ebit, period), _ev_fact(rev, period)])
-        assert ebit.reported_value is not None and rev.reported_value is not None
-        if rev.reported_value <= _ZERO:
-            return "assessed", "high", "high", ev, [], "Non-positive revenue_from_operations."
-        opm_pct = (ebit.reported_value / rev.reported_value) * _HUNDRED
-        ev.append(_ev_calc("operating_profit_margin_pct", opm_pct, "percentage", period))
-        if opm_pct < _ZERO:
+        ratio = ratios.get("operating_profit_margin")
+        if ratio is None or ratio.status != "calculated" or ratio.ratio_value is None:
+            return (
+                "missing_evidence",
+                "unknown",
+                "unknown",
+                [],
+                ["ratio.operating_profit_margin"],
+                "Missing or non-calculable canonical T11 ratio 'operating_profit_margin'.",
+            )
+        ev.append(_ev_t11_ratio(ratio, period))
+        opm = ratio.ratio_value
+        if opm < _ZERO:
             return "assessed", "high", "high", ev, [], None
-        if opm_pct < Decimal("5"):
+        if opm < Decimal("0.05"):
             return "assessed", "medium", "medium", ev, [], None
         return "assessed", "low", "low", ev, [], None
 
@@ -571,33 +572,26 @@ def _evaluate_financial_rule(
         return "assessed", "low", "low", ev, [], None
 
     # RISK_LIQ_LENDER_FUNDING_AND_ROA
-    pat = _item(items, "income_statement", "profit_after_tax")
-    assets = _item(items, "balance_sheet", "total_assets")
-    if pat is None or assets is None:
-        miss = [
-            key
-            for key, v in (
-                ("income_statement.profit_after_tax", pat),
-                ("balance_sheet.total_assets", assets),
-            )
-            if v is None
-        ]
-        return "missing_evidence", "unknown", "unknown", [], miss, "Missing PAT or total_assets."
-    ev.extend([_ev_fact(pat, period), _ev_fact(assets, period)])
-    assert pat.reported_value is not None and assets.reported_value is not None
-    if assets.reported_value <= _ZERO:
-        return "assessed", "high", "high", ev, [], "Non-positive total_assets."
-    roa_pct = (pat.reported_value / assets.reported_value) * _HUNDRED
-    ev.append(_ev_calc("roa_pct", roa_pct, "percentage", period))
+    roa_ratio = ratios.get("roa")
+    if roa_ratio is None or roa_ratio.status != "calculated" or roa_ratio.ratio_value is None:
+        return (
+            "missing_evidence",
+            "unknown",
+            "unknown",
+            [],
+            ["ratio.roa"],
+            "Missing or non-calculable canonical T11 ratio 'roa'.",
+        )
+    ev.append(_ev_t11_ratio(roa_ratio, period))
     dep_g = _item(items, "balance_sheet", "deposit_growth")
     loan_g = _item(items, "balance_sheet", "loan_book_growth")
     if dep_g is not None:
         ev.append(_ev_fact(dep_g, period))
     if loan_g is not None:
         ev.append(_ev_fact(loan_g, period))
-    if roa_pct < Decimal("0.5"):
+    if roa_ratio.ratio_value < Decimal("0.005"):
         return "assessed", "high", "high", ev, [], None
-    if roa_pct < Decimal("1.0"):
+    if roa_ratio.ratio_value < Decimal("0.01"):
         return "assessed", "medium", "medium", ev, [], None
     return "assessed", "low", "low", ev, [], None
 
@@ -606,11 +600,30 @@ def _domain_blockers(quality_domain: str, failed_t10_errors: set[str]) -> list[s
     return [r for r in blocking_rules_for_domain(quality_domain) if r in failed_t10_errors]
 
 
+def _missing_coverage(quality_domain: str, evaluated_t10_rules: set[str]) -> list[str]:
+    return [r for r in blocking_rules_for_domain(quality_domain) if r not in evaluated_t10_rules]
+
+
+def _stress_quality_limitation(
+    quality_domain: str,
+    failed_t10_errors: set[str],
+    evaluated_t10_rules: set[str],
+) -> str | None:
+    blockers = _domain_blockers(quality_domain, failed_t10_errors)
+    if blockers:
+        return f"Blocked by T10: {', '.join(blockers)}"
+    missing = _missing_coverage(quality_domain, evaluated_t10_rules)
+    if missing:
+        return f"Incomplete T10 coverage; missing rules: {', '.join(missing)}"
+    return None
+
+
 def _evaluate_stress_assumptions(
     stress_inputs: list[StressAssumptionInput],
     period: FinancialPeriod | None,
     items: dict[tuple[str, str], FinancialLineItem],
     failed_t10_errors: set[str],
+    evaluated_t10_rules: set[str],
 ) -> list[dict[str, Any]]:
     """Evaluate explicit user-supplied stress assumptions without modifying T15 valuations."""
     results: list[dict[str, Any]] = []
@@ -629,9 +642,11 @@ def _evaluate_stress_assumptions(
             continue
 
         if s.stress_type == "revenue_decline":
-            blockers = _domain_blockers("income_statement", failed_t10_errors)
+            lim = _stress_quality_limitation(
+                "income_statement", failed_t10_errors, evaluated_t10_rules
+            )
             rev = _item(items, "income_statement", "revenue_from_operations")
-            if blockers:
+            if lim:
                 results.append(
                     {
                         "stress_type": s.stress_type,
@@ -640,7 +655,7 @@ def _evaluate_stress_assumptions(
                         "rationale": s.rationale,
                         "source_or_assumption": "analyst_assumption",
                         "status": "unable_to_assess",
-                        "limitations": [f"Blocked by T10: {', '.join(blockers)}"],
+                        "limitations": [lim],
                     }
                 )
             elif rev is None or rev.reported_value is None:
@@ -671,10 +686,12 @@ def _evaluate_stress_assumptions(
                     }
                 )
         elif s.stress_type == "operating_margin_compression":
-            blockers = _domain_blockers("income_statement", failed_t10_errors)
+            lim = _stress_quality_limitation(
+                "income_statement", failed_t10_errors, evaluated_t10_rules
+            )
             rev = _item(items, "income_statement", "revenue_from_operations")
             ebit = _item(items, "income_statement", "ebit")
-            if blockers:
+            if lim:
                 results.append(
                     {
                         "stress_type": s.stress_type,
@@ -683,7 +700,7 @@ def _evaluate_stress_assumptions(
                         "rationale": s.rationale,
                         "source_or_assumption": "analyst_assumption",
                         "status": "unable_to_assess",
-                        "limitations": [f"Blocked by T10: {', '.join(blockers)}"],
+                        "limitations": [lim],
                     }
                 )
             elif rev is None or ebit is None or rev.reported_value in (None, _ZERO):
@@ -718,10 +735,12 @@ def _evaluate_stress_assumptions(
                     }
                 )
         elif s.stress_type == "higher_borrowing_costs":
-            blockers = _domain_blockers("income_statement", failed_t10_errors)
+            lim = _stress_quality_limitation(
+                "income_statement", failed_t10_errors, evaluated_t10_rules
+            )
             fin = _item(items, "income_statement", "finance_costs")
             ebit = _item(items, "income_statement", "ebit")
-            if blockers:
+            if lim:
                 results.append(
                     {
                         "stress_type": s.stress_type,
@@ -730,7 +749,7 @@ def _evaluate_stress_assumptions(
                         "rationale": s.rationale,
                         "source_or_assumption": "analyst_assumption",
                         "status": "unable_to_assess",
-                        "limitations": [f"Blocked by T10: {', '.join(blockers)}"],
+                        "limitations": [lim],
                     }
                 )
             elif fin is None or fin.reported_value is None:
@@ -767,9 +786,11 @@ def _evaluate_stress_assumptions(
                     }
                 )
         elif s.stress_type == "increased_credit_losses":
-            blockers = _domain_blockers("balance_sheet", failed_t10_errors)
+            lim = _stress_quality_limitation(
+                "balance_sheet", failed_t10_errors, evaluated_t10_rules
+            )
             nnpa = _item(items, "balance_sheet", "net_npa")
-            if blockers:
+            if lim:
                 results.append(
                     {
                         "stress_type": s.stress_type,
@@ -778,7 +799,7 @@ def _evaluate_stress_assumptions(
                         "rationale": s.rationale,
                         "source_or_assumption": "analyst_assumption",
                         "status": "unable_to_assess",
-                        "limitations": [f"Blocked by T10: {', '.join(blockers)}"],
+                        "limitations": [lim],
                     }
                 )
             elif nnpa is None or nnpa.reported_value is None:
@@ -808,9 +829,11 @@ def _evaluate_stress_assumptions(
                     }
                 )
         else:  # reduced_liquidity
-            blockers = _domain_blockers("balance_sheet", failed_t10_errors)
+            lim = _stress_quality_limitation(
+                "balance_sheet", failed_t10_errors, evaluated_t10_rules
+            )
             cash = _item(items, "balance_sheet", "cash_and_equivalents")
-            if blockers:
+            if lim:
                 results.append(
                     {
                         "stress_type": s.stress_type,
@@ -819,7 +842,7 @@ def _evaluate_stress_assumptions(
                         "rationale": s.rationale,
                         "source_or_assumption": "analyst_assumption",
                         "status": "unable_to_assess",
-                        "limitations": [f"Blocked by T10: {', '.join(blockers)}"],
+                        "limitations": [lim],
                     }
                 )
             elif cash is None or cash.reported_value is None:
@@ -876,8 +899,13 @@ def assess_company_risks(
     ratios: dict[str, RatioResult] = {}
     growths: dict[str, GrowthResult] = {}
     failed_t10_errors: set[str] = set()
+    evaluated_t10_rules: set[str] = set()
     t10_warnings: list[str] = []
-    validation_refs: dict[str, Any] = {"rules": []}
+    validation_refs: dict[str, Any] = {
+        "rules": [],
+        "evaluated_rules": [],
+        "missing_rules_by_domain": {},
+    }
     source_licensing: str | None = None
 
     if period is not None:
@@ -902,6 +930,7 @@ def assess_company_risks(
             ).all()
         )
         for v in validations:
+            evaluated_t10_rules.add(v.rule_id)
             validation_refs["rules"].append(
                 {"rule_id": v.rule_id, "status": v.status, "severity": v.severity}
             )
@@ -910,11 +939,16 @@ def assess_company_risks(
                     failed_t10_errors.add(v.rule_id)
                 else:
                     t10_warnings.append(f"{v.rule_id}: {v.explanation}")
+        validation_refs["evaluated_rules"] = sorted(evaluated_t10_rules)
+        for dom in ("income_statement", "balance_sheet", "cash_flow", "mixed", "governance"):
+            miss_dom = _missing_coverage(dom, evaluated_t10_rules)
+            if miss_dom:
+                validation_refs["missing_rules_by_domain"][dom] = miss_dom
         src = db.get(DataSource, period.data_source_id)
         source_licensing = src.licensing_status if src else None
 
     stress_results = _evaluate_stress_assumptions(
-        payload.stress_assumptions, period, items, failed_t10_errors
+        payload.stress_assumptions, period, items, failed_t10_errors, evaluated_t10_rules
     )
 
     assumptions_snapshot = payload.model_dump(mode="json")
@@ -1085,12 +1119,26 @@ def assess_company_risks(
         }
 
         if rule.rule_id == "RISK_GOV_DISCLOSURE_AND_QUALITY":
+            missing_gov = _missing_coverage("governance", evaluated_t10_rules)
             if failed_t10_errors or source_licensing == "prohibited":
-                lk, imp = "high", "high"
+                gov_status, lk, imp = "assessed", "high", "high"
+                gov_miss: list[str] = []
+                gov_exp = "; ".join(t10_warnings) if t10_warnings else None
+            elif missing_gov:
+                gov_status, lk, imp = "unable_to_assess", "unknown", "unknown"
+                gov_miss = [f"quality.{r}" for r in missing_gov]
+                gov_exp = (
+                    "Incomplete T10 validation coverage; missing required rules: "
+                    f"{', '.join(missing_gov)}."
+                )
             elif period.published_at is None or source_licensing in ("unknown", "restricted"):
-                lk, imp = "medium", "medium"
+                gov_status, lk, imp = "assessed", "medium", "medium"
+                gov_miss = []
+                gov_exp = "; ".join(t10_warnings) if t10_warnings else None
             else:
-                lk, imp = "low", "low"
+                gov_status, lk, imp = "assessed", "low", "low"
+                gov_miss = []
+                gov_exp = "; ".join(t10_warnings) if t10_warnings else None
             ev = [
                 {
                     "fact_type": "calculated_metric",
@@ -1110,7 +1158,7 @@ def assess_company_risks(
                     title=rule.title,
                     description=rule.description,
                     sector_applicability=rule.sector_applicability,
-                    assessment_status="assessed",
+                    assessment_status=gov_status,
                     likelihood=lk,
                     impact=imp,
                     evidence_json=ev,
@@ -1119,16 +1167,25 @@ def assess_company_risks(
                     monitoring_indicators_json=list(rule.monitoring_indicators),
                     trigger_conditions=rule.trigger_conditions,
                     stress_assumptions_json=[],
-                    missing_evidence_json=[],
+                    missing_evidence_json=gov_miss,
                     rule_set_id=RULE_SET_ID,
-                    explanation="; ".join(t10_warnings) if t10_warnings else None,
+                    explanation=gov_exp,
                     assessed_at=now,
                 )
             )
             continue
 
         blockers = _domain_blockers(rule.quality_domain, failed_t10_errors)
-        if blockers:
+        missing_cov = _missing_coverage(rule.quality_domain, evaluated_t10_rules)
+        if blockers or missing_cov:
+            exp_msg = (
+                f"Blocked by failed T10 rules: {', '.join(blockers)}."
+                if blockers
+                else (
+                    "Incomplete T10 validation coverage; missing required rules: "
+                    f"{', '.join(missing_cov)}."
+                )
+            )
             entries.append(
                 RiskRegisterEntry(
                     company_id=company_id,
@@ -1146,9 +1203,9 @@ def assess_company_risks(
                     monitoring_indicators_json=list(rule.monitoring_indicators),
                     trigger_conditions=rule.trigger_conditions,
                     stress_assumptions_json=[],
-                    missing_evidence_json=[],
+                    missing_evidence_json=[f"quality.{r}" for r in missing_cov],
                     rule_set_id=RULE_SET_ID,
-                    explanation=f"Blocked by failed T10 rules: {', '.join(blockers)}.",
+                    explanation=exp_msg,
                     assessed_at=now,
                 )
             )
