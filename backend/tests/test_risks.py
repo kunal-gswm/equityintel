@@ -840,3 +840,97 @@ def test_t11_canonical_ratio_reuse_and_no_fallback(
     assert roa_entry["evidence_json"][0]["source_kind"] == "t11"
     assert roa_entry["evidence_json"][0]["calculation_method"] == "average_balance"
     assert Decimal(roa_entry["evidence_json"][0]["value"]) == Decimal("0.004000")
+
+
+def test_governance_coverage_precedence_with_errors_and_prohibited_licensing(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    from app.provenance.models import DataSource
+
+    cid, sid, src, ret, norm = _seed_company_security_provenance(
+        client, "Gov Precedence Co", sector="Manufacturing", symbol="GOVPR", isin="INE002A01007"
+    )
+    period_id = _add_period(
+        client,
+        cid,
+        src,
+        ret,
+        norm,
+        validate=False,
+        calculate_ratios=False,
+        items=[],
+    )
+
+    # 1. Partial governance coverage + T10 error -> unable_to_assess (failure preserved in evidence)
+    db_session.add(
+        ValidationResult(
+            entity_type="financial_period",
+            entity_id=UUID(period_id),
+            company_id=UUID(cid),
+            financial_period_id=UUID(period_id),
+            rule_id="FIN_IS_TOTAL_INCOME",
+            rule_set_id="fin_quality.v1",
+            severity="error",
+            status="failed",
+            explanation="Total income mismatch.",
+        )
+    )
+    db_session.commit()
+
+    part_err = client.post(
+        f"/api/v1/risks/companies/{cid}/assess",
+        json={"assessment_date": "2026-06-01", "security_id": sid},
+    ).json()
+    gov_part = {e["rule_id"]: e for e in part_err["entries"]}[
+        "RISK_GOV_DISCLOSURE_AND_QUALITY"
+    ]
+    assert gov_part["assessment_status"] == "unable_to_assess"
+    assert gov_part["likelihood"] == "unknown"
+    assert gov_part["impact"] == "unknown"
+    assert "quality.FIN_BS_ACCOUNTING_IDENTITY" in gov_part["missing_evidence_json"]
+    assert gov_part["evidence_json"][0]["failed_rules"] == ["FIN_IS_TOTAL_INCOME"]
+
+    # 2. Complete coverage + T10 error -> assessed, high/high
+    client.post(f"/api/v1/quality/financial-periods/{period_id}/validate")
+    db_session.add(
+        ValidationResult(
+            entity_type="financial_period",
+            entity_id=UUID(period_id),
+            company_id=UUID(cid),
+            financial_period_id=UUID(period_id),
+            rule_id="FIN_IS_TOTAL_INCOME",
+            rule_set_id="fin_quality.v1",
+            severity="error",
+            status="failed",
+            explanation="Total income mismatch.",
+        )
+    )
+    db_session.commit()
+    full_err = client.post(
+        f"/api/v1/risks/companies/{cid}/assess",
+        json={"assessment_date": "2026-06-01", "security_id": sid},
+    ).json()
+    gov_full = {e["rule_id"]: e for e in full_err["entries"]}[
+        "RISK_GOV_DISCLOSURE_AND_QUALITY"
+    ]
+    assert gov_full["assessment_status"] == "assessed"
+    assert gov_full["likelihood"] == "high"
+    assert gov_full["impact"] == "high"
+
+    # 3. Complete clean coverage + prohibited licensing -> assessed, high/high
+    client.post(f"/api/v1/quality/financial-periods/{period_id}/validate")
+    src_obj = db_session.get(DataSource, UUID(src))
+    assert src_obj is not None
+    src_obj.licensing_status = "prohibited"
+    db_session.commit()
+    prohib = client.post(
+        f"/api/v1/risks/companies/{cid}/assess",
+        json={"assessment_date": "2026-06-01", "security_id": sid},
+    ).json()
+    gov_proh = {e["rule_id"]: e for e in prohib["entries"]}[
+        "RISK_GOV_DISCLOSURE_AND_QUALITY"
+    ]
+    assert gov_proh["assessment_status"] == "assessed"
+    assert gov_proh["likelihood"] == "high"
+    assert gov_proh["impact"] == "high"

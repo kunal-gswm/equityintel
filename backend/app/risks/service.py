@@ -1120,30 +1120,37 @@ def assess_company_risks(
 
         if rule.rule_id == "RISK_GOV_DISCLOSURE_AND_QUALITY":
             missing_gov = _missing_coverage("governance", evaluated_t10_rules)
-            if failed_t10_errors or source_licensing == "prohibited":
-                gov_status, lk, imp = "assessed", "high", "high"
-                gov_miss: list[str] = []
-                gov_exp = "; ".join(t10_warnings) if t10_warnings else None
-            elif missing_gov:
+            notes: list[str] = []
+            if missing_gov:
                 gov_status, lk, imp = "unable_to_assess", "unknown", "unknown"
                 gov_miss = [f"quality.{r}" for r in missing_gov]
-                gov_exp = (
+                notes.append(
                     "Incomplete T10 validation coverage; missing required rules: "
                     f"{', '.join(missing_gov)}."
                 )
+                if failed_t10_errors:
+                    notes.append(
+                        f"Known T10 error failures: {', '.join(sorted(failed_t10_errors))}."
+                    )
+                if source_licensing == "prohibited":
+                    notes.append("Source licensing_status is 'prohibited'.")
+            elif failed_t10_errors or source_licensing == "prohibited":
+                gov_status, lk, imp = "assessed", "high", "high"
+                gov_miss = []
             elif period.published_at is None or source_licensing in ("unknown", "restricted"):
                 gov_status, lk, imp = "assessed", "medium", "medium"
                 gov_miss = []
-                gov_exp = "; ".join(t10_warnings) if t10_warnings else None
             else:
                 gov_status, lk, imp = "assessed", "low", "low"
                 gov_miss = []
-                gov_exp = "; ".join(t10_warnings) if t10_warnings else None
+            notes.extend(t10_warnings)
+            gov_exp = "; ".join(notes) if notes else None
             ev = [
                 {
                     "fact_type": "calculated_metric",
                     "metric_key": "t10_error_failures",
                     "value": str(len(failed_t10_errors)),
+                    "failed_rules": sorted(failed_t10_errors),
                     "unit": "count",
                     "licensing_status": source_licensing,
                     "has_unknown_publication_date": period.published_at is None,
