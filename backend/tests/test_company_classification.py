@@ -475,6 +475,11 @@ def test_rejection_unsupported_and_awaiting_review_block_stale_assignments(
     assert reclass_pending_assign.status_code == 201
     assert reclass_pending_assign.json()["onboarding_state"] == "template_assignment_pending"
     assert reclass_pending_assign.json()["active_assignment_id"] is None
+    blocked_before_assign = client.post(
+        f"/api/v1/reports/companies/{c_val}/generate",
+        json={"as_of_date": "2026-03-31"},
+    )
+    assert blocked_before_assign.status_code == 422
 
     assign_new = client.post(
         f"/api/v1/sector-templates/companies/{c_val}/assign",
@@ -497,4 +502,10 @@ def test_rejection_unsupported_and_awaiting_review_block_stale_assignments(
     final_cls = client.get(f"/api/v1/securities/companies/{c_val}/classification").json()
     assert final_cls["onboarding_state"] == "research_ready"
     assert final_cls["applicable_template_id"] == "lender_nbfc"
+    rep_after_assign = client.post(
+        f"/api/v1/reports/companies/{c_val}/generate",
+        json={"as_of_date": "2026-03-31"},
+    )
+    assert rep_after_assign.status_code == 201
+    assert rep_after_assign.json()["template_id"] == "lender_nbfc"
 

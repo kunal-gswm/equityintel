@@ -357,6 +357,18 @@ def resolve_company_template(
             reason=None,
         )
 
+    if cls_data is not None:
+        return TemplateResolution(
+            status="unresolved",
+            source="unresolved",
+            template=None,
+            assignment=None,
+            reason=(
+                "Company classification is verified, but an active persisted sector-template "
+                "assignment is required before research execution."
+            ),
+        )
+
     if as_of_date is not None:
         has_any = db.scalars(
             select(SectorTemplateAssignment.id).where(
