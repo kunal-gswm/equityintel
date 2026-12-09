@@ -1,0 +1,17 @@
+[
+  {
+    "page_file": "tejhq_actions_INFY_page_0.json",
+    "dataset": "tejhq/indian-markets",
+    "config": "actions",
+    "split": "train",
+    "where": "\"symbol\"='INFY'",
+    "offset": 0,
+    "length": 100,
+    "returned_rows": 48,
+    "num_rows_total": 48,
+    "http_status": 200,
+    "source_url": "https://datasets-server.huggingface.co/filter?dataset=tejhq%2Findian-markets&config=actions&split=train&where=%22symbol%22%3D%27INFY%27&offset=0&length=100",
+    "retrieved_at": "2026-12-09T09:44:59.286287+00:00",
+    "sha256": "72cfc17e79baafda9cafdab759fabcb98e4a8b5ccbd7194d348afbb324412f74"
+  }
+]

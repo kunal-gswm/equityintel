@@ -1,0 +1,1148 @@
+
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml" lang="en">
+<head id="Head1"><title>
+	Press Release Page | Press Information Bureau
+</title><link href="css/style.css?v=1" rel="stylesheet" type="text/css" /><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" /><link rel="alternate stylesheet" href="css/change.css?v=1" media="screen" title="change" /><link rel="alternate stylesheet" href="css/green.css?v=1" media="screen" title="green" /><link rel="alternate stylesheet" href="css/yellow.css" media="screen" title="yellow" /><link rel="stylesheet" type="text/css" href="css/prtint.css" media="print" /><link rel="stylesheet" href="css/style3.1.css" type="text/css" /><link id="pibA11yCss" rel="stylesheet" href="/css/accessibility.css?v=7" type="text/css" />
+    <script type="text/javascript">
+        (function (d) {
+            var t = "";
+            try {
+                t = window.localStorage.getItem("pibStyle") || "";
+            } catch (e) {
+                t = "";
+            }
+            if (t === "orange") {
+                t = "yellow";
+            }
+            var c = t === "change" ? " pib-hc"
+                : t === "green" ? " pib-theme-green"
+                : t === "yellow" ? " pib-theme-yellow" : "";
+            d.documentElement.className += c + " pib-a11y-content";
+        }(document));
+    </script>
+
+    <script src="js/jquery.min.js" type="text/javascript"></script>
+    <script type="text/javascript" src="/js/accessibility.js?v=7"></script>
+
+    <script type="text/javascript">
+            $(document).ready(function () {
+                  function getParameterByName(name) {
+                        var url = window.location.href;
+                        name = name.replace(/[\[\]]/g, '\\$&');
+                        var regex = new RegExp('[?&]' + name + '(=([^&#]*)|&|#|$)'),
+                              results = regex.exec(url);
+                        if (!results) return null;
+                        if (!results[2]) return '';
+                        return decodeURIComponent(results[2].replace(/\+/g, ' '));
+                  }
+                  let prid = parseInt(getParameterByName('PRID'), 10);
+
+                  if (!isNaN(prid) && prid > 0) {
+                        $.ajax({
+                              type: "POST",
+                              url: "AjaxMethod.aspx/UpdatePRHitCount",
+                              async: false,
+                              data: JSON.stringify({ 'PermId': prid }),
+                              contentType: "application/json; charset=utf-8",
+                              dataType: "json",
+                              success: function (response) {
+                                    console.log(response);
+                              },
+                              error: function (error) {
+                                    console.log("Error in AJAX request", error);
+                              }
+                        });
+                  } else {
+                        console.log("Invalid parameters:", prid);
+                  }
+            });
+    </script>
+    <style type="text/css">
+        .table-responsive {
+            width: 100%;
+            overflow-x: auto;
+        }
+
+        .banner {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            background-color: #000;
+            color: #fff;
+            padding: 20px;
+        }
+
+        full-width {
+            width: 100%;
+        }
+
+        .logo-left, .logo-center, .countdown {
+            display: flex;
+            align-items: center;
+        }
+
+            .logo-left img, .logo-center img {
+                height: 70px;
+            }
+
+        .countdown {
+            text-align: center;
+            background-color: var(--dbim-text, #150202);
+            border-radius: 10px;
+            padding: 10px;
+            border: 2px solid grey;
+        }
+
+        .firstnumber {
+            color: #000000;
+            position: absolute;
+            top: 50px;
+            right: 90px;
+            font-size: 30px;
+        }
+
+        .secondnumber {
+            position: absolute;
+            color: #000000;
+            right: 45px;
+            top: 50px;
+            font-size: 30px;
+        }
+
+        .countdown .days {
+            font-size: 35px;
+            color: gold;
+        }
+
+        .countdown p {
+            margin: 0;
+        }
+
+        .countdown .text {
+            font-size: 16px;
+        }
+
+        a {
+            word-break: break-all;
+        }
+
+        iframe, img {
+            max-width: 100%;
+        }
+        .innner-page-main-about-us-content-right-part ul > li, .content-area ul > li {
+  /*list-style: none !important;*/
+}
+        /* === DBIM 3.0 Option 4 Separator Line & Reading Meta Styling === */
+        .pr-share--footer {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 16px;
+            border-top: 1px solid var(--dbim-border, #d1d5db);
+            padding-top: 16px;
+            margin-top: 24px;
+        }
+
+        .pr-share__left {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            flex-wrap: wrap;
+        }
+
+        .pr-reading-meta {
+            display: inline-flex;
+            align-items: center;
+            gap: 12px;
+            font-size: 0.95rem;
+            color: var(--dbim-text-secondary, #475569);
+            font-weight: 500;
+            white-space: nowrap;
+            margin-left: auto;
+        }
+
+        .pr-reading-meta__item {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+        }
+
+        .pr-reading-meta__divider {
+            color: var(--dbim-border, #cbd5e1);
+            font-weight: 300;
+        }
+
+        .pib-hc .pr-reading-meta,
+        .pib-hc .pr-reading-meta svg {
+            color: currentColor !important;
+        }
+
+        @media (max-width: 680px) {
+            .pr-share--footer {
+                flex-direction: column;
+                align-items: flex-start;
+            }
+
+            .pr-reading-meta {
+                margin-left: 0;
+                width: 100%;
+                justify-content: flex-start;
+            }
+        }
+
+        @media(max-width:1199px) {
+            .firstnumber {
+                top: 40px;
+                right: 72px;
+                font-size: 30px;
+            }
+
+            .secondnumber {
+                right: 35px;
+                top: 40px;
+                font-size: 30px;
+            }
+        }
+
+        @media(max-width:990px) {
+            .firstnumber {
+                top: 25px;
+                right: 54px;
+                font-size: 30px;
+            }
+
+            .secondnumber {
+                right: 25px;
+                top: 25px;
+                font-size: 30px;
+            }
+        }
+
+        @media(max-width:768px) {
+            .countdown, .days {
+                font-size: 12px !important;
+            }
+
+            .firstnumber {
+                top: 25%;
+                right: 8%;
+                font-size: 30px;
+            }
+
+            .secondnumber {
+                right: 4.5%;
+                top: 25%;
+                font-size: 30px;
+            }
+        }
+
+        @media(max-width:475px) {
+            .countdown, .days {
+                font-size: 10px !important;
+                top: 20%;
+            }
+
+            .bannerimgdiv {
+                padding: 0 !important;
+            }
+
+            .bannerimg {
+                width: 108% !important;
+            }
+        }
+    </style>
+    <script type="text/javascript">
+$(function () {
+    $("[id*=printPDF]").click(function () {
+        $("[id*=hfGridHtml]").val($("#PdfDiv").html());
+    });
+});
+$(function () {
+    $("[id*=printPDFEvent]").click(function () {
+        $("[id*=hfGridHtml]").val($("#PdfDiv").html());
+    });
+});
+</script>
+
+    <link id="pibConsentCss" href="/css/consent.css?v=8" rel="stylesheet" type="text/css" /><link id="pibFontsCss" href="/css/fonts-noto.css?v=6" rel="stylesheet" type="text/css" /><link id="pibDbimCss" href="/css/dbim.css?v=1120" rel="stylesheet" type="text/css" /><meta property="og:title" content="IREDA Reports Highest Ever PAT of ₹1,699 Crore for FY 2024-25, First Company in the NBFC and Banking Sector to Announce Audited Results" /><meta property="og:url" content="https://pib.gov.in/PressReleasePage.aspx?PRID=2121943" /><meta property="og:description" content="Indian Renewable Energy Development Agency Ltd. (IREDA) has announced its Audited Standalone and Consolidated financial results for the Quarter and Year ended March 31, 2025, showcasing significant gr" /><meta property="og:image" content="https://static.pib.gov.in/WriteReadData/specificdocs/photo/2026/sep/ph_9780_20260902_18024501.png" /><meta property="og:type" content="article" /><meta name="twitter:card" content="summary_large_image" /><meta name="twitter:image" content="https://static.pib.gov.in/WriteReadData/specificdocs/photo/2026/sep/ph_9780_20260902_18024501.png" />
+                                <script>!function(e){var n="https://s.go-mpulse.net/boomerang/";if("False"=="True")e.BOOMR_config=e.BOOMR_config||{},e.BOOMR_config.PageParams=e.BOOMR_config.PageParams||{},e.BOOMR_config.PageParams.pci=!0,n="https://s2.go-mpulse.net/boomerang/";if(window.BOOMR_API_key="C4E7H-KSCMC-422L4-W3EM5-U36MF",function(){function e(){if(!i){var e=document.createElement("script");e.id="boomr-scr-as",e.src=window.BOOMR.url,e.async=!0,o.parentNode.appendChild(e),i=!0}}function t(e){i=!0;var n,t,a,r,d=document,O=window;if(window.BOOMR.snippetMethod=e?"if":"i",t=function(e,n){var t=d.createElement("script");t.id=n||"boomr-if-as",t.src=window.BOOMR.url,BOOMR_lstart=(new Date).getTime(),e=e||d.body,e.appendChild(t)},!window.addEventListener&&window.attachEvent&&navigator.userAgent.match(/MSIE [67]\./))return window.BOOMR.snippetMethod="s",void t(o.parentNode,"boomr-async");a=document.createElement("IFRAME"),a.src="about:blank",a.title="",a.role="presentation",a.loading="eager",r=(a.frameElement||a).style,r.width=0,r.height=0,r.border=0,r.display="none",o.parentNode.appendChild(a);try{O=a.contentWindow,d=O.document.open()}catch(_){n=document.domain,a.src="javascript:var d=document.open();d.domain='"+n+"';void(0);",O=a.contentWindow,d=O.document.open()}if(n)d._boomrl=function(){this.domain=n,t()},d.write("<bo"+"dy onload='document._boomrl();'>");else if(O._boomrl=function(){t()},O.addEventListener)O.addEventListener("load",O._boomrl,!1);else if(O.attachEvent)O.attachEvent("onload",O._boomrl);d.close()}function a(e){window.BOOMR_onload=e&&e.timeStamp||(new Date).getTime()}if(!window.BOOMR||!window.BOOMR.version&&!window.BOOMR.snippetExecuted){window.BOOMR=window.BOOMR||{},window.BOOMR.snippetStart=(new Date).getTime(),window.BOOMR.snippetExecuted=!0,window.BOOMR.snippetVersion=12,window.BOOMR.url=n+"C4E7H-KSCMC-422L4-W3EM5-U36MF";var o=document.currentScript||document.getElementsByTagName("script")[0],i=!1,r=document.createElement("link");if(r.relList&&"function"==typeof r.relList.supports&&r.relList.supports("preload")&&"as"in r)window.BOOMR.snippetMethod="p",r.href=window.BOOMR.url,r.rel="preload",r.as="script",r.addEventListener("load",e),r.addEventListener("error",function(){t(!0)}),setTimeout(function(){if(!i)t(!0)},3e3),BOOMR_lstart=(new Date).getTime(),o.parentNode.appendChild(r);else t(!1);if(window.addEventListener)window.addEventListener("load",a,!1);else if(window.attachEvent)window.attachEvent("onload",a)}}(),"".length>0)if(e&&"performance"in e&&e.performance&&"function"==typeof e.performance.setResourceTimingBufferSize)e.performance.setResourceTimingBufferSize();!function(){if(BOOMR=e.BOOMR||{},BOOMR.plugins=BOOMR.plugins||{},!BOOMR.plugins.AK){var n=""=="true"?1:0,t="",a="m46mi7axynuuq2yzdsma-f-43322f993-clientnsv4-s.akamaihd.net",o="false"=="true"?2:1,i={"ak.v":"41","ak.cp":"1825201","ak.ai":parseInt("1215205",10),"ak.ol":"0","ak.cr":13,"ak.ipv":4,"ak.proto":"http/1.1","ak.rid":"bfdfd280","ak.r":49956,"ak.a2":n,"ak.m":"dscb","ak.n":"ff","ak.cport":54163,"ak.gh":"23.195.105.60","ak.quicv":"","ak.tlsv":"tls1.3","ak.0rtt":"","ak.0rtt.ed":"","ak.csrc":"-","ak.acc":"bbr","ak.t":"1796807832","ak.ak":"hOBiQwZUYzCg5VSAfCLimQ==7cBViO3R9g4I8rh5OAeeAYl+FAG0AfGYLVrITVoyDKVxjJU4LfnQ23y84XulKgEocION+y+VxDaaLO+lOtKPFPys0kToHqPCpt/I2QvlfnmMcMsQQ5eCp1J1vxw7Is1qtqQdFdTBl+Au7r2IhQDi4eHgjVF8QhtzCwZufmFWJfFY48rHvilEUdkTXyCLGZCoH2s5Uq+RVppVGvgRZ3O4akGKHjs7NDD+8tAdfjajsO/enkOwhCeGuR+U8wlVhE6AFK/ydZOMUAjPd7d9h6tNzWIhUnrv7MAmnqwJQmNRewdcCn2PVncae0IA0RY+F5SL39EyocdZQ84yfD5AlMCXT+IfXmjIX4I2URou+oXG2r0NRwAQH48scD+CctMkID/sy6tqY/mgm31xIHKyoVB49vszdXOYdp0bsWZb4YtnsgI=","ak.pv":"9","ak.dpoabenc":"","ak.tf":o};if(""!==t)i["ak.ruds"]=t;var r={i:!1,av:function(n){var t="http.initiator";if(n&&(!n[t]||"spa_hard"===n[t]))i["ak.feo"]=void 0!==e.aFeoApplied?1:0,BOOMR.addVar(i)},rv:function(){var e=["ak.cport","ak.cr","ak.csrc","ak.gh","ak.ipv","ak.m","ak.n","ak.ol","ak.proto","ak.quicv","ak.tlsv","ak.0rtt","ak.0rtt.ed","ak.r","ak.acc","ak.t","ak.tf"];BOOMR.removeVar(e)}};BOOMR.plugins.AK={akVars:i,akDNSPreFetchDomain:a,init:function(){if(!r.i){var e=BOOMR.subscribe;e("before_beacon",r.av,null,null),e("onbeacon",r.rv,null,null),r.i=!0}return this},is_complete:function(){return!0}}}}()}(window);</script></head>
+<body>
+    
+
+<svg xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false"
+     style="position:absolute;width:0;height:0;overflow:hidden" id="dbim-icon-sprite">
+    <defs>
+        <symbol id="icon-angle-double-left" viewBox="0 0 24 24"><path d="M11.6 4.6 4.2 12l7.4 7.4 2.2-2.2L8.6 12l5.2-5.2z"/><path d="M19 4.6 11.6 12 19 19.4l2.2-2.2L16 12l5.2-5.2z"/></symbol>
+        <symbol id="icon-angle-double-right" viewBox="0 0 24 24"><path d="M12.4 4.6 10.2 6.8 15.4 12l-5.2 5.2 2.2 2.2L19.8 12z"/><path d="M5 4.6 2.8 6.8 8 12l-5.2 5.2L5 19.4 12.4 12z"/></symbol>
+        <symbol id="icon-arrow-left" viewBox="0 0 24 24"><path d="M20.8 10.6H9.6v2.8h11.2z"/><path d="M10.8 5.6 3.2 12l7.6 6.4z"/></symbol>
+        <symbol id="icon-arrow-right" viewBox="0 0 24 24"><path d="M3.2 10.6h11.2v2.8H3.2z"/><path d="M13.2 5.6 20.8 12l-7.6 6.4z"/></symbol>
+        <symbol id="icon-blogger" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M6.4 2.4h11.2a4 4 0 0 1 4 4v11.2a4 4 0 0 1-4 4H6.4a4 4 0 0 1-4-4V6.4a4 4 0 0 1 4-4zm2.8 5.2a2 2 0 0 0 0 4h2.4a2 2 0 0 0 0-4zm0 5.6a2 2 0 0 0 0 4h5.6a2 2 0 0 0 0-4z"/></symbol>
+        <symbol id="icon-calendar" viewBox="0 0 24 24"><path d="M7.6 2.4H10v2.4H7.6z"/><path d="M14 2.4h2.4v2.4H14z"/><path fill-rule="evenodd" d="M4 4.8h16a1.6 1.6 0 0 1 1.6 1.6v13.2a1.6 1.6 0 0 1-1.6 1.6H4a1.6 1.6 0 0 1-1.6-1.6V6.4A1.6 1.6 0 0 1 4 4.8zm.4 5.6v8.4h15.2v-8.4z"/><path d="M6.4 12.4h3.2v3.2H6.4z"/></symbol>
+        <symbol id="icon-chevron-left" viewBox="0 0 24 24"><path d="M15.4 4.6 8 12l7.4 7.4 2.2-2.2L12.4 12l5.2-5.2z"/></symbol>
+        <symbol id="icon-chevron-right" viewBox="0 0 24 24"><path d="M8.6 4.6 6.4 6.8 11.6 12l-5.2 5.2 2.2 2.2L16 12z"/></symbol>
+        <symbol id="icon-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/></symbol>
+        <symbol id="icon-download" viewBox="0 0 24 24"><path d="M10.8 3h2.4v7.6h3.4L12 16.6l-4.6-6h3.4z"/><path d="M4 17.2h2.4v2.4h11.2v-2.4H20v3.2a1.4 1.4 0 0 1-1.4 1.4H5.4A1.4 1.4 0 0 1 4 20.4z"/></symbol>
+        <symbol id="icon-facebook" viewBox="0 0 24 24"><path d="M13.6 21.6v-8.4h2.8l.42-3.3h-3.22V7.8c0-.95.27-1.6 1.64-1.6h1.74V3.26a23 23 0 0 0-2.54-.13c-2.5 0-4.22 1.53-4.22 4.34v2.43H7.4v3.3h2.82v8.4z"/></symbol>
+        <symbol id="icon-fact-check" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M12 2.4 3.6 5.6v6.2c0 4.6 3.4 8.6 8.4 9.8 5-1.2 8.4-5.2 8.4-9.8V5.6zm-1 13.2-3.6-3.6 1.7-1.7 1.9 1.9 4.5-4.5 1.7 1.7z"/></symbol>
+        <symbol id="icon-hashtag" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M8.8 3h2.4l-1 6h3.2l1-6h2.4l-1 6h3.4v2.4h-3.8l-.6 3.2h3.6V17h-4l-1 5h-2.4l1-5h-3.2l-1 5H5.4l1-5H3V14.6h3.8l.6-3.2H3.8V9h4zm.6 8.4-.6 3.2h3.2l.6-3.2z"/></symbol>
+        <symbol id="icon-home" viewBox="0 0 24 24"><path d="M12 3.4 2.8 11.6h2.4v8.4a1 1 0 0 0 1 1h3.3v-5.4h5v5.4h3.3a1 1 0 0 0 1-1v-8.4h2.4z"/></symbol>
+        <symbol id="icon-instagram" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M7.6 2.4h8.8a5.2 5.2 0 0 1 5.2 5.2v8.8a5.2 5.2 0 0 1-5.2 5.2H7.6a5.2 5.2 0 0 1-5.2-5.2V7.6a5.2 5.2 0 0 1 5.2-5.2zm0 2.4a2.8 2.8 0 0 0-2.8 2.8v8.8a2.8 2.8 0 0 0 2.8 2.8h8.8a2.8 2.8 0 0 0 2.8-2.8V7.6a2.8 2.8 0 0 0-2.8-2.8z"/><path fill-rule="evenodd" d="M12 6.8a5.2 5.2 0 1 0 0 10.4 5.2 5.2 0 0 0 0-10.4zm0 2.4a2.8 2.8 0 1 1 0 5.6 2.8 2.8 0 0 1 0-5.6z"/><circle cx="17.3" cy="6.7" r="1.3"/></symbol>
+        <symbol id="icon-linkedin" viewBox="0 0 24 24"><path d="M4.8 8.8h3.6v12H4.8z"/><circle cx="6.6" cy="5.4" r="2.1"/><path d="M10.8 8.8h3.45v1.65h.05c.48-.9 1.65-1.85 3.4-1.85 3.63 0 4.3 2.35 4.3 5.4v6.6h-3.6v-5.85c0-1.4-.03-3.2-1.95-3.2-1.95 0-2.25 1.52-2.25 3.1v5.95h-3.6z"/></symbol>
+        <symbol id="icon-mail" viewBox="0 0 24 24"><path d="M2.4 7.6v9.2a1.6 1.6 0 0 0 1.6 1.6h16a1.6 1.6 0 0 0 1.6-1.6V7.6L12 14z"/><path d="M21.2 5.4H2.8L12 11.8z"/></symbol>
+        <symbol id="icon-mail-open" viewBox="0 0 24 24"><path d="M2.4 9.8h19.2v9.6A1.6 1.6 0 0 1 20 21H4a1.6 1.6 0 0 1-1.6-1.6z"/><path d="M12 2.6 21.6 9.2h-3.8L12 5.3 6.2 9.2H2.4z"/><path d="m3.9 11.2 8.1 5.4 8.1-5.4 1.5 1.3-9.6 6.4-9.6-6.4z"/></symbol>
+        <symbol id="icon-map-marker" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M12 2.4a7 7 0 0 0-7 7c0 5.2 7 12.2 7 12.2s7-7 7-12.2a7 7 0 0 0-7-7zm0 9.6a2.6 2.6 0 1 1 0-5.2 2.6 2.6 0 0 1 0 5.2z"/></symbol>
+        <symbol id="icon-newspaper" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M2.8 4.4h14.8v15.2H2.8zm2 2v11.2h10.8V6.4z"/><path d="M6 7.6h8.4v1.6H6z"/><path d="M6 10.8h8.4v1.6H6z"/><path d="M6 14h5.2v1.6H6z"/><path d="M18.4 8.4h2.8v9.6a1.4 1.4 0 0 1-2.8 0z"/></symbol>
+        <symbol id="icon-pause" viewBox="0 0 24 24"><rect x="7.4" y="4" width="3.6" height="16" rx="0.9"/><rect x="13" y="4" width="3.6" height="16" rx="0.9"/></symbol>
+    <symbol id="icon-play" viewBox="0 0 24 24"><path d="M8 4.5v15l12-7.5z"/></symbol>
+        <symbol id="icon-picture" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M2.4 5.2h19.2v13.6H2.4zm2 2v9.6h15.2V7.2z"/><path d="M5.6 16.4 10 11l2.6 3 2-2.2 4 4.6z"/><circle cx="8" cy="10.4" r="1.5"/></symbol>
+        <symbol id="icon-press-conference" viewBox="0 0 24 24"><circle cx="12" cy="5.2" r="2.6"/><path d="M7.6 12.2a4.4 4.4 0 0 1 8.8 0z"/><circle cx="4.9" cy="9.6" r="2.2"/><path d="M1.8 15.2a3.1 3.1 0 0 1 6.2 0z"/><circle cx="19.1" cy="9.6" r="2.2"/><path d="M16 15.2a3.1 3.1 0 0 1 6.2 0z"/><path d="M6.6 13.6h10.8l2.2 7.8H4.4z"/></symbol>
+        <symbol id="icon-print" viewBox="0 0 24 24"><path d="M6.4 2.8h11.2v4.4H6.4z"/><path d="M4 8.4h16a1.6 1.6 0 0 1 1.6 1.6v5.6a1.6 1.6 0 0 1-1.6 1.6h-1.6v-2.8H6v2.8H4a1.6 1.6 0 0 1-1.6-1.6V10A1.6 1.6 0 0 1 4 8.4z"/><path d="M7.2 15.6h9.6v5.6H7.2z"/></symbol>
+        <symbol id="icon-rss" viewBox="0 0 24 24"><circle cx="4.8" cy="19.2" r="2.4"/><path d="M2.4 11.2v3.2a6.4 6.4 0 0 1 6.4 6.4H12A9.6 9.6 0 0 0 2.4 11.2z"/><path d="M2.4 4.8V8A13.6 13.6 0 0 1 16 21.6h3.2A16.8 16.8 0 0 0 2.4 4.8z"/></symbol>
+        <symbol id="icon-search-plus" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M10 2.8a7.2 7.2 0 1 0 0 14.4 7.2 7.2 0 0 0 0-14.4zm0 2.4a4.8 4.8 0 1 1 0 9.6 4.8 4.8 0 0 1 0-9.6z"/><path d="M15.3 14.6 21.2 20.5l-1.5 1.5-5.9-5.9z"/><path d="M9.2 6.8h1.6v2.4h2.4v1.6h-2.4v2.4H9.2v-2.4H6.8V9.2h2.4z"/></symbol>
+        <symbol id="icon-share" viewBox="0 0 24 24"><circle cx="18" cy="5.6" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="18.4" r="3"/><path d="M8.3 10.9 15.7 7.2l.9 1.8-7.4 3.7z"/><path d="M9.2 13.1 16.6 16.8l-.9 1.8-7.4-3.7z"/></symbol>
+        <symbol id="icon-twitter" viewBox="0 0 24 24"><path d="M4.2 3h4.3l11.3 18h-4.3z"/><path d="M19.3 3h-2.6L4.2 21h2.6z"/></symbol>
+        <symbol id="icon-university" viewBox="0 0 24 24"><path d="M12 2.4 21.6 7.2v1.6H2.4V7.2z"/><path d="M4.8 10.4h2.4v8H4.8z"/><path d="M9.2 10.4h2.4v8H9.2z"/><path d="M13.4 10.4h2.4v8h-2.4z"/><path d="M17.6 10.4H20v8h-2.4z"/><path d="M3.2 19.8h17.6v1.8H3.2z"/></symbol>
+        <symbol id="icon-volume-up" viewBox="0 0 24 24"><path d="M3.2 9.2h3.3l5-4.2v14l-5-4.2H3.2z"/><path d="M14.6 8.4a5 5 0 0 1 0 7.2l1.6 1.6a7.2 7.2 0 0 0 0-10.4z"/><path d="M17.4 5.6a8.8 8.8 0 0 1 0 12.8l1.5 1.5a10.9 10.9 0 0 0 0-15.8z"/></symbol>
+        <symbol id="icon-whatsapp" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M12 2.4a9.5 9.5 0 0 0-8.1 14.5L2.4 21.6l4.8-1.4A9.5 9.5 0 1 0 12 2.4zm0 2.2a7.3 7.3 0 1 1-3.8 13.5l-.4-.2-2.6.7.7-2.5-.3-.4A7.3 7.3 0 0 1 12 4.6z"/><path d="M9.4 7.8c-.2-.5-.4-.5-.6-.5h-.5a1 1 0 0 0-.7.3c-.3.3-.9.9-.9 2.1s.9 2.4 1 2.6c.1.2 1.7 2.8 4.3 3.8 2.1.8 2.6.7 3 .6.5 0 1.5-.6 1.7-1.2.2-.6.2-1.1.1-1.2l-.5-.3-1.6-.8c-.2-.1-.4-.1-.6.1l-.8 1c-.1.2-.3.2-.5.1a6 6 0 0 1-1.8-1.1 6.6 6.6 0 0 1-1.2-1.6c-.1-.2 0-.4.1-.5l.4-.5.3-.5v-.5z"/></symbol>
+        <symbol id="icon-youtube" viewBox="0 0 24 24"><path fill-rule="evenodd" d="M21.6 7.2a2.8 2.8 0 0 0-2-2C17.9 4.8 12 4.8 12 4.8s-5.9 0-7.6.4a2.8 2.8 0 0 0-2 2A29 29 0 0 0 2 12a29 29 0 0 0 .4 4.8 2.8 2.8 0 0 0 2 2c1.7.4 7.6.4 7.6.4s5.9 0 7.6-.4a2.8 2.8 0 0 0 2-2A29 29 0 0 0 22 12a29 29 0 0 0-.4-4.8zM10.2 15.1V8.9l5.1 3.1z"/></symbol>
+    </defs>
+</svg>
+
+    <form method="post" action="./PressReleasePage.aspx?PRID=2121943&amp;reg=3&amp;lang=2" id="form1">
+<div class="aspNetHidden">
+<input type="hidden" name="sc_HiddenField" id="sc_HiddenField" value="" />
+<input type="hidden" name="__EVENTTARGET" id="__EVENTTARGET" value="" />
+<input type="hidden" name="__EVENTARGUMENT" id="__EVENTARGUMENT" value="" />
+<input type="hidden" name="__VIEWSTATE" id="__VIEWSTATE" value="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" />
+</div>
+
+<script type="text/javascript">
+//<![CDATA[
+var theForm = document.forms['form1'];
+if (!theForm) {
+    theForm = document.form1;
+}
+function __doPostBack(eventTarget, eventArgument) {
+    if (!theForm.onsubmit || (theForm.onsubmit() != false)) {
+        theForm.__EVENTTARGET.value = eventTarget;
+        theForm.__EVENTARGUMENT.value = eventArgument;
+        theForm.submit();
+    }
+}
+//]]>
+</script>
+
+
+<script src="/WebResource.axd?d=pynGkmcFUV13He1Qd6_TZPQet1wIx1Q48y3xJY2k25Y7qxH5RrQ9qQcN-OiTC9guZtri9w2&amp;t=639191042600000000" type="text/javascript"></script>
+
+
+<script src="/ScriptResource.axd?d=x6wALODbMJK5e0eRC_p1LdIxBJXt0U_WW5GWfJqHAqo6frgCmGRfEywglicTersO2OKrFhK1gAIp0Wk2al2YrpdR3uWqH6f4nfjBsCyRUfTUUVmb0&amp;t=ffffffffecf8d3f2" type="text/javascript"></script>
+<script src="/ScriptResource.axd?d=P5lTttoqSeZXoYRLQMIScH645UK3RD852IErF2548Wz9Ssv0rLjB4fhVKnHcMpqkaMHpNAGOeWY02Lf4aBYN9-dVBme_SNK5KJwmFQNpMixYDZ7M0&amp;t=ffffffffecf8d3f2" type="text/javascript"></script>
+<script src="/PressReleasePage.aspx?_TSM_HiddenField_=sc_HiddenField&amp;_TSM_CombinedScripts_=%3b%3bAjaxControlToolkit%2c+Version%3d3.5.7.123%2c+Culture%3dneutral%2c+PublicKeyToken%3d28f01b0e84b6d53e%3aen-US%3a5a4df314-b4a2-4da2-a207-9284f1b1e96c%3ade1feab2%3af2c8e708%3a8613aea7%3af9cec9bc%3a3202a5a2%3aab09e3fe%3a87104b7c%3a720a52bf%3a589eaa30%3aa67c2700%3abe6fb298" type="text/javascript"></script>
+<div class="aspNetHidden">
+
+	<input type="hidden" name="__VIEWSTATEGENERATOR" id="__VIEWSTATEGENERATOR" value="59B53027" />
+	<input type="hidden" name="__VIEWSTATEENCRYPTED" id="__VIEWSTATEENCRYPTED" value="" />
+	<input type="hidden" name="__EVENTVALIDATION" id="__EVENTVALIDATION" value="H7Ygojvl6lC0FwqZ2YHCBh9Xyq3sE/gqoeGp6Q1owbjvg/zIg9XZaoSsQQXZCPrmFQRaQdoVHEOjxa9NvNR81YCYyEsDXBoV/eVw5A0CnYkUx8dD+TE8SouWfqlX7IPwfPBhpmosJfKxV/hhlVYnXSm7L0heXLeEI8gZCK9YG8tlhoPv8DMOvcMNezTZg+x7aVMBxv1X0IKW4XNsesm4G/16hy1gO1Vhg/LKDyYHwnk4JBdtIhz7hXfvt0+ObPnqX3mAZOfr3Q7QwtLcGvMB5sIrKsI=" />
+</div>
+        
+        <div id="templateCss"></div>
+        <script type="text/javascript">
+//<![CDATA[
+Sys.WebForms.PageRequestManager._initialize('sc', 'form1', ['tupdate12','update12'], [], [], 90, '');
+//]]>
+</script>
+
+        <input type="hidden" name="hfGridHtml" id="hfGridHtml" />
+        <div class="container" style='margin-bottom: 50px;'>
+            <div id="accessories">
+                
+                <div class="pull-right" style="display: flex">
+                    <div id="voll"></div>
+                    <div id="vollDT"></div>
+                    
+
+<span class="print-icons">
+<input type="image" name="Print1$print" id="Print1_print" aria-label="Print" src="images/printer_icon.png" alt="print page button" style="padding: 5px 10px 5px 10px;" />
+</span>
+                </div>
+            </div>
+            <input type="hidden" name="hydpermid" id="hydpermid" value="2121943" />
+            
+
+            <div class="innner-page-main-about-us-content-right-part">
+                <div id="MinistryName" class="MinistryNameSubhead text-center">
+                    Ministry of New and Renewable Energy 
+                </div>
+                <div id="lg_g"><div class='log_oo'>  <img src='https://static.pib.gov.in/WriteReadData/specificdocs/photo/2026/sep/ph_9768_20260902_10000501.png' alt='azadi ka amrit mahotsav' /> </div></div>
+
+                <div class="text-center event-heading-background">
+                    
+                    <h1 id="Titleh2">
+                        IREDA Reports Highest Ever PAT of ₹1,699 Crore for FY 2024-25, First Company in the NBFC and Banking Sector to Announce Audited Results
+                    </h1>
+                    <h3 id="Subtitleh3">
+                        <span id="ltrSubtitle"></span>
+                    </h3>
+                    
+                    
+                </div>
+
+                
+                
+
+                <div id="PrDateTime" class="ReleaseDateSubHeaddateTime text-center pt20">
+                    Posted On:
+                              15 APR 2025 7:53PM by PIB Delhi
+                </div>
+                
+                <div class='pt20'>
+                </div>
+                <input type="hidden" name="hydphotoUrl" id="hydphotoUrl" />
+                
+
+                <!-- Release content wrapper for client-side zero-reflow word count -->
+                <div id="pibReleaseBody">
+                    <p style="margin-left:0cm; margin-right:-1.1pt; text-align:justify"><span style="font-family:Times New Roman,Times,serif"><span style="font-size:16px"><span style="background-color:white">Indian Renewable Energy Development Agency Ltd. (IREDA) has announced its Audited Standalone and Consolidated financial results for the Quarter and Year ended March 31, 2025, showcasing significant growth across key financial metrics. The company reported its <strong>highest ever Annual Profit After Tax of ₹1,699 crore</strong>. As the nation&rsquo;s largest pure-play Green Financing NBFC, IREDA has once again set industry standards by publishing its Audited Financial Results within just 15-days. <strong>This milestone positions IREDA as the first company in the NBFC and Banking Sector, and the first PSU, to publish Audited Financial Results in just 15-days.</strong></span></span></span></p>
+
+<p style="margin-left:0cm; margin-right:-1.1pt; text-align:justify"><span style="font-family:Times New Roman,Times,serif"><span style="font-size:16px"><span style="background-color:white">The Board of Directors of IREDA, during a meeting held today, acknowledged the company&rsquo;s outstanding performance and approved the Audited Standalone and Consolidated financial results for the Quarter and Year ended March 31, 2025. </span></span></span></p>
+
+<p style="margin-left:0cm; margin-right:-1.1pt; text-align:justify"><span style="font-family:Times New Roman,Times,serif"><span style="font-size:16px"><span style="background-color:white"><strong>Key Financial Highlights (Standalone) &ndash; Q4 FY2024-25 vs Q4 FY2023-24:</strong></span></span></span></p>
+
+<ul style="margin-left:40px">
+	<li style="text-align: justify;"><span style="font-family:Times New Roman,Times,serif"><span style="font-size:16px"><span style="background-color:white"><strong>Profit After Tax (PAT):</strong> ₹502 crore (<strong>&uarr;</strong>49%)</span></span></span></li>
+	<li style="text-align: justify;"><span style="font-family:Times New Roman,Times,serif"><span style="font-size:16px"><span style="background-color:white"><strong>Profit Before Tax (PBT):</strong> ₹630 crore (<strong>&uarr;</strong>31%)</span></span></span></li>
+	<li style="text-align: justify;"><span style="font-family:Times New Roman,Times,serif"><span style="font-size:16px"><span style="background-color:white"><strong>Revenue from Operations:</strong> ₹1,904 crore (<strong>&uarr;</strong>37%)</span></span></span></li>
+	<li style="text-align: justify;"><span style="font-family:Times New Roman,Times,serif"><span style="font-size:16px"><span style="background-color:white"><strong>Net Worth:</strong> ₹10,266 crore (<strong>&uarr;</strong>20%)</span></span></span></li>
+	<li style="text-align: justify;"><span style="font-family:Times New Roman,Times,serif"><span style="font-size:16px"><span style="background-color:white"><strong>Loan Book:</strong> ₹76,281 crore (<strong>&uarr;</strong>28%)</span></span></span></li>
+</ul>
+
+<p style="margin-left:0cm; margin-right:-1.1pt; text-align:justify"><span style="font-family:Times New Roman,Times,serif"><span style="font-size:16px"><span style="background-color:white"><strong>Key Financial Highlights (Standalone) &ndash; FY2024-25 vs FY2023-24:</strong></span></span></span></p>
+
+<ul style="margin-left:40px">
+	<li style="text-align: justify;"><span style="font-family:Times New Roman,Times,serif"><span style="font-size:16px"><span style="background-color:white"><strong>Profit After Tax (PAT):</strong> ₹1,699 crore (<strong>&uarr;</strong>36%)</span></span></span></li>
+	<li style="text-align: justify;"><span style="font-family:Times New Roman,Times,serif"><span style="font-size:16px"><span style="background-color:white"><strong>Profit Before Tax (PBT):</strong> ₹2,104 crore (<strong>&uarr;</strong>25%)</span></span></span></li>
+	<li style="text-align: justify;"><span style="font-family:Times New Roman,Times,serif"><span style="font-size:16px"><span style="background-color:white"><strong>Revenue from Operations:</strong> ₹6,742 crore (<strong>&uarr;</strong>36 %)</span></span></span></li>
+	<li style="text-align: justify;"><span style="font-family:Times New Roman,Times,serif"><span style="font-size:16px"><span style="background-color:white"><strong>Net Worth:</strong> ₹10,266 crore (<strong>&uarr;</strong>20%)</span></span></span></li>
+	<li style="text-align: justify;"><span style="font-family:Times New Roman,Times,serif"><span style="font-size:16px"><span style="background-color:white"><strong>Loan Book:</strong> ₹76,282 crore (<strong>&uarr;</strong>28%)</span></span></span></li>
+</ul>
+
+<p style="margin-left:0cm; margin-right:-1.1pt; text-align:justify"><span style="font-family:Times New Roman,Times,serif"><span style="font-size:16px"><span style="background-color:white"><strong>Commenting on the results, Shri Pradip Kumar Das, CMD, IREDA, said,</strong> &quot;IREDA&rsquo;s sustained growth in revenue, profitability, and loan book underscores our strategic focus towards financing India&rsquo;s renewable energy ambitions. We remain committed to being the enabler of India&rsquo;s green energy transition through innovative financial solutions and strategic partnerships.&quot;</span></span></span></p>
+
+<p style="margin-left:0cm; margin-right:-1.1pt; text-align:justify"><span style="font-family:Times New Roman,Times,serif"><span style="font-size:16px"><span style="background-color:white">Shri Das also expressed his appreciation for Team IREDA for their unwavering dedication and excellence in achieving these milestones. He further extended his gratitude to Shri Pralhad Joshi, Hon&rsquo;ble Union Minister of New &amp; Renewable Energy, Consumer Affairs and Food &amp; Public Distribution; Shri Shripad Naik, Hon&rsquo;ble Minister of State for Power and New &amp; Renewable Energy; Ms. Nidhi Khare, Secretary, MNRE; other senior officials of MNRE and other ministry; and the Board of Directors for their continued support and invaluable guidance.</span></span></span></p>
+
+<p style="margin-left:0cm; margin-right:-1.1pt; text-align:center"><span style="font-family:Times New Roman,Times,serif"><span style="font-size:16px"><span style="background-color:white"><strong>**********</strong></span></span></span></p>
+
+<p style="text-align:center">&nbsp;</p>
+
+<p style="margin-left:0cm; margin-right:-1.1pt; text-align:justify"><strong><span style="font-family:Times New Roman,Times,serif"><span style="font-size:16px"><span style="background-color:white">Navin Sreejith </span></span></span></strong></p>
+
+                </div>
+
+                <div id="reel_pic">
+                </div>
+
+                <br />
+                <span id="ReleaseId">(Release ID: 2121943)</span>
+                <span id="lblViews">Visitor Counter : 2226</span>
+                <div>
+                    
+                </div>
+                
+
+                <span id="lblRefPhoto"></span>
+
+                <div class="BackgroundRelease">
+                    
+                </div>
+                <div>
+                    
+                </div>
+                <div class="ReleaseLang">Read this release in: 
+                
+                        <a href='https://pib.gov.in/PressReleasePage.aspx?PRID=2122013' target="_blank">
+                            Urdu </a>
+                    
+                        ,
+                    
+                        <a href='https://pib.gov.in/PressReleasePage.aspx?PRID=2121982' target="_blank">
+                            Marathi </a>
+                    
+                        ,
+                    
+                        <a href='https://pib.gov.in/PressReleasePage.aspx?PRID=2121965' target="_blank">
+                            हिन्दी </a>
+                    
+                </div>
+
+                
+                
+
+                <div class="RelTag">
+                    <ul>
+                        
+                    </ul>
+                </div>
+                <div class="clear">
+                </div>
+
+                <!-- DBIM 3.0 Option 4: Separator Line with Left Share Rail & Right Reading Metrics -->
+                <div class="pr-share pr-share--footer" role="region" aria-label="Share and reading details">
+                    <div class="pr-share__left">
+                        <span class="pr-share__label" aria-hidden="true">Share</span>
+                        <ul class="pr-share__list">
+                            <li><a class="pr-share__btn pr-share__btn--facebook"
+                                href="https://www.facebook.com/sharer/sharer.php?u=https%3a%2f%2fpib.gov.in%2fPressReleasePage.aspx%3fPRID%3d2121943"
+                                target="_blank" rel="noopener noreferrer"
+                                aria-label="Share on Facebook">
+                                <svg class="dbim-icon dbim-icon-24" width="24" height="24" fill="currentColor" aria-hidden="true" focusable="false">
+                                    <use href="#icon-facebook" xlink:href="#icon-facebook"></use>
+                                </svg>
+                            </a></li>
+                            <li><a class="pr-share__btn pr-share__btn--twitter"
+                                href="https://twitter.com/intent/tweet?url=https%3a%2f%2fpib.gov.in%2fPressReleasePage.aspx%3fPRID%3d2121943"
+                                target="_blank" rel="noopener noreferrer"
+                                aria-label="Share on X">
+                                <svg class="dbim-icon dbim-icon-24" width="24" height="24" fill="currentColor" aria-hidden="true" focusable="false">
+                                    <use href="#icon-twitter" xlink:href="#icon-twitter"></use>
+                                </svg>
+                            </a></li>
+                            <li><a class="pr-share__btn pr-share__btn--whatsapp"
+                                href="https://api.whatsapp.com/send?text=https%3a%2f%2fpib.gov.in%2fPressReleasePage.aspx%3fPRID%3d2121943"
+                                target="_blank" rel="noopener noreferrer"
+                                aria-label="Share on WhatsApp">
+                                <svg class="dbim-icon dbim-icon-24" width="24" height="24" fill="currentColor" aria-hidden="true" focusable="false">
+                                    <use href="#icon-whatsapp" xlink:href="#icon-whatsapp"></use>
+                                </svg>
+                            </a></li>
+                            <li><a class="pr-share__btn pr-share__btn--linkedin"
+                                href="https://www.linkedin.com/sharing/share-offsite/?url=https%3a%2f%2fpib.gov.in%2fPressReleasePage.aspx%3fPRID%3d2121943"
+                                target="_blank" rel="noopener noreferrer"
+                                aria-label="Share on LinkedIn">
+                                <svg class="dbim-icon dbim-icon-24" width="24" height="24" fill="currentColor" aria-hidden="true" focusable="false">
+                                    <use href="#icon-linkedin" xlink:href="#icon-linkedin"></use>
+                                </svg>
+                            </a></li>
+                            <li><a class="pr-share__btn pr-share__btn--mail"
+                                href="mailto:?subject=Press+release+from+PIB&amp;body=https%3a%2f%2fpib.gov.in%2fPressReleasePage.aspx%3fPRID%3d2121943"
+                                aria-label="Share by email">
+                                <svg class="dbim-icon dbim-icon-24" width="24" height="24" fill="currentColor" aria-hidden="true" focusable="false">
+                                    <use href="#icon-mail" xlink:href="#icon-mail"></use>
+                                </svg>
+                            </a></li>
+                        </ul>
+                    </div>
+                    <div class="pr-reading-meta" id="prReadingMeta" aria-label="Reading statistics">
+                        <span class="pr-reading-meta__item">
+                            <!-- Modern Document / Word Count Icon -->
+                            <svg class="pr-reading-meta__icon" width="18" height="18" viewbox="0 0 16 16" fill="currentColor" aria-hidden="true" focusable="false">
+                                <path d="M5.5 7a.5.5 0 0 0 0 1h5a.5.5 0 0 0 0-1zM5 9.5a.5.5 0 0 1 .5-.5h5a.5.5 0 0 1 0 1h-5a.5.5 0 0 1-.5-.5m0 2a.5.5 0 0 1 .5-.5h2a.5.5 0 0 1 0 1h-2a.5.5 0 0 1-.5-.5" />
+                                <path d="M9.5 0H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V4.5zm0 1v2A1.5 1.5 0 0 0 11 4.5h2V14a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V2a1 1 0 0 1 1-1z" />
+                            </svg>
+                            <span id="prWordCount">-- words</span>
+                        </span>
+
+                        <span class="pr-reading-meta__divider" aria-hidden="true">|</span>
+
+                        <span class="pr-reading-meta__item">
+                            <!-- Modern Precision Clock / Read Time Icon -->
+                            <svg class="pr-reading-meta__icon" width="18" height="18" viewbox="0 0 16 16" fill="currentColor" aria-hidden="true" focusable="false">
+                                <path d="M8 3.5a.5.5 0 0 0-1 0V9a.5.5 0 0 0 .252.434l3.5 2a.5.5 0 0 0 .496-.868L8 8.71z" />
+                                <path d="M8 16A8 8 0 1 0 8 0a8 8 0 0 0 0 16m7-8A7 7 0 1 1 1 8a7 7 0 0 1 14 0" />
+                            </svg>
+                            <span id="prReadTime">-- min read</span>
+                        </span>
+                    </div>
+                </div>
+
+                <div id="RelLink" class="RelLink">
+                    <ul>
+                        
+                    </ul>
+                </div>
+                <center>
+                    
+                </center>
+            </div>
+
+            <div id="update12">
+	
+                    
+                    <input type="hidden" name="Hidden" id="Hidden" />
+                    <div id="P_CategoryManagement" class="ModalWindow" style="border-width:0px;height:60%;width:60%;overflow:auto;display: none">
+		
+                        <div>
+                            <input type="image" name="btnClose" id="btnClose" src="images/close_flat_icon.png" />
+                        </div>
+                        <div id="description">
+                        </div>
+                        <div class="text-center">
+                            <h2>
+                                
+                                <br>
+                                
+                            </h2>
+                        </div>
+                        <br />
+                        <div class="clear">
+                        </div>
+                        
+                    
+	</div>
+                
+</div>
+        </div>
+
+        <div id="PdfDiv" style="display: none;">
+            <table width="100%">
+                <tr>
+                    <td style="font-weight: 200; text-align: center">
+                        Ministry of New and Renewable Energy 
+                        <div style="height: 30px; width: 100%;">
+                        </div>
+                        <div style="font-weight: 200; text-align: center; font-size: 30px;">
+                            IREDA Reports Highest Ever PAT of ₹1,699 Crore for FY 2024-25, First Company in the NBFC and Banking Sector to Announce Audited Results
+                        </div>
+                        <div style="height: 30px; width: 100%;">
+                        </div>
+                        <div style="font-weight: 200; text-align: center; font-size: 30px;">
+                            
+                        </div>
+                        <div style="height: 30px; width: 100%;">
+                        </div>
+                        <div style="text-align: center; font-size: 14px;">
+                            Posted On:
+                                          15 APR 2025 7:53PM by PIB Delhi
+                        </div>
+                        <div style="height: 30px; width: 100%;">
+                        </div>
+                        <div style="font-weight: 200; text-align: left; font-size: 16px;">
+                            <p style="margin-left:0cm; margin-right:-1.1pt; text-align:justify"><span style="font-family:Times New Roman,Times,serif"><span style="font-size:16px"><span style="background-color:white">Indian Renewable Energy Development Agency Ltd. (IREDA) has announced its Audited Standalone and Consolidated financial results for the Quarter and Year ended March 31, 2025, showcasing significant growth across key financial metrics. The company reported its <strong>highest ever Annual Profit After Tax of ₹1,699 crore</strong>. As the nation&rsquo;s largest pure-play Green Financing NBFC, IREDA has once again set industry standards by publishing its Audited Financial Results within just 15-days. <strong>This milestone positions IREDA as the first company in the NBFC and Banking Sector, and the first PSU, to publish Audited Financial Results in just 15-days.</strong></span></span></span></p>
+
+<p style="margin-left:0cm; margin-right:-1.1pt; text-align:justify"><span style="font-family:Times New Roman,Times,serif"><span style="font-size:16px"><span style="background-color:white">The Board of Directors of IREDA, during a meeting held today, acknowledged the company&rsquo;s outstanding performance and approved the Audited Standalone and Consolidated financial results for the Quarter and Year ended March 31, 2025. </span></span></span></p>
+
+<p style="margin-left:0cm; margin-right:-1.1pt; text-align:justify"><span style="font-family:Times New Roman,Times,serif"><span style="font-size:16px"><span style="background-color:white"><strong>Key Financial Highlights (Standalone) &ndash; Q4 FY2024-25 vs Q4 FY2023-24:</strong></span></span></span></p>
+
+<ul style="margin-left:40px">
+	<li style="text-align: justify;"><span style="font-family:Times New Roman,Times,serif"><span style="font-size:16px"><span style="background-color:white"><strong>Profit After Tax (PAT):</strong> ₹502 crore (<strong>&uarr;</strong>49%)</span></span></span></li>
+	<li style="text-align: justify;"><span style="font-family:Times New Roman,Times,serif"><span style="font-size:16px"><span style="background-color:white"><strong>Profit Before Tax (PBT):</strong> ₹630 crore (<strong>&uarr;</strong>31%)</span></span></span></li>
+	<li style="text-align: justify;"><span style="font-family:Times New Roman,Times,serif"><span style="font-size:16px"><span style="background-color:white"><strong>Revenue from Operations:</strong> ₹1,904 crore (<strong>&uarr;</strong>37%)</span></span></span></li>
+	<li style="text-align: justify;"><span style="font-family:Times New Roman,Times,serif"><span style="font-size:16px"><span style="background-color:white"><strong>Net Worth:</strong> ₹10,266 crore (<strong>&uarr;</strong>20%)</span></span></span></li>
+	<li style="text-align: justify;"><span style="font-family:Times New Roman,Times,serif"><span style="font-size:16px"><span style="background-color:white"><strong>Loan Book:</strong> ₹76,281 crore (<strong>&uarr;</strong>28%)</span></span></span></li>
+</ul>
+
+<p style="margin-left:0cm; margin-right:-1.1pt; text-align:justify"><span style="font-family:Times New Roman,Times,serif"><span style="font-size:16px"><span style="background-color:white"><strong>Key Financial Highlights (Standalone) &ndash; FY2024-25 vs FY2023-24:</strong></span></span></span></p>
+
+<ul style="margin-left:40px">
+	<li style="text-align: justify;"><span style="font-family:Times New Roman,Times,serif"><span style="font-size:16px"><span style="background-color:white"><strong>Profit After Tax (PAT):</strong> ₹1,699 crore (<strong>&uarr;</strong>36%)</span></span></span></li>
+	<li style="text-align: justify;"><span style="font-family:Times New Roman,Times,serif"><span style="font-size:16px"><span style="background-color:white"><strong>Profit Before Tax (PBT):</strong> ₹2,104 crore (<strong>&uarr;</strong>25%)</span></span></span></li>
+	<li style="text-align: justify;"><span style="font-family:Times New Roman,Times,serif"><span style="font-size:16px"><span style="background-color:white"><strong>Revenue from Operations:</strong> ₹6,742 crore (<strong>&uarr;</strong>36 %)</span></span></span></li>
+	<li style="text-align: justify;"><span style="font-family:Times New Roman,Times,serif"><span style="font-size:16px"><span style="background-color:white"><strong>Net Worth:</strong> ₹10,266 crore (<strong>&uarr;</strong>20%)</span></span></span></li>
+	<li style="text-align: justify;"><span style="font-family:Times New Roman,Times,serif"><span style="font-size:16px"><span style="background-color:white"><strong>Loan Book:</strong> ₹76,282 crore (<strong>&uarr;</strong>28%)</span></span></span></li>
+</ul>
+
+<p style="margin-left:0cm; margin-right:-1.1pt; text-align:justify"><span style="font-family:Times New Roman,Times,serif"><span style="font-size:16px"><span style="background-color:white"><strong>Commenting on the results, Shri Pradip Kumar Das, CMD, IREDA, said,</strong> &quot;IREDA&rsquo;s sustained growth in revenue, profitability, and loan book underscores our strategic focus towards financing India&rsquo;s renewable energy ambitions. We remain committed to being the enabler of India&rsquo;s green energy transition through innovative financial solutions and strategic partnerships.&quot;</span></span></span></p>
+
+<p style="margin-left:0cm; margin-right:-1.1pt; text-align:justify"><span style="font-family:Times New Roman,Times,serif"><span style="font-size:16px"><span style="background-color:white">Shri Das also expressed his appreciation for Team IREDA for their unwavering dedication and excellence in achieving these milestones. He further extended his gratitude to Shri Pralhad Joshi, Hon&rsquo;ble Union Minister of New &amp; Renewable Energy, Consumer Affairs and Food &amp; Public Distribution; Shri Shripad Naik, Hon&rsquo;ble Minister of State for Power and New &amp; Renewable Energy; Ms. Nidhi Khare, Secretary, MNRE; other senior officials of MNRE and other ministry; and the Board of Directors for their continued support and invaluable guidance.</span></span></span></p>
+
+<p style="margin-left:0cm; margin-right:-1.1pt; text-align:center"><span style="font-family:Times New Roman,Times,serif"><span style="font-size:16px"><span style="background-color:white"><strong>**********</strong></span></span></span></p>
+
+<p style="text-align:center">&nbsp;</p>
+
+<p style="margin-left:0cm; margin-right:-1.1pt; text-align:justify"><strong><span style="font-family:Times New Roman,Times,serif"><span style="font-size:16px"><span style="background-color:white">Navin Sreejith </span></span></span></strong></p>
+
+                        </div>
+                        <div style="height: 30px; width: 100%;">
+                        </div>
+                        <div style="height: 30px; width: 100%;">
+                        </div>
+                        <div style="font-weight: 100; text-align: left; font-size: 16px;">
+                            (Release ID: 2121943)
+                        </div>
+                        <div style="height: 30px; width: 100%;">
+                        </div>
+                    </td>
+                </tr>
+                <tr>
+                    <td style="font-weight: 200; text-align: center; font-size: 24px;"></td>
+                </tr>
+            </table>
+        </div>
+        <div class="clearfix">
+        </div>
+
+        <div class="section1">
+            <div id="frst_t">
+                <div id="arr_rm"><div class='sticky-social_mb'><ul class='social_mb'><a href='http://www.facebook.com/share.php?u=https://pib.gov.in/PressReleasePage.aspx?PRID=2121943' target='_blank'><li class='fb_b'   ></li></a><a href='https://twitter.com/intent/tweet?url=https://pib.gov.in/PressReleasePage.aspx?PRID=2121943&text=IREDA Reports Highest Ever PAT of ₹1,699 Crore for FY 2024-25, First Company in the NBFC and Banking Sector to Announce Audited Results' target='_blank'><li class='twitter_r'  > </li></a><a href='https://api.whatsapp.com/send?text=https://pib.gov.in/PressReleasePage.aspx?PRID=2121943' target='_blank'><li class='whatsapp_r'  ></li></a><a href='https://mail.google.com/mail/?view=cm&fs=1&tf=1&to=&su=IREDA Reports Highest Ever PAT of ₹1,699 Crore for FY 2024-25, First Company in the NBFC and Banking Sector to Announce Audited Results&body=https://pib.gov.in/PressReleasePage.aspx?PRID=2121943&ui=2&tf=1&pli=1' title='Share by Email' target='_blank'><li class='fa-envelope_r' ></li></a><a href='https://www.linkedin.com/shareArticle?mini=true&url=https://pib.gov.in/PressReleasePage.aspx?PRID=2121943&title=IREDA Reports Highest Ever PAT of ₹1,699 Crore for FY 2024-25, First Company in the NBFC and Banking Sector to Announce Audited Results&summary=My%20favorite%20developer%20program&source=LinkedIn' target='_blank'><li class='fa-linkedin_r'  ></li></a></ul></div></div>
+            </div>
+            <div id="second_t">
+                <div id="sndr_rm"><div class='sticky-social'><ul class='social'><a href='http://www.facebook.com/share.php?u=https://pib.gov.in/PressReleasePage.aspx?PRID=2121943' target='_blank'><li class='fb_b'   ></li></a><a href='https://twitter.com/intent/tweet?url=https://pib.gov.in/PressReleasePage.aspx?PRID=2121943&text=IREDA Reports Highest Ever PAT of ₹1,699 Crore for FY 2024-25, First Company in the NBFC and Banking Sector to Announce Audited Results' target='_blank'><li class='twitter_r'  > </li></a><a href='https://api.whatsapp.com/send?text=https://pib.gov.in/PressReleasePage.aspx?PRID=2121943' target='_blank'><li class='whatsapp_r'  ></li></a><a href='https://mail.google.com/mail/?view=cm&fs=1&tf=1&to=&su=IREDA Reports Highest Ever PAT of ₹1,699 Crore for FY 2024-25, First Company in the NBFC and Banking Sector to Announce Audited Results&body=https://pib.gov.in/PressReleasePage.aspx?PRID=2121943&ui=2&tf=1&pli=1' title='Share by Email' target='_blank'><li class='fa-envelope_r' ></li></a><a href='https://www.linkedin.com/shareArticle?mini=true&url=https://pib.gov.in/PressReleasePage.aspx?PRID=2121943&title=IREDA Reports Highest Ever PAT of ₹1,699 Crore for FY 2024-25, First Company in the NBFC and Banking Sector to Announce Audited Results&summary=My%20favorite%20developer%20program&source=LinkedIn' target='_blank'><li class='fa-linkedin_r'  ></li></a></ul></div></div>
+            </div>
+        </div>
+        <input type="hidden" name="ltrTitlee" id="ltrTitlee" value="IREDA Reports Highest Ever PAT of ₹1,699 Crore for FY 2024-25, First Company in the NBFC and Banking Sector to Announce Audited Results" />
+        <input type="hidden" name="ltrSubtitlee" id="ltrSubtitlee" />
+        <input type="hidden" name="ltrDescriptionn" id="ltrDescriptionn" value="&lt;p style=&quot;margin-left:0cm; margin-right:-1.1pt; text-align:justify&quot;>&lt;span style=&quot;font-family:Times New Roman,Times,serif&quot;>&lt;span style=&quot;font-size:16px&quot;>&lt;span style=&quot;background-color:white&quot;>Indian Renewable Energy Development Agency Ltd. (IREDA) has announced its Audited Standalone and Consolidated financial results for the Quarter and Year ended March 31, 2025, showcasing significant growth across key financial metrics. The company reported its &lt;strong>highest ever Annual Profit After Tax of ₹1,699 crore&lt;/strong>. As the nation&amp;rsquo;s largest pure-play Green Financing NBFC, IREDA has once again set industry standards by publishing its Audited Financial Results within just 15-days. &lt;strong>This milestone positions IREDA as the first company in the NBFC and Banking Sector, and the first PSU, to publish Audited Financial Results in just 15-days.&lt;/strong>&lt;/span>&lt;/span>&lt;/span>&lt;/p>
+
+&lt;p style=&quot;margin-left:0cm; margin-right:-1.1pt; text-align:justify&quot;>&lt;span style=&quot;font-family:Times New Roman,Times,serif&quot;>&lt;span style=&quot;font-size:16px&quot;>&lt;span style=&quot;background-color:white&quot;>The Board of Directors of IREDA, during a meeting held today, acknowledged the company&amp;rsquo;s outstanding performance and approved the Audited Standalone and Consolidated financial results for the Quarter and Year ended March 31, 2025. &lt;/span>&lt;/span>&lt;/span>&lt;/p>
+
+&lt;p style=&quot;margin-left:0cm; margin-right:-1.1pt; text-align:justify&quot;>&lt;span style=&quot;font-family:Times New Roman,Times,serif&quot;>&lt;span style=&quot;font-size:16px&quot;>&lt;span style=&quot;background-color:white&quot;>&lt;strong>Key Financial Highlights (Standalone) &amp;ndash; Q4 FY2024-25 vs Q4 FY2023-24:&lt;/strong>&lt;/span>&lt;/span>&lt;/span>&lt;/p>
+
+&lt;ul style=&quot;margin-left:40px&quot;>
+	&lt;li style=&quot;text-align: justify;&quot;>&lt;span style=&quot;font-family:Times New Roman,Times,serif&quot;>&lt;span style=&quot;font-size:16px&quot;>&lt;span style=&quot;background-color:white&quot;>&lt;strong>Profit After Tax (PAT):&lt;/strong> ₹502 crore (&lt;strong>&amp;uarr;&lt;/strong>49%)&lt;/span>&lt;/span>&lt;/span>&lt;/li>
+	&lt;li style=&quot;text-align: justify;&quot;>&lt;span style=&quot;font-family:Times New Roman,Times,serif&quot;>&lt;span style=&quot;font-size:16px&quot;>&lt;span style=&quot;background-color:white&quot;>&lt;strong>Profit Before Tax (PBT):&lt;/strong> ₹630 crore (&lt;strong>&amp;uarr;&lt;/strong>31%)&lt;/span>&lt;/span>&lt;/span>&lt;/li>
+	&lt;li style=&quot;text-align: justify;&quot;>&lt;span style=&quot;font-family:Times New Roman,Times,serif&quot;>&lt;span style=&quot;font-size:16px&quot;>&lt;span style=&quot;background-color:white&quot;>&lt;strong>Revenue from Operations:&lt;/strong> ₹1,904 crore (&lt;strong>&amp;uarr;&lt;/strong>37%)&lt;/span>&lt;/span>&lt;/span>&lt;/li>
+	&lt;li style=&quot;text-align: justify;&quot;>&lt;span style=&quot;font-family:Times New Roman,Times,serif&quot;>&lt;span style=&quot;font-size:16px&quot;>&lt;span style=&quot;background-color:white&quot;>&lt;strong>Net Worth:&lt;/strong> ₹10,266 crore (&lt;strong>&amp;uarr;&lt;/strong>20%)&lt;/span>&lt;/span>&lt;/span>&lt;/li>
+	&lt;li style=&quot;text-align: justify;&quot;>&lt;span style=&quot;font-family:Times New Roman,Times,serif&quot;>&lt;span style=&quot;font-size:16px&quot;>&lt;span style=&quot;background-color:white&quot;>&lt;strong>Loan Book:&lt;/strong> ₹76,281 crore (&lt;strong>&amp;uarr;&lt;/strong>28%)&lt;/span>&lt;/span>&lt;/span>&lt;/li>
+&lt;/ul>
+
+&lt;p style=&quot;margin-left:0cm; margin-right:-1.1pt; text-align:justify&quot;>&lt;span style=&quot;font-family:Times New Roman,Times,serif&quot;>&lt;span style=&quot;font-size:16px&quot;>&lt;span style=&quot;background-color:white&quot;>&lt;strong>Key Financial Highlights (Standalone) &amp;ndash; FY2024-25 vs FY2023-24:&lt;/strong>&lt;/span>&lt;/span>&lt;/span>&lt;/p>
+
+&lt;ul style=&quot;margin-left:40px&quot;>
+	&lt;li style=&quot;text-align: justify;&quot;>&lt;span style=&quot;font-family:Times New Roman,Times,serif&quot;>&lt;span style=&quot;font-size:16px&quot;>&lt;span style=&quot;background-color:white&quot;>&lt;strong>Profit After Tax (PAT):&lt;/strong> ₹1,699 crore (&lt;strong>&amp;uarr;&lt;/strong>36%)&lt;/span>&lt;/span>&lt;/span>&lt;/li>
+	&lt;li style=&quot;text-align: justify;&quot;>&lt;span style=&quot;font-family:Times New Roman,Times,serif&quot;>&lt;span style=&quot;font-size:16px&quot;>&lt;span style=&quot;background-color:white&quot;>&lt;strong>Profit Before Tax (PBT):&lt;/strong> ₹2,104 crore (&lt;strong>&amp;uarr;&lt;/strong>25%)&lt;/span>&lt;/span>&lt;/span>&lt;/li>
+	&lt;li style=&quot;text-align: justify;&quot;>&lt;span style=&quot;font-family:Times New Roman,Times,serif&quot;>&lt;span style=&quot;font-size:16px&quot;>&lt;span style=&quot;background-color:white&quot;>&lt;strong>Revenue from Operations:&lt;/strong> ₹6,742 crore (&lt;strong>&amp;uarr;&lt;/strong>36 %)&lt;/span>&lt;/span>&lt;/span>&lt;/li>
+	&lt;li style=&quot;text-align: justify;&quot;>&lt;span style=&quot;font-family:Times New Roman,Times,serif&quot;>&lt;span style=&quot;font-size:16px&quot;>&lt;span style=&quot;background-color:white&quot;>&lt;strong>Net Worth:&lt;/strong> ₹10,266 crore (&lt;strong>&amp;uarr;&lt;/strong>20%)&lt;/span>&lt;/span>&lt;/span>&lt;/li>
+	&lt;li style=&quot;text-align: justify;&quot;>&lt;span style=&quot;font-family:Times New Roman,Times,serif&quot;>&lt;span style=&quot;font-size:16px&quot;>&lt;span style=&quot;background-color:white&quot;>&lt;strong>Loan Book:&lt;/strong> ₹76,282 crore (&lt;strong>&amp;uarr;&lt;/strong>28%)&lt;/span>&lt;/span>&lt;/span>&lt;/li>
+&lt;/ul>
+
+&lt;p style=&quot;margin-left:0cm; margin-right:-1.1pt; text-align:justify&quot;>&lt;span style=&quot;font-family:Times New Roman,Times,serif&quot;>&lt;span style=&quot;font-size:16px&quot;>&lt;span style=&quot;background-color:white&quot;>&lt;strong>Commenting on the results, Shri Pradip Kumar Das, CMD, IREDA, said,&lt;/strong> &amp;quot;IREDA&amp;rsquo;s sustained growth in revenue, profitability, and loan book underscores our strategic focus towards financing India&amp;rsquo;s renewable energy ambitions. We remain committed to being the enabler of India&amp;rsquo;s green energy transition through innovative financial solutions and strategic partnerships.&amp;quot;&lt;/span>&lt;/span>&lt;/span>&lt;/p>
+
+&lt;p style=&quot;margin-left:0cm; margin-right:-1.1pt; text-align:justify&quot;>&lt;span style=&quot;font-family:Times New Roman,Times,serif&quot;>&lt;span style=&quot;font-size:16px&quot;>&lt;span style=&quot;background-color:white&quot;>Shri Das also expressed his appreciation for Team IREDA for their unwavering dedication and excellence in achieving these milestones. He further extended his gratitude to Shri Pralhad Joshi, Hon&amp;rsquo;ble Union Minister of New &amp;amp; Renewable Energy, Consumer Affairs and Food &amp;amp; Public Distribution; Shri Shripad Naik, Hon&amp;rsquo;ble Minister of State for Power and New &amp;amp; Renewable Energy; Ms. Nidhi Khare, Secretary, MNRE; other senior officials of MNRE and other ministry; and the Board of Directors for their continued support and invaluable guidance.&lt;/span>&lt;/span>&lt;/span>&lt;/p>
+
+&lt;p style=&quot;margin-left:0cm; margin-right:-1.1pt; text-align:center&quot;>&lt;span style=&quot;font-family:Times New Roman,Times,serif&quot;>&lt;span style=&quot;font-size:16px&quot;>&lt;span style=&quot;background-color:white&quot;>&lt;strong>**********&lt;/strong>&lt;/span>&lt;/span>&lt;/span>&lt;/p>
+
+&lt;p style=&quot;text-align:center&quot;>&amp;nbsp;&lt;/p>
+
+&lt;p style=&quot;margin-left:0cm; margin-right:-1.1pt; text-align:justify&quot;>&lt;strong>&lt;span style=&quot;font-family:Times New Roman,Times,serif&quot;>&lt;span style=&quot;font-size:16px&quot;>&lt;span style=&quot;background-color:white&quot;>Navin Sreejith &lt;/span>&lt;/span>&lt;/span>&lt;/strong>&lt;/p>
+" />
+        <script type="text/javascript">
+                  var mPlayer = document.getElementById("background_music");
+                  var mPlayAction = document.getElementById("playbutton");
+                  var isPlaying = false;
+
+                  function playAudio() {
+                        mPlayer.play();
+                        isPlaying = true;
+                        document.getElementById('stopA').style.display = "block";
+                        document.getElementById('playA').style.display = "none";
+                  }
+
+                  function pauseAudio() {
+                        mPlayer.pause();
+                        isPlaying = false;
+                        document.getElementById('playA').style.display = "block";
+                        document.getElementById('stopA').style.display = "none";
+                  }
+        </script>
+        <script type="text/javascript">
+                  var synth = window.speechSynthesis;
+
+                  function CleanHtml(html) {
+                        html = html.replace(/<script[\s\S]*?<\/script>/gi, '');
+                        return html;
+                  }
+                  function stripHtml(html) {
+                        let tmp = document.createElement("DIV");
+                        tmp.innerHTML = CleanHtml(html);
+                        return tmp.textContent || tmp.innerText || "";
+                  }
+        </script>
+        <script type="text/javascript">
+                  $(document).ready(function () {
+                        $("table").each(function () {
+                              if (!$(this).closest(".table-responsive").length) {
+                                    $(this).wrap("<div class='table-responsive'></div>");
+                              }
+                        });
+
+                        var width = $(window).width();
+                        if (width < 768) {
+                              document.getElementById('frst_t').style.display = "block";
+                              document.getElementById('second_t').style.display = "none";
+                        } else if (width < 991) {
+                              document.getElementById('frst_t').style.display = "block";
+                              document.getElementById('second_t').style.display = "none";
+                        } else if (width < 1199) {
+                              document.getElementById('frst_t').style.display = "none";
+                              document.getElementById('second_t').style.display = "block";
+                        } else {
+                              document.getElementById('frst_t').style.display = "none";
+                              document.getElementById('second_t').style.display = "block";
+                        }
+                  });
+        </script>
+        <style type="text/css">
+            @media print {
+                .sticky-social, .sticky-social_mb, .pull-right, #printPDF {
+                    display: none !important;
+                }
+            }
+
+            .f_vl {
+                padding-right: 30px;
+                font-size: 17px;
+                cursor: pointer;
+            }
+
+            .log_oo {
+                display: flex;
+                justify-content: space-between;
+            }
+
+                .log_oo img {
+                    width: 150px;
+                }
+
+            .sticky-social_mb {
+                position: fixed;
+                bottom: 0px;
+                padding: 0px;
+                margin: 0px;
+                width: 100%;
+            }
+
+            .social_mb {
+                list-style: none;
+                display: flex;
+                width: 100%;
+                margin-bottom: -8px;
+            }
+
+                .social_mb a {
+                    padding: 8px 0px;
+                    font-size: 30px;
+                    transition: all 0.8s ease-in-out;
+                    width: 20% !important;
+                    text-align: center;
+                }
+        </style>
+        <style type="text/css">
+            .section1 {
+                position: relative;
+                padding: 10px 0px;
+                width: 100%;
+            }
+
+            .sticky-social {
+                position: fixed;
+                top: 20px;
+                left: 0px;
+                padding: 0px;
+                margin: 0px;
+            }
+
+            .social {
+                list-style: none;
+            }
+
+                .social a li {
+                    padding: 8px 12px;
+                    font-size: 25px;
+                    transition: all 0.8s ease-in-out;
+                }
+
+                    .social a li:hover {
+                        margin-right: -30px;
+                        box-shadow: 2px 5px 10px grey;
+                    }
+
+                        .social a li:hover .fa {
+                            margin-left: 20px;
+                        }
+
+            .fb_b {
+                background-color: var(--dbim-key, #0F5757);
+            }
+
+            .twitter_r {
+                background-color: var(--dbim-key, #0F5757);
+            }
+
+            .whatsapp_r {
+                background-color: var(--dbim-key, #0F5757);
+            }
+
+            .fa-envelope_r {
+                background-color: var(--dbim-key, #0F5757);
+            }
+
+            .fa-linkedin_r {
+                background-color: var(--dbim-key, #0F5757);
+            }
+        </style>
+        <style type="text/css">
+            @media only screen and (max-device-width: 767px) {
+                p span img {
+                    max-width: 90% !important;
+                    height: auto !important;
+                }
+
+                p img {
+                    max-width: 90% !important;
+                    height: auto !important;
+                }
+
+                h2 {
+                    font-size: var(--dbim-h2, 20px);
+                    font-weight: 600 !important;
+                }
+
+                h3 {
+                    font-size: var(--dbim-h3, 16px);
+                    font-weight: 600 !important;
+                }
+            }
+        </style>
+        <style type="text/css">
+            .film-roll-badge {
+                position: absolute;
+                top: 82%;
+                right: 20px;
+                width: 230px;
+                height: 70px;
+                background: repeating-linear-gradient( to right, var(--dbim-green-key, #0F5757) 0px, var(--dbim-green-key, #0F5757) 18px, var(--dbim-text, #150202) 18px, var(--dbim-text, #150202) 36px );
+                border-top: 8px solid var(--dbim-green-key, #0F5757);
+                border-bottom: 8px solid var(--dbim-green-key, #0F5757);
+                border-radius: 8px;
+                overflow: hidden;
+                box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+                animation: moveFilm 8s linear infinite;
+                z-index: 10;
+            }
+
+                .film-roll-badge::before,
+                .film-roll-badge::after {
+                    content: "";
+                    position: absolute;
+                    width: 100%;
+                    height: 10px;
+                    background: repeating-linear-gradient( to right, var(--dbim-green-key, #0F5757) 0px, var(--dbim-green-key, #0F5757) 10px, #fff 10px, #fff 20px );
+                    left: 0;
+                    z-index: 2;
+                }
+
+                .film-roll-badge::before {
+                    top: -4px;
+                }
+
+                .film-roll-badge::after {
+                    bottom: -4px;
+                }
+
+            .film-roll-inner {
+                position: relative;
+                height: 100%;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                animation: flicker 2s infinite ease-in-out;
+            }
+
+            .countdown-text {
+                font-size: 1.3rem;
+                font-weight: 700;
+                color: #fff;
+                text-shadow: 0 0 6px rgba(255, 255, 255, 0.4), 0 0 10px #000;
+                white-space: nowrap;
+            }
+
+            @keyframes moveFilm {
+                0% {
+                    background-position: 0 0;
+                }
+
+                100% {
+                    background-position: 120px 0;
+                }
+            }
+
+            @keyframes flicker {
+                0%, 100% {
+                    opacity: 1;
+                }
+
+                50% {
+                    opacity: 0.9;
+                }
+
+                25% {
+                    opacity: 0.95;
+                }
+
+                75% {
+                    opacity: 0.85;
+                }
+            }
+
+            @media (max-width: 1500px) {
+                .film-roll-badge {
+                    top: 68%;
+                    right: 18px;
+                    height: 65px;
+                    font-size: 0.85rem;
+                }
+
+                .press-section {
+                    margin-top: 35px;
+                }
+            }
+
+            @media (max-width: 992px) {
+                .film-roll-badge {
+                    top: 52%;
+                    right: 10px;
+                    width: 200px;
+                    height: 60px;
+                }
+            }
+
+            @media (max-width: 768px) {
+                .film-roll-badge {
+                    top: 56%;
+                    right: 10px;
+                    width: 124px;
+                    height: 55px;
+                }
+
+                .countdown-text {
+                    font-size: 0.9rem;
+                }
+            }
+
+            @media (max-width: 576px) {
+                .film-roll-badge {
+                    top: 59%;
+                    right: 5px;
+                    height: 50px;
+                }
+
+                .countdown-text {
+                    font-size: 0.85rem;
+                }
+            }
+        </style>
+        <script type="text/javascript">
+                  const festivalStart = new Date("2025-11-20T00:00:00").getTime();
+                  const festivalEnd = new Date("2025-11-28T23:59:59").getTime();
+                  const countdownElement = document.getElementById("countdown");
+
+                  if (countdownElement) {
+                        const interval = setInterval(() => {
+                              const now = new Date().getTime();
+
+                              if (now < festivalStart) {
+                                    const diff = festivalStart - now;
+                                    const days = Math.floor(diff / (1000 * 60 * 60 * 24));
+                                    const hours = Math.floor((diff % (1000 * 60 * 60 * 24)) / (1000 * 60 * 60));
+
+                                    countdownElement.innerHTML = `${days} Day${days !== 1 ? 's' : ''} ${hours} Hour${hours !== 1 ? 's' : ''} to go`;
+                              } else if (now >= festivalStart && now <= festivalEnd) {
+                                    const dayNumber = Math.floor((now - festivalStart) / (1000 * 60 * 60 * 24)) + 1;
+                                    countdownElement.innerHTML = `56th IFFI - Day ${dayNumber}`;
+                              } else {
+                                    countdownElement.innerHTML = `✨ IFFI closes but never ends…`;
+                                    const elements = document.querySelectorAll('.film-roll-badge');
+                                    elements.forEach(el => el.style.width = "350px");
+                                    clearInterval(interval);
+                              }
+                        }, 1000);
+                  }
+        </script>
+        <script type="text/javascript">
+                  const miffStart = new Date("2026-06-15T00:00:00").getTime();
+                  const miffEnd = new Date("2026-06-15T23:59:59").getTime();
+                  const miffElement = document.getElementById("miff");
+
+                  if (miffElement) {
+                        const miffInterval = setInterval(() => {
+                              const now = new Date().getTime();
+
+                              if (now < miffStart) {
+                                    const diff = miffStart - now;
+                                    const days = Math.floor(diff / (1000 * 60 * 60 * 24));
+                                    miffElement.innerHTML = `${days} Day${days === 1 ? '' : 's'} to MIFF ...`;
+                              } else if (now >= miffStart && now <= miffEnd) {
+                                    const dayNumber = Math.floor((now - miffStart) / (1000 * 60 * 60 * 24)) + 1;
+                                    miffElement.innerHTML = `19th MIFF - Day ${dayNumber}`;
+                              } else {
+                                    miffElement.innerHTML = `✨ MIFF concludes, cinema lives on...`;
+                                    document.querySelectorAll('.film-roll-badge').forEach(el => el.style.width = "350px");
+                                    clearInterval(miffInterval);
+                              }
+                        }, 1000);
+                  }
+        </script>
+    
+
+<script type="text/javascript">
+//<![CDATA[
+(function() {var fn = function() {$get("sc_HiddenField").value = '';Sys.Application.remove_init(fn);};Sys.Application.add_init(fn);})();Sys.Application.add_init(function() {
+    $create(Sys.Extended.UI.ModalPopupBehavior, {"BackgroundCssClass":"modalBackground","PopupControlID":"P_CategoryManagement","dynamicServicePath":"/PressReleasePage.aspx","id":"mpe"}, null, null, $get("Hidden"));
+});
+//]]>
+</script>
+<input type="hidden" name="__ncforminfo" value="el_aEnN2RzT_rSU7u9_3tGH7C6FWYi54OpkPWugpYS6bsRKOMDlcWe3Z3KUgCNzU4Sk1CMAk35v6L7meQbO5NxU-4iz7FHpxhxuPKxjQsTdAMmi0BoTdfw=="/></form>
+    
+
+<script type="application/json" id="pibConsentConfig">{"ga4Id":"G-Q414Y0X6EE,G-QJJ6LZ8LHV","policyUrl":"/CookiePolicy.aspx","text":{"bannerLabel":"Cookie consent","title":"Cookies on this website","body":"We use essential cookies to make this website work. We also set analytics cookies when you arrive, so we can see how the site is used and improve it - you can switch these off below or at any time from the Cookie Policy page. Cookies from embedded social media content are set only if you allow them.","policyLink":"Read our Cookie Policy","accept":"Accept all","reject":"Reject optional","customize":"Customise","prefsTitle":"Cookie preferences","prefsIntro":"Choose which cookies this website may set. Essential cookies cannot be switched off because the site does not work without them. Analytics cookies are on unless you turn them off. Social media cookies stay off until you allow them. You can change these choices at any time from the Cookie Policy page.","essentialName":"Essential cookies","essentialDesc":"Needed for the site to function. These remember your session, your language and region, your text size and colour theme, and verify the security check on forms. They are always on.","analyticsName":"Analytics cookies","analyticsDesc":"Help us understand how visitors use the site - which pages are read and how long people stay - so it can be improved. The information is collected in a form that does not directly identify you. These are on when you arrive; switching them off here stops them and deletes the ones already set.","socialName":"Social media cookies","socialDesc":"Set by content embedded from X, Facebook and YouTube, such as timelines and videos. These platforms may use them to track you across websites. They stay off until you allow them.","save":"Save preferences","cancel":"Cancel"}}</script>
+<script type="text/javascript" src='/js/consent.js?v=10'></script>
+
+<script type="text/javascript" src='/js/consent-embeds.js?v=10'></script>
+
+
+    <!-- Minimal O(N) Time and O(1) Auxiliary Space Word Count & Read Time Calculation -->
+    <script type="text/javascript">
+            (function () {
+                  function calculateReadingStats() {
+                        var bodyEl = document.getElementById("pibReleaseBody");
+                        if (!bodyEl) return;
+
+                        // textContent extracts text without triggering expensive layout/reflow computations
+                        var text = bodyEl.textContent || "";
+                        var words = 0;
+                        var inWord = false;
+
+                        // O(N) single pass character code scan: achieves O(1) space with zero array allocations
+                        for (var i = 0, len = text.length; i < len; i++) {
+                              var code = text.charCodeAt(i);
+                              // Delimits on ASCII whitespace, control characters, tabs, newlines, and non-breaking spaces (160)
+                              if (code <= 32 || code === 160) {
+                                    inWord = false;
+                              } else if (!inWord) {
+                                    inWord = true;
+                                    words++;
+                              }
+                        }
+
+                        // Standard 250 WPM reading speed (e.g., 612 words yields 2 min read)
+                        var minutes = Math.max(1, Math.round(words / 250));
+
+                        var elWords = document.getElementById("prWordCount");
+                        var elTime = document.getElementById("prReadTime");
+
+                        if (elWords) elWords.textContent = words + (words === 1 ? " word" : " words");
+                        if (elTime) elTime.textContent = minutes + " min read";
+                  }
+
+                  if (document.readyState === "loading") {
+                        document.addEventListener("DOMContentLoaded", calculateReadingStats);
+                  } else {
+                        calculateReadingStats();
+                  }
+            })();
+    </script>
+
+    <script type="text/javascript">
+(function () {
+    try {
+        if (window.self === window.top) { return; }
+    } catch (e) { return; }
+    var s = document.createElement("style");
+    s.textContent = ".sticky-social, .sticky-social_mb { display: none !important; }";
+    (document.head || document.documentElement).appendChild(s);
+}());
+    </script>
+</body>
+</html>

@@ -23,7 +23,7 @@ from app.frameworks.schemas import FrameworkAssessmentRequest
 from app.growth import service as growth_svc
 from app.main import app
 from app.market_data.models import MarketObservation
-from app.provenance.models import RawPayload
+from app.provenance.models import NormalizedRecord, RawPayload, SourceRetrieval
 from app.ratios import service as ratio_svc
 from app.reports import pdf as rep_pdf
 from app.reports import reproducibility as rep_repro
@@ -39,7 +39,7 @@ from app.valuations import service as val_svc
 from app.valuations.schemas import ValuationCalculateRequest
 from scripts.acquire_pilot_data import run_pilot_ingestion
 
-ACTUAL_RAW_DIR = Path(__file__).resolve().parents[1] / "data" / "pilot_raw"
+ACTUAL_RAW_DIR = Path(__file__).resolve().parent / "fixtures" / "t22_actual_pilot"
 AS_OF_PILOT = date(2026, 12, 8)
 EXPECTED_SECTION_ORDER = [
     "cover",
@@ -71,12 +71,23 @@ REQUIRED_RAW_FILES = [
 
 @pytest.fixture()
 def pilot_e2e_db(tmp_path: Path) -> Generator[Session, None, None]:
-    """Create an isolated SQLite DB from actual acquired pilot artifacts (no synthetic fallback)."""
-    if not ACTUAL_RAW_DIR.is_dir():
-        pytest.fail(f"Actual pilot raw directory missing: {ACTUAL_RAW_DIR}")
+    """Create an isolated SQLite DB from tracked actual pilot artifacts (no synthetic fallback)."""
+    manifest_path = ACTUAL_RAW_DIR / "SHA256SUMS.txt"
+    if not ACTUAL_RAW_DIR.is_dir() or not manifest_path.is_file():
+        pytest.fail(
+            f"Tracked T22 actual pilot fixtures or SHA256SUMS.txt missing: {ACTUAL_RAW_DIR}"
+        )
     missing_files = [f for f in REQUIRED_RAW_FILES if not (ACTUAL_RAW_DIR / f).is_file()]
     if missing_files:
         pytest.fail(f"Actual pilot raw artifacts missing: {missing_files}")
+    for line in manifest_path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        expected_sha, fname = line.split(None, 1)
+        artifact = ACTUAL_RAW_DIR / fname
+        assert artifact.is_file(), f"Manifest artifact missing: {fname}"
+        actual_sha = hashlib.sha256(artifact.read_bytes()).hexdigest()
+        assert actual_sha == expected_sha, f"Checksum mismatch for {fname}"
 
     db_path = tmp_path / "t22_actual_pilot.db"
     engine = create_db_engine(f"sqlite:///{db_path.as_posix()}")
@@ -183,27 +194,95 @@ def test_t22_actual_pilot_fixture_and_provenance(pilot_e2e_db: Session) -> None:
     ]
     assert "special" in (divs[0].notes or "").lower()
 
-    # Raw payload SHA-256 checksums match actual files on disk
-    persisted_hashes = {
-        rp.payload_checksum for rp in pilot_e2e_db.scalars(select(RawPayload)).all()
+    # Per-artifact provenance & SHA-256 verification (no global hash-bag matching)
+    def _raw_for_retrieval(retrieval_id: object) -> tuple[SourceRetrieval, RawPayload]:
+        ret = pilot_e2e_db.get(SourceRetrieval, retrieval_id)
+        assert ret is not None
+        rp = pilot_e2e_db.scalar(select(RawPayload).where(RawPayload.retrieval_id == ret.id))
+        assert rp is not None
+        return ret, rp
+
+    # Financial filings linked to exact company periods & filing_reference URLs
+    assert "PRID=2018321" in (ireda_periods[0].filing_reference or "")
+    ir_fy24_ret, ir_fy24_rp = _raw_for_retrieval(ireda_periods[0].retrieval_id)
+    ir_fy24_sha = hashlib.sha256(
+        (ACTUAL_RAW_DIR / "ireda_pib_fy24.html").read_text(encoding="utf-8").encode("utf-8")
+    ).hexdigest()
+    assert ir_fy24_ret.payload_checksum == ir_fy24_rp.payload_checksum == ir_fy24_sha
+
+    assert "PRID=2121943" in (ireda_periods[1].filing_reference or "")
+    ir_fy25_ret, ir_fy25_rp = _raw_for_retrieval(ireda_periods[1].retrieval_id)
+    ir_fy25_sha = hashlib.sha256(
+        (ACTUAL_RAW_DIR / "ireda_pib_fy25.html").read_text(encoding="utf-8").encode("utf-8")
+    ).hexdigest()
+    assert ir_fy25_ret.payload_checksum == ir_fy25_rp.payload_checksum == ir_fy25_sha
+
+    infy_fy_sha = hashlib.sha256(
+        (ACTUAL_RAW_DIR / "infy_indas_fy25_exv99w03.htm").read_bytes()
+    ).hexdigest()
+    for p in infy_periods:
+        assert "000106749125000008/exv99w03.htm" in (p.filing_reference or "")
+        ret, rp = _raw_for_retrieval(p.retrieval_id)
+        assert ret.payload_checksum == rp.payload_checksum == infy_fy_sha
+
+    # Dividend filings linked to exact CorporateAction records
+    div_files = {
+        date(2024, 5, 31): "infy_div_2024_05_31.htm",
+        date(2024, 10, 29): "infy_div_2024_10_29.htm",
+        date(2025, 5, 30): "infy_div_2025_05_30.htm",
+        date(2025, 10, 27): "infy_div_2025_10_27.htm",
     }
-    for fname in ["ireda_pib_fy24.html", "ireda_pib_fy25.html"]:
-        expected_sha = hashlib.sha256(
-            (ACTUAL_RAW_DIR / fname).read_text(encoding="utf-8").encode("utf-8")
-        ).hexdigest()
-        assert expected_sha in persisted_hashes
-    for fname in [
-        "infy_indas_fy25_exv99w03.htm",
-        "infy_div_2024_05_31.htm",
-        "infy_div_2024_10_29.htm",
-        "infy_div_2025_05_30.htm",
-        "infy_div_2025_10_27.htm",
-        "tejhq_actions_INFY_page_0.json",
-        *[f"tejhq_nse_IREDA_page_{off}.json" for off in range(0, 800, 100)],
-        *[f"tejhq_nse_INFY_page_{off}.json" for off in range(0, 800, 100)],
-    ]:
-        expected_sha = hashlib.sha256((ACTUAL_RAW_DIR / fname).read_bytes()).hexdigest()
-        assert expected_sha in persisted_hashes
+    for d in divs:
+        ret, rp = _raw_for_retrieval(d.retrieval_id)
+        assert ret.security_id == infy_sec.id
+        div_sha = hashlib.sha256((ACTUAL_RAW_DIR / div_files[d.ex_date]).read_bytes()).hexdigest()
+        assert ret.payload_checksum == rp.payload_checksum == div_sha
+
+    # Actions-feed page provenance
+    actions_recs = list(
+        pilot_e2e_db.scalars(
+            select(NormalizedRecord).where(
+                NormalizedRecord.record_domain == "corporate_action_exchange_feed_page"
+            )
+        ).all()
+    )
+    assert len(actions_recs) == 1
+    act_ret, act_rp = _raw_for_retrieval(actions_recs[0].retrieval_id)
+    assert "'INFY'" in (actions_recs[0].normalized_data_json.get("where") or "")
+    assert "config=actions" in (actions_recs[0].normalized_data_json.get("source_url") or "")
+    act_sha = hashlib.sha256(
+        (ACTUAL_RAW_DIR / "tejhq_actions_INFY_page_0.json").read_bytes()
+    ).hexdigest()
+    assert act_ret.payload_checksum == act_rp.payload_checksum == act_sha
+
+    # Every market response page (8 IREDA + 8 INFY) linked to exact RawPayload and offset
+    market_page_recs = list(
+        pilot_e2e_db.scalars(
+            select(NormalizedRecord).where(NormalizedRecord.record_domain == "market_data_api_page")
+        ).all()
+    )
+    assert len(market_page_recs) == 16
+    for sym in ("IREDA", "INFY"):
+        sec_pages = [
+            r for r in market_page_recs if f"'{sym}'" in (r.normalized_data_json.get("where") or "")
+        ]
+        assert len(sec_pages) == 8
+        sec_pages.sort(key=lambda r: int(r.normalized_data_json["offset"]))
+        assert [int(r.normalized_data_json["offset"]) for r in sec_pages] == list(
+            range(0, 800, 100)
+        )
+        assert [int(r.normalized_data_json["returned_rows"]) for r in sec_pages] == [100] * 7 + [29]
+        assert sum(int(r.normalized_data_json["returned_rows"]) for r in sec_pages) == 729
+        for rec in sec_pages:
+            off = int(rec.normalized_data_json["offset"])
+            assert int(rec.normalized_data_json["num_rows_total"]) == 729
+            ret, rp = _raw_for_retrieval(rec.retrieval_id)
+            assert f"offset={off}" in (rec.normalized_data_json.get("source_url") or "")
+            page_sha = hashlib.sha256(
+                (ACTUAL_RAW_DIR / f"tejhq_nse_{sym}_page_{off}.json").read_bytes()
+            ).hexdigest()
+            assert ret.payload_checksum == rp.payload_checksum == page_sha
+            assert rec.normalized_data_json["sha256"] == page_sha
 
 
 def test_t22_sector_suitability_valuations_risks_and_frameworks(pilot_e2e_db: Session) -> None:

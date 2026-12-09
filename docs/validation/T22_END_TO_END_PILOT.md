@@ -1,14 +1,26 @@
 # T22 — End-to-End Pilot Research Validation Report
 
-**Baseline Commit:** `bfd981869ebcad1a8b8a9e69a6d32a7fb53e37d8` (remediated after `349181b5e057d5226e121cbf20df31dacd13dc85`)  
-**Evidence Basis:** Actual acquired pilot artifacts in `backend/data/pilot_raw/` ingested via `run_pilot_ingestion()` into an isolated SQLite test database (`tests/test_t22_pilot_validation.py`), with no synthetic fallback.  
+**Baseline Commit:** `edfd5e6d8077c4c5ac0a32d253a6f81b3ee1d1b7`  
+**Fixture Storage Location:** `backend/tests/fixtures/t22_actual_pilot/` (`30` tracked verbatim pilot artifacts + `SHA256SUMS.txt` + `SOURCES.md`)  
+**Evidence Basis:** Actual acquired pilot artifacts tracked under `backend/tests/fixtures/t22_actual_pilot/` and ingested via `run_pilot_ingestion()` into an isolated SQLite test database (`tests/test_t22_pilot_validation.py`), with no synthetic fallback.  
 **Evaluation As-Of Date:** `2026-12-08` (historical cutoff test at `2025-04-16`)
 
 ---
 
-## 1. Evidence Classification & Separation
+## 1. Fixture Portability, Licensing & Evidence Separation
 
-- **Actual-Data Acceptance Evidence (`tests/test_t22_pilot_validation.py`):** All 4 tests ingest the real downloaded artifacts from `backend/data/pilot_raw/` (`729` unadjusted NSE bars per company `2024-01-01`..`2026-12-08`, real PIB HTML releases for IREDA, real SEC Form 6-K HTML filings for Infosys, real TejHQ `actions` and `nse` paginated API responses). The fixture fails explicitly (`pytest.fail`) if `backend/data/pilot_raw/` or any required artifact is missing; it never falls back to synthetic fixtures.
+- **Redistribution & Licensing Decision:** Redistribution is **permitted** for all `30` required pilot artifacts:
+  - **SEC EDGAR Form 6-K filings** (`5` `.htm` files): public U.S. regulatory filings (`sec.gov/Archives/edgar/data/1067491/...`).
+  - **Government of India PIB releases** (`2` `.html` files): official public press releases (`pib.gov.in`, `PRID=2018321`, `PRID=2121943`).
+  - **`tejhq/indian-markets` (`tejhq/tej-bazaar`)** (`23` `.json` files: `8` IREDA market pages + manifest + combined, `8` INFY market pages + manifest + combined, `1` INFY actions page + manifest + combined): **MIT License**, secondary aggregation derived from official NSE Bhavcopies and corporate-action circulars.
+  - The `9.6 MB` scanned `ireda_audited_fy25.pdf` is excluded because `run_pilot_ingestion()` does not ingest it.
+- **Fixture Preparation:** No external download step is required on a clean clone; all `30` verbatim artifacts, `SHA256SUMS.txt`, `SOURCES.md`, and `.gitattributes` (`*.htm -text`, `*.html -text`, `*.json -text` to prevent Git CRLF rewriting) are tracked directly in Git under `backend/tests/fixtures/t22_actual_pilot/`. `backend/data/` and `*.db` remain excluded by `.gitignore`.
+- **Clean-Clone Verification:** Verified from a fresh `git clone --branch main --single-branch` in an isolated directory with zero untracked `backend/data/` or `*.db` files:
+  - `uv sync --extra dev`: installed dependencies cleanly.
+  - `uv run ruff check .`: `All checks passed!`
+  - `uv run pytest tests/test_t22_pilot_validation.py -v`: `4 passed, 1 warning in 26.70s` (including all `30` `SHA256SUMS.txt` byte-for-byte checks).
+  - `uv run pytest -q`: `127 passed, 13 warnings in 101.01s`.
+- **Actual-Data Acceptance Evidence (`tests/test_t22_pilot_validation.py`):** All 4 tests verify `SHA256SUMS.txt` on disk before ingestion and trace each `FinancialPeriod`, `CorporateAction`, `corporate_action_exchange_feed_page`, and all `16` `market_data_api_page` `NormalizedRecord`s to their exact `SourceRetrieval` and `RawPayload.payload_checksum`. The fixture fails explicitly (`pytest.fail`) if any tracked artifact or checksum is missing.
 - **Synthetic Unit-Test Evidence (`tests/test_pilot_acquisition.py`):** `_create_raw_fixtures` is retained strictly for parser/unit/edge-case tests (malformed pagination, conflicting duplicate dividend rows, missing record dates) and is completely separate from T22 end-to-end acceptance.
 - **Automated Assertions vs. Manual Checks:** Every `PASS` in Section 2 is backed by executable `assert` statements in `tests/test_t22_pilot_validation.py`. Exploratory inspection queries against `backend/equityintel.db` were used only as cross-checks.
 
@@ -31,7 +43,7 @@
 
 ## 3. Actual Source Artifacts & SHA-256 Checksums
 
-| Artifact (`backend/data/pilot_raw/`) | Role | Verified `RawPayload.payload_checksum` (SHA-256) |
+| Artifact (`backend/tests/fixtures/t22_actual_pilot/`) | Role | Verified `RawPayload.payload_checksum` (SHA-256) |
 | :--- | :--- | :--- |
 | `ireda_pib_fy24.html` | IREDA FY24 PIB Press Release (`text/html`, UTF-8 normalized) | `4df78c97ff5f7548e6b1658ba9a292d8288f7827f6a8f5d204673e05705c9d5e` |
 | `ireda_pib_fy25.html` | IREDA FY25 PIB Press Release (`text/html`, UTF-8 normalized) | `9ab6eae07462e2d2a2445b760d4193b6fb44a9e99e68f9747e46d83d67004ce8` |
