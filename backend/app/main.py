@@ -6,6 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.config import Settings, get_settings
 from app.corporate_actions.router import router as corporate_actions_router
 from app.financials.router import router as financials_router
+from app.frameworks.router import router as frameworks_router
 from app.growth.router import router as growth_router
 from app.market_data.router import router as market_data_router
 from app.provenance.router import router as provenance_router
@@ -59,6 +60,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(sector_templates_router)
     application.include_router(valuations_router)
     application.include_router(risks_router)
+    application.include_router(frameworks_router)
 
     return application
 
