@@ -387,13 +387,14 @@ def test_provider_redirect_loop_and_max_redirects_rejected(
 
 
 def test_pdf_endpoint_cors_exposes_content_disposition(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path, monkeypatch: pytest.MonkeyPatch  # type: ignore[no-untyped-def]
 ) -> None:
     """PDF export exposes Content-Disposition for approved origins and omits ACAO otherwise."""
     from pathlib import Path
 
     from alembic import command
     from alembic.config import Config
+
     from app.config import get_settings
 
     db_file = tmp_path / "pdf_cors.db"
