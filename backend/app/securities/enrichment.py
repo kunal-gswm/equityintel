@@ -10,16 +10,16 @@ from uuid import UUID, uuid4
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.provenance.models import NormalizedRecord, RawPayload, SourceRetrieval
+from app.provenance.models import DataSource, NormalizedRecord, RawPayload, SourceRetrieval
 from app.provenance.service import compute_sha256
-from app.sector_templates.catalogue import TEMPLATE_CATALOGUE
 from app.sector_templates.models import SectorTemplateAssignment
-from app.sector_templates.schemas import SectorTemplateAssignRequest
-from app.sector_templates.service import assign_sector_template
 from app.securities.classification import (
+    ANALYST_CLASSIFICATION_SOURCE,
+    DISCLOSURE_CLASSIFICATION_SOURCE,
     _deactivate_current_assignments,
     _get_or_create_classification_source,
     _match_exact_templates,
+    _validate_source_licensing,
 )
 from app.securities.models import Company, IsinIssuer, Security
 from app.securities.schemas import (
@@ -236,14 +236,19 @@ def _parse_enrichment_csv(
     csv_content: str,
     default_source_ref: str,
     limit: int,
-) -> list[EnrichmentRecordInput]:
+) -> tuple[list[EnrichmentRecordInput], list[dict[str, str]]]:
     stripped = csv_content.lstrip("\ufeff")
     reader = csv.DictReader(io.StringIO(stripped))
     if not reader.fieldnames:
         raise ValidationDomainError("enrichment CSV is empty or missing header row")
 
     records: list[EnrichmentRecordInput] = []
+    submitted_rows: list[dict[str, str]] = []
     for row in reader:
+        raw_submitted_row = {
+            (k if k is not None else ""): (v if v is not None else "")
+            for k, v in row.items()
+        }
         norm_row = {
             (k.strip().upper() if k else ""): (v.strip() if v else "")
             for k, v in row.items()
@@ -279,11 +284,45 @@ def _parse_enrichment_csv(
                 require_review=req_rev,
             )
         )
+        submitted_rows.append(raw_submitted_row)
         if len(records) > limit:
             raise ValidationDomainError(
                 f"CSV record count exceeds batch limit ({limit})"
             )
-    return records
+    return records, submitted_rows
+
+
+def _resolve_classification_source_for_batch(
+    db: Session,
+    *,
+    classification_source: str,
+    data_source_id: UUID | None,
+    dry_run: bool,
+) -> DataSource | None:
+    if data_source_id is not None:
+        source = db.get(DataSource, data_source_id)
+        if source is None:
+            raise NotFoundError(f"data_source {data_source_id} not found")
+        _validate_source_licensing(source)
+        return source
+
+    if dry_run:
+        is_analyst = classification_source == "analyst_reviewed"
+        provider_name = (
+            ANALYST_CLASSIFICATION_SOURCE if is_analyst else DISCLOSURE_CLASSIFICATION_SOURCE
+        )
+        existing = db.scalars(
+            select(DataSource).where(DataSource.provider_name == provider_name)
+        ).first()
+        if existing is not None:
+            _validate_source_licensing(existing)
+        return existing
+
+    return _get_or_create_classification_source(
+        db,
+        classification_source=classification_source,
+        data_source_id=None,
+    )
 
 
 def run_batch_enrichment(
@@ -292,11 +331,15 @@ def run_batch_enrichment(
 ) -> BatchEnrichmentReport:
     """Execute a controlled, idempotent, provenance-tracked batch enrichment run."""
     default_source_ref = payload.source_reference or "batch:company_profile_enrichment"
-    records = (
-        _parse_enrichment_csv(payload.csv_content, default_source_ref, payload.limit)
-        if payload.csv_content is not None
-        else list(payload.records)
-    )
+    if payload.csv_content is not None:
+        records, submitted_rows = _parse_enrichment_csv(
+            payload.csv_content, default_source_ref, payload.limit
+        )
+        input_format = "csv"
+    else:
+        records = list(payload.records)
+        submitted_rows = [r.model_dump(mode="json", exclude_unset=True) for r in records]
+        input_format = "json"
     if not records:
         raise ValidationDomainError("enrichment batch contains zero records")
 
@@ -308,10 +351,11 @@ def run_batch_enrichment(
         )
 
     dominant_source_kind = next(iter(distinct_sources))
-    source = _get_or_create_classification_source(
+    source = _resolve_classification_source_for_batch(
         db,
         classification_source=dominant_source_kind,
         data_source_id=payload.data_source_id,
+        dry_run=payload.dry_run,
     )
 
     raw_batch_text = payload.csv_content or json.dumps(
@@ -323,7 +367,7 @@ def run_batch_enrichment(
     batch_id = uuid4()
 
     # Prevent duplicate re-processing of identical batch payloads when not dry-run
-    if not payload.dry_run:
+    if not payload.dry_run and source is not None:
         existing_retrieval = db.scalars(
             select(SourceRetrieval).where(
                 SourceRetrieval.data_source_id == source.id,
@@ -412,6 +456,7 @@ def run_batch_enrichment(
     retrieval: SourceRetrieval | None = None
     raw_payload: RawPayload | None = None
     if not payload.dry_run:
+        assert source is not None
         retrieval = SourceRetrieval(
             data_source_id=source.id,
             retrieved_at=now_utc,
@@ -445,7 +490,9 @@ def run_batch_enrichment(
     assigned_templates_count = 0
     processed_companies: set[UUID] = set()
 
-    for idx, (rec, cid) in enumerate(zip(records, resolved_company_ids, strict=True), start=1):
+    for idx, (rec, submitted_row, cid) in enumerate(
+        zip(records, submitted_rows, resolved_company_ids, strict=True), start=1
+    ):
         if cid is None:
             rejected_count += 1
             items.append(
@@ -581,13 +628,9 @@ def run_batch_enrichment(
             continue
 
         eff_date = rec.effective_date or now_utc.date()
-        # Unverified external CSV/JSON imports must always require analyst review because
-        # no trusted application-controlled bulk external classification adapter exists.
-        is_trusted_analyst = rec.classification_source == "analyst_reviewed"
-        requested_review = (
-            rec.require_review if rec.require_review is not None else payload.require_review
-        )
-        require_review = True if not is_trusted_analyst else requested_review
+        # Every CSV/JSON batch-imported classification must enter analyst review.
+        # Caller-supplied classification_source, require_review=False, or auto_assign_template=True
+        # cannot establish approval or bypass the explicit company review workflow.
         matched_id, is_ambiguous = _match_exact_templates(sector, industry)
 
         if is_ambiguous:
@@ -596,26 +639,12 @@ def run_batch_enrichment(
             item_status: Any = "ambiguous"
             onboarding_state: OnboardingState = "classification_awaiting_review"
             ambiguous_count += 1
-        elif require_review:
+        elif matched_id is not None:
             cls_status = "awaiting_review"
             rev_status = "pending_review"
             item_status = "awaiting_review"
             onboarding_state = "classification_awaiting_review"
             awaiting_review_count += 1
-        elif matched_id is not None:
-            cls_status = "verified"
-            rev_status = "analyst_reviewed"
-            item_status = "accepted"
-            accepted_count += 1
-            onboarding_state = (
-                "research_ready"
-                if payload.auto_assign_template
-                or (
-                    cid in active_assignments
-                    and active_assignments[cid].template_id == matched_id
-                )
-                else "template_assignment_pending"
-            )
         else:
             cls_status = "unsupported"
             rev_status = "pending_review"
@@ -623,18 +652,16 @@ def run_batch_enrichment(
             onboarding_state = "unsupported_classification"
             unsupported_count += 1
 
-        if not payload.dry_run and retrieval is not None and raw_payload is not None:
+        if (
+            not payload.dry_run
+            and source is not None
+            and retrieval is not None
+            and raw_payload is not None
+        ):
             company.sector = sector
             company.industry = industry
             row_raw_evidence = rec.source_classification_text or json.dumps(
-                {
-                    "isin": rec.isin,
-                    "symbol": rec.symbol,
-                    "sector": sector,
-                    "industry": industry,
-                    "source_reference": rec.source_reference,
-                },
-                sort_keys=True,
+                submitted_row, sort_keys=True
             )
             norm_data = {
                 "company_id": str(cid),
@@ -644,11 +671,11 @@ def run_batch_enrichment(
                 "review_status": rev_status,
                 "classification_source": rec.classification_source,
                 "effective_date": eff_date.isoformat(),
-                "reviewed_by": (
-                    payload.assigned_by if rev_status == "analyst_reviewed" else None
-                ),
+                "reviewed_by": None,
                 "review_notes": rec.source_classification_text,
+                "source_input_format": input_format,
                 "source_row_number": idx,
+                "submitted_record": submitted_row,
                 "source_row_raw": row_raw_evidence,
                 "batch_raw_payload_id": str(raw_payload.id),
                 "applicable_template_id": matched_id,
@@ -668,31 +695,7 @@ def run_batch_enrichment(
                     notes=rec.source_reference,
                 )
             )
-            if cls_status != "verified" or matched_id is None:
-                _deactivate_current_assignments(db, cid)
-            elif payload.auto_assign_template and matched_id in TEMPLATE_CATALOGUE:
-                cur_assign = active_assignments.get(cid)
-                if cur_assign is None or cur_assign.template_id != matched_id:
-                    assign_src = (
-                        "manual"
-                        if rec.classification_source == "analyst_reviewed"
-                        else "exact_classification"
-                    )
-                    new_assign = assign_sector_template(
-                        db,
-                        cid,
-                        SectorTemplateAssignRequest(
-                            template_id=matched_id,
-                            assignment_reason=(
-                                f"Batch enrichment ({batch_id}): {rec.source_reference}"
-                            ),
-                            effective_date=eff_date,
-                            assigned_by=payload.assigned_by,
-                            assignment_source=assign_src,
-                        ),
-                    )
-                    active_assignments[cid] = new_assign
-                    assigned_templates_count += 1
+            _deactivate_current_assignments(db, cid)
 
         items.append(
             BatchEnrichmentItemResult(
@@ -710,7 +713,7 @@ def run_batch_enrichment(
         batch_id=batch_id,
         dry_run=payload.dry_run,
         duplicate_retrieval_skipped=False,
-        data_source_id=source.id,
+        data_source_id=source.id if source else None,
         retrieval_id=retrieval.id if retrieval else None,
         raw_payload_id=raw_payload.id if raw_payload else None,
         payload_checksum=checksum,
@@ -728,7 +731,12 @@ def run_batch_enrichment(
         created_at=now_utc,
     )
 
-    if not payload.dry_run and retrieval is not None and raw_payload is not None:
+    if (
+        not payload.dry_run
+        and source is not None
+        and retrieval is not None
+        and raw_payload is not None
+    ):
         has_failures = rejected_count > 0
         retrieval.retrieval_status = (
             "partial"

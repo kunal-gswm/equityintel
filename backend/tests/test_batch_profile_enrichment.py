@@ -384,22 +384,24 @@ def test_scale_batch_120_companies_under_reasonable_latency(
     )
     elapsed = time.perf_counter() - t0
 
-    assert report.accepted_count == 120
-    assert report.assigned_templates_count == 120
+    assert report.awaiting_review_count == 120
+    assert report.accepted_count == 0
+    assert report.assigned_templates_count == 0
     assert report.rejected_count == 0
     assert elapsed < 10.0
 
     cov = get_classification_coverage(db)
     assert cov.total_companies == 120
-    assert cov.research_ready_companies == 120
-    assert cov.active_template_assignments == 120
+    assert cov.awaiting_review == 120
+    assert cov.research_ready_companies == 0
+    assert cov.active_template_assignments == 0
     assert (
         len(
             db.scalars(
                 select(SectorTemplateAssignment).where(SectorTemplateAssignment.is_current.is_(True))
             ).all()
         )
-        == 120
+        == 0
     )
     assert isinstance(UUID(str(report.batch_id)), UUID)
 
@@ -563,4 +565,116 @@ def test_t27_r1_external_import_cannot_bypass_review_and_isolates_row_evidence(
     assert cov.active_template_assignments == 2
     assert cov.valid_template_assignments == 1
     assert cov.research_ready_companies == 1
+
+
+def test_t27_r2_analyst_label_in_batch_requires_review_and_dry_run_is_readonly(
+    db_and_client: tuple[Session, TestClient],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db, client = db_and_client
+    from app.provenance.models import NormalizedRecord, RawPayload
+    from app.securities.models import Company
+
+    csv_master = (
+        "SYMBOL,NAME OF COMPANY, SERIES, DATE OF LISTING, ISIN NUMBER\n"
+        "GAMMA,Gamma Motors Limited,EQ,01-JAN-2020,INE333A01013\n"
+    )
+    ingest_security_master(db, SecurityMasterIngestRequest(exchange="NSE", csv_content=csv_master))
+    gamma_id = client.get("/api/v1/securities/search", params={"q": "GAMMA"}).json()["matches"][0][
+        "company_id"
+    ]
+
+    # Snapshot DB counts before dry-run (including unregistered DataSource)
+    before_sources = len(db.scalars(select(DataSource)).all())
+    before_retrievals = len(db.scalars(select(SourceRetrieval)).all())
+    before_payloads = len(db.scalars(select(RawPayload)).all())
+    before_norms = len(db.scalars(select(NormalizedRecord)).all())
+    before_assigns = len(db.scalars(select(SectorTemplateAssignment)).all())
+
+    commit_calls = 0
+    orig_commit = db.commit
+
+    def _spy_commit() -> None:
+        nonlocal commit_calls
+        commit_calls += 1
+        orig_commit()
+
+    monkeypatch.setattr(db, "commit", _spy_commit)
+
+    dry_report = run_batch_enrichment(
+        db,
+        BatchEnrichmentRequest(
+            dry_run=True,
+            require_review=False,
+            auto_assign_template=True,
+            records=[
+                EnrichmentRecordInput(
+                    isin="INE333A01013",
+                    sector="Industrials",
+                    industry="Manufacturing",
+                    classification_source="analyst_reviewed",
+                    source_reference="batch-analyst-label",
+                )
+            ],
+        ),
+    )
+    assert dry_report.dry_run is True
+    assert dry_report.data_source_id is None
+    assert dry_report.awaiting_review_count == 1
+    assert dry_report.accepted_count == 0
+    assert dry_report.assigned_templates_count == 0
+    assert commit_calls == 0
+
+    assert len(db.scalars(select(DataSource)).all()) == before_sources
+    assert len(db.scalars(select(SourceRetrieval)).all()) == before_retrievals
+    assert len(db.scalars(select(RawPayload)).all()) == before_payloads
+    assert len(db.scalars(select(NormalizedRecord)).all()) == before_norms
+    assert len(db.scalars(select(SectorTemplateAssignment)).all()) == before_assigns
+    gamma_co = db.get(Company, UUID(gamma_id))
+    assert gamma_co is not None and gamma_co.sector is None and gamma_co.industry is None
+
+    # Actual JSON batch with classification_source="analyst_reviewed", require_review=False,
+    # auto_assign_template=True STILL enters awaiting_review and creates 0 assignments
+    persisted = client.post(
+        "/api/v1/securities/enrichment/batches",
+        json={
+            "dry_run": False,
+            "require_review": False,
+            "auto_assign_template": True,
+            "records": [
+                {
+                    "isin": "INE333A01013",
+                    "sector": "Industrials",
+                    "industry": "Manufacturing",
+                    "classification_source": "analyst_reviewed",
+                    "source_reference": "batch-analyst-label",
+                }
+            ],
+        },
+    )
+    assert persisted.status_code == 201
+    pdata = persisted.json()
+    assert pdata["accepted_count"] == 0
+    assert pdata["awaiting_review_count"] == 1
+    assert pdata["assigned_templates_count"] == 0
+    assert len(db.scalars(select(SectorTemplateAssignment)).all()) == 0
+
+    # Report generation blocked until explicit analyst review
+    assert (
+        client.post(
+            f"/api/v1/reports/companies/{gamma_id}/generate",
+            json={"as_of_date": "2026-03-31"},
+        ).status_code
+        == 422
+    )
+
+    # JSON submitted_record is preserved accurately on NormalizedRecord
+    norm_rec = db.scalars(
+        select(NormalizedRecord).where(NormalizedRecord.record_domain == "company_classification")
+    ).first()
+    assert norm_rec is not None
+    assert norm_rec.normalized_data_json["source_input_format"] == "json"
+    assert norm_rec.normalized_data_json["submitted_record"]["isin"] == "INE333A01013"
+    assert norm_rec.normalized_data_json["review_status"] == "pending_review"
+
 
