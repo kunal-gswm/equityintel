@@ -271,6 +271,23 @@ def ensure_raw_files(raw_dir: Path = RAW_DIR) -> dict[str, Path]:
             p.write_bytes(resp.content)
         paths[key] = p
 
+    actions_path = raw_dir / "tejhq_actions_INFY.json"
+    if not actions_path.exists():
+        resp = _get_with_retry(
+            "https://datasets-server.huggingface.co/filter",
+            params={
+                "dataset": "tejhq/indian-markets",
+                "config": "actions",
+                "split": "train",
+                "where": "\"symbol\"='INFY'",
+                "offset": 0,
+                "length": 100,
+            },
+            timeout=30,
+        )
+        actions_path.write_bytes(resp.content)
+    paths["actions_INFY"] = actions_path
+
     return paths
 
 
@@ -732,6 +749,34 @@ def parse_dividend_record_date(raw_html: str) -> date | None:
     return datetime.strptime(m.group(1), "%B %d, %Y").date()
 
 
+def parse_exchange_dividend_evidence(
+    raw_actions_json: str, *, expected_symbol: str = "INFY"
+) -> dict[date, dict[str, Any]]:
+    """Extract NSE corporate-action dividend records from TejHQ actions API JSON."""
+    payload = json.loads(raw_actions_json)
+    rows = [x.get("row", {}) for x in payload.get("rows", [])]
+    by_ex_date: dict[date, dict[str, Any]] = {}
+    for row in rows:
+        if (
+            row.get("symbol") == expected_symbol
+            and row.get("exchange") == "NSE"
+            and row.get("type") == "dividend"
+            and row.get("ex_date")
+        ):
+            ex_d = date.fromisoformat(str(row["ex_date"]))
+            rec_d = date.fromisoformat(str(row["record_date"])) if row.get("record_date") else None
+            by_ex_date[ex_d] = {
+                "ex_date": ex_d,
+                "record_date": rec_d,
+                "type": row.get("type"),
+                "cash_amount": Decimal(str(row["cash_amount"]))
+                if row.get("cash_amount") is not None
+                else None,
+                "raw_subject": str(row.get("raw_subject") or ""),
+            }
+    return by_ex_date
+
+
 def _register_dividend_if_absent(
     db: Session,
     *,
@@ -743,6 +788,7 @@ def _register_dividend_if_absent(
     published_at: datetime,
     raw_html: str,
     expected_pattern: str,
+    exchange_evidence: dict[str, Any] | None,
     notes: str,
 ) -> bool:
     existing = db.scalars(
@@ -758,7 +804,22 @@ def _register_dividend_if_absent(
     plain = _strip_html(raw_html)
     amount_ok = bool(re.search(expected_pattern, plain, re.IGNORECASE))
     parsed_record_date = parse_dividend_record_date(raw_html)
-    is_verified = amount_ok and parsed_record_date is not None
+
+    exchange_ok = False
+    if exchange_evidence is not None:
+        subj = exchange_evidence.get("raw_subject", "")
+        amt_str = (
+            str(int(cash_amount)) if cash_amount == cash_amount.to_integral() else str(cash_amount)
+        )
+        exchange_ok = (
+            exchange_evidence.get("type") == "dividend"
+            and exchange_evidence.get("ex_date") == ex_date
+            and exchange_evidence.get("record_date") is not None
+            and exchange_evidence.get("record_date") == parsed_record_date
+            and bool(re.search(rf"\bRs\.?\s*{re.escape(amt_str)}(?:\.00)?\b", subj, re.IGNORECASE))
+        )
+
+    is_verified = amount_ok and parsed_record_date is not None and exchange_ok
     ca_service.register_corporate_action(
         db,
         CorporateActionCreate(
@@ -779,6 +840,95 @@ def _register_dividend_if_absent(
     return True
 
 
+def validate_and_reconstruct_market_pages(
+    pages_meta: Any,
+    *,
+    raw_dir: Path,
+    expected_symbol: str,
+    expected_where: str,
+) -> list[dict[str, Any]]:
+    """Validate complete pagination sequence, metadata, and SHA-256 checksums."""
+    if not isinstance(pages_meta, list) or not pages_meta:
+        raise ValueError(f"Missing or empty pages manifest for {expected_symbol}.")
+
+    reconstructed_rows: list[dict[str, Any]] = []
+    expected_total: int | None = None
+    expected_offset = 0
+    seen_offsets: set[int] = set()
+
+    for idx, page in enumerate(pages_meta):
+        if not isinstance(page, dict):
+            raise ValueError(f"Malformed page manifest entry at index {idx}.")
+        if (
+            page.get("dataset") != "tejhq/indian-markets"
+            or page.get("config") != "nse"
+            or page.get("split") != "train"
+            or page.get("where") != expected_where
+        ):
+            raise ValueError(f"Request parameter mismatch in page {idx} for {expected_symbol}.")
+        if page.get("http_status") != 200:
+            raise ValueError(
+                f"Page {page.get('page_file')} did not succeed (HTTP {page.get('http_status')})."
+            )
+        offset = page.get("offset")
+        length = page.get("length")
+        if not isinstance(offset, int) or not isinstance(length, int) or length <= 0:
+            raise ValueError(f"Invalid offset/length in page {idx} for {expected_symbol}.")
+        if offset in seen_offsets:
+            raise ValueError(f"Duplicate offset {offset} in pagination for {expected_symbol}.")
+        if offset != expected_offset:
+            raise ValueError(
+                f"Non-contiguous offset {offset} (expected {expected_offset}) "
+                f"for {expected_symbol}."
+            )
+        seen_offsets.add(offset)
+        datetime.fromisoformat(str(page.get("retrieved_at")))
+
+        page_file = raw_dir / str(page["page_file"])
+        if not page_file.exists():
+            raise ValueError(f"Missing raw page file {page_file.name}.")
+        raw_bytes = page_file.read_bytes()
+        actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+        if actual_sha != page.get("sha256"):
+            raise ValueError(f"SHA-256 mismatch on raw market API page {page_file.name}.")
+
+        payload_obj = json.loads(raw_bytes.decode("utf-8"))
+        if not isinstance(payload_obj, dict) or not isinstance(payload_obj.get("rows"), list):
+            raise ValueError(f"Malformed response body in page {page_file.name}.")
+        page_rows = [x["row"] for x in payload_obj["rows"]]
+        if not page_rows or len(page_rows) != page.get("returned_rows") or len(page_rows) > length:
+            raise ValueError(f"Row count mismatch inside page {page_file.name}.")
+
+        manifest_total = page.get("num_rows_total")
+        body_total = payload_obj.get("num_rows_total")
+        if (
+            not isinstance(manifest_total, int)
+            or not isinstance(body_total, int)
+            or manifest_total <= 0
+            or body_total != manifest_total
+        ):
+            raise ValueError(
+                f"Total row count mismatch between body ({body_total}) and manifest "
+                f"({manifest_total}) in {page_file.name}."
+            )
+        if expected_total is None:
+            expected_total = manifest_total
+        elif manifest_total != expected_total:
+            raise ValueError(
+                f"Inconsistent num_rows_total across pages: {manifest_total} vs {expected_total}."
+            )
+
+        reconstructed_rows.extend(page_rows)
+        expected_offset += len(page_rows)
+
+    if expected_total is None or len(reconstructed_rows) != expected_total:
+        raise ValueError(
+            f"Incomplete paginated dataset for {expected_symbol}: "
+            f"expected {expected_total}, got {len(reconstructed_rows)}."
+        )
+    return reconstructed_rows
+
+
 def _ingest_market_from_raw_json(
     db: Session,
     *,
@@ -788,34 +938,13 @@ def _ingest_market_from_raw_json(
     data_source_id: UUID,
 ) -> Any:
     pages_meta = json.loads(pages_manifest_path.read_text(encoding="utf-8"))
-    if not isinstance(pages_meta, list) or not pages_meta:
-        raise ValueError(f"Missing or empty pages manifest for {security.symbol}.")
-
-    reconstructed_rows: list[dict[str, Any]] = []
-    expected_total: int | None = None
-    for page in pages_meta:
-        if page.get("http_status") != 200:
-            raise ValueError(
-                f"Page {page.get('page_file')} did not succeed (HTTP {page.get('http_status')})."
-            )
-        page_file = raw_path.parent / str(page["page_file"])
-        raw_bytes = page_file.read_bytes()
-        actual_sha = hashlib.sha256(raw_bytes).hexdigest()
-        if actual_sha != page.get("sha256"):
-            raise ValueError(f"SHA-256 mismatch on raw market API page {page_file.name}.")
-        payload_obj = json.loads(raw_bytes.decode("utf-8"))
-        page_rows = [x["row"] for x in payload_obj.get("rows", [])]
-        if len(page_rows) != page.get("returned_rows"):
-            raise ValueError(f"Row count mismatch inside page {page_file.name}.")
-        if expected_total is None:
-            expected_total = int(page.get("num_rows_total", 0))
-        reconstructed_rows.extend(page_rows)
-
-    if expected_total is None or len(reconstructed_rows) != expected_total:
-        raise ValueError(
-            f"Incomplete paginated dataset for {security.symbol}: "
-            f"expected {expected_total}, got {len(reconstructed_rows)}."
-        )
+    expected_where = f'"symbol"=\'{security.symbol}\' AND "year">=2024'
+    reconstructed_rows = validate_and_reconstruct_market_pages(
+        pages_meta,
+        raw_dir=raw_path.parent,
+        expected_symbol=security.symbol,
+        expected_where=expected_where,
+    )
 
     start_d, end_d = validate_market_dataset_rows(
         reconstructed_rows,
@@ -977,6 +1106,43 @@ def run_pilot_ingestion(db: Session, raw_dir: Path = RAW_DIR) -> dict[str, Any]:
         data_source_id=tej_source.id,
     )
 
+    actions_raw_text = paths["actions_INFY"].read_text(encoding="utf-8")
+    exchange_dividends = parse_exchange_dividend_evidence(actions_raw_text, expected_symbol="INFY")
+    existing_ca = db.scalars(
+        select(CorporateAction).where(CorporateAction.security_id == infy_sec.id)
+    ).first()
+    if existing_ca is None:
+        ex_ret = prov_service.record_retrieval(
+            db,
+            SourceRetrievalCreate(
+                data_source_id=tej_source.id,
+                retrieval_status="succeeded",
+                source_url=f"{TEJHQ_DATASET_URL}#config=actions&split=train&symbol=INFY",
+                raw_payload=RawPayloadCreate(
+                    content_type="application/json",
+                    raw_content=actions_raw_text,
+                ),
+            ),
+        )
+        prov_service.create_normalized_record(
+            db,
+            NormalizedRecordCreate(
+                data_source_id=tej_source.id,
+                retrieval_id=ex_ret.id,
+                raw_payload_id=ex_ret.raw_payload_id,
+                record_domain="corporate_action_exchange_feed",
+                transformation_id="tejhq_hf_actions.v1",
+                normalization_status="normalized",
+                normalized_data_json={
+                    "dataset": "tejhq/indian-markets",
+                    "config": "actions",
+                    "split": "train",
+                    "symbol": "INFY",
+                    "dividend_dates": sorted(d.isoformat() for d in exchange_dividends),
+                },
+            ),
+        )
+
     infy_divs_added = 0
     for ev in INFY_DIVIDEND_EVENTS:
         ev_html = paths[ev["filename"]].read_text(encoding="utf-8", errors="replace")
@@ -990,6 +1156,7 @@ def run_pilot_ingestion(db: Session, raw_dir: Path = RAW_DIR) -> dict[str, Any]:
             published_at=ev["published_at"],
             raw_html=ev_html,
             expected_pattern=ev["expected_pattern"],
+            exchange_evidence=exchange_dividends.get(ev["ex_date"]),
             notes=ev["notes"],
         ):
             infy_divs_added += 1

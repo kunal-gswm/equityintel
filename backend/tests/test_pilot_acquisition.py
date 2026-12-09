@@ -20,10 +20,12 @@ from app.quality.models import ValidationResult
 from scripts.acquire_pilot_data import (
     INFY_DIVIDEND_EVENTS,
     parse_dividend_record_date,
+    parse_exchange_dividend_evidence,
     parse_infy_indas_html,
     parse_ireda_pib_fy24,
     parse_ireda_pib_fy25,
     run_pilot_ingestion,
+    validate_and_reconstruct_market_pages,
     validate_market_dataset_rows,
 )
 
@@ -164,6 +166,61 @@ def _create_raw_fixtures(raw_dir: Path) -> None:
     }
     for ev in INFY_DIVIDEND_EVENTS:
         (raw_dir / ev["filename"]).write_text(div_texts[ev["filename"]], encoding="utf-8")
+
+    # Synthetic exchange corporate-action feed fixture matching TejHQ actions schema
+    synthetic_actions = {
+        "rows": [
+            {
+                "row": {
+                    "exchange": "NSE",
+                    "symbol": "INFY",
+                    "type": "dividend",
+                    "ex_date": "2024-05-31",
+                    "record_date": "2024-05-31",
+                    "cash_amount": 28.0,
+                    "raw_subject": (
+                        "AGM/Special Dividend - Rs 8 Per Share /Dividend - Rs 20 Per Share"
+                    ),
+                }
+            },
+            {
+                "row": {
+                    "exchange": "NSE",
+                    "symbol": "INFY",
+                    "type": "dividend",
+                    "ex_date": "2024-10-29",
+                    "record_date": "2024-10-29",
+                    "cash_amount": 21.0,
+                    "raw_subject": "Interim Dividend - Rs 21 Per Share",
+                }
+            },
+            {
+                "row": {
+                    "exchange": "NSE",
+                    "symbol": "INFY",
+                    "type": "dividend",
+                    "ex_date": "2025-05-30",
+                    "record_date": "2025-05-30",
+                    "cash_amount": 22.0,
+                    "raw_subject": "Dividend - Rs 22 Per Share",
+                }
+            },
+            {
+                "row": {
+                    "exchange": "NSE",
+                    "symbol": "INFY",
+                    "type": "dividend",
+                    "ex_date": "2025-10-27",
+                    "record_date": "2025-10-27",
+                    "cash_amount": 23.0,
+                    "raw_subject": "Interim Dividend - Rs 23 Per Share",
+                }
+            },
+        ]
+    }
+    (raw_dir / "tejhq_actions_INFY.json").write_text(
+        json.dumps(synthetic_actions), encoding="utf-8"
+    )
 
     (raw_dir / "ireda_pib_fy25.html").write_text(
         "<html><body>Key Financial Highlights (Standalone) - FY2024-25 vs FY2023-24: "
@@ -378,9 +435,90 @@ def test_incomplete_or_tampered_market_pagination_rejected(
     raw_dir = tmp_path / "pilot_bad_pages"
     _create_raw_fixtures(raw_dir)
     pages_path = raw_dir / "tejhq_nse_INFY_pages.json"
-    pages = json.loads(pages_path.read_text(encoding="utf-8"))
-    # Drop page 1 so total rows (1) != num_rows_total (2)
-    pages_path.write_text(json.dumps(pages[:1]), encoding="utf-8")
+    orig_pages = json.loads(pages_path.read_text(encoding="utf-8"))
+    expected_where = '"symbol"=\'INFY\' AND "year">=2024'
 
+    # 1. Incomplete pagination
+    pages_path.write_text(json.dumps(orig_pages[:1]), encoding="utf-8")
     with pytest.raises(ValueError, match="Incomplete paginated dataset"):
         run_pilot_ingestion(pilot_db, raw_dir=raw_dir)
+
+    # 2. Non-contiguous offset
+    bad_offset = [orig_pages[0], {**orig_pages[1], "offset": 5}]
+    with pytest.raises(ValueError, match="Non-contiguous offset"):
+        validate_and_reconstruct_market_pages(
+            bad_offset, raw_dir=raw_dir, expected_symbol="INFY", expected_where=expected_where
+        )
+
+    # 3. Duplicate offset
+    dup_offset = [orig_pages[0], {**orig_pages[0]}]
+    with pytest.raises(ValueError, match="Duplicate offset"):
+        validate_and_reconstruct_market_pages(
+            dup_offset, raw_dir=raw_dir, expected_symbol="INFY", expected_where=expected_where
+        )
+
+    # 4. Request parameter mismatch
+    bad_params = [{**orig_pages[0], "config": "bse"}, orig_pages[1]]
+    with pytest.raises(ValueError, match="Request parameter mismatch"):
+        validate_and_reconstruct_market_pages(
+            bad_params, raw_dir=raw_dir, expected_symbol="INFY", expected_where=expected_where
+        )
+
+    # 5. Response-body vs manifest total mismatch
+    bad_total_manifest = [orig_pages[0], {**orig_pages[1], "num_rows_total": 99}]
+    with pytest.raises(ValueError, match="Total row count mismatch"):
+        validate_and_reconstruct_market_pages(
+            bad_total_manifest,
+            raw_dir=raw_dir,
+            expected_symbol="INFY",
+            expected_where=expected_where,
+        )
+
+    # 6. Inconsistent num_rows_total across pages (both body and manifest updated on page 1)
+    p1_file = raw_dir / orig_pages[1]["page_file"]
+    p1_body = json.loads(p1_file.read_text(encoding="utf-8"))
+    p1_body["num_rows_total"] = 99
+    p1_bytes = json.dumps(p1_body).encode("utf-8")
+    p1_file.write_bytes(p1_bytes)
+    inconsistent_pages = [
+        orig_pages[0],
+        {
+            **orig_pages[1],
+            "num_rows_total": 99,
+            "sha256": hashlib.sha256(p1_bytes).hexdigest(),
+        },
+    ]
+    with pytest.raises(ValueError, match="Inconsistent num_rows_total"):
+        validate_and_reconstruct_market_pages(
+            inconsistent_pages,
+            raw_dir=raw_dir,
+            expected_symbol="INFY",
+            expected_where=expected_where,
+        )
+
+
+def test_exchange_dividend_evidence_mismatches_stay_unverified(
+    pilot_db: Session, tmp_path: Path
+) -> None:
+    raw_dir = tmp_path / "pilot_bad_exchange_div"
+    _create_raw_fixtures(raw_dir)
+    actions_path = raw_dir / "tejhq_actions_INFY.json"
+    data = json.loads(actions_path.read_text(encoding="utf-8"))
+    # Mutate 2024-10-29 to wrong type, 2025-05-30 to wrong record_date, drop 2025-10-27
+    data["rows"][1]["row"]["type"] = "bonus"
+    data["rows"][2]["row"]["record_date"] = "2025-05-29"
+    data["rows"] = data["rows"][:3]
+    actions_path.write_text(json.dumps(data), encoding="utf-8")
+
+    parsed_ex = parse_exchange_dividend_evidence(actions_path.read_text(encoding="utf-8"))
+    assert date(2024, 5, 31) in parsed_ex
+    assert date(2024, 10, 29) not in parsed_ex
+
+    run_pilot_ingestion(pilot_db, raw_dir=raw_dir)
+    divs = {
+        d.ex_date: d.verification_status for d in pilot_db.scalars(select(CorporateAction)).all()
+    }
+    assert divs[date(2024, 5, 31)] == "verified"
+    assert divs[date(2024, 10, 29)] == "unverified"
+    assert divs[date(2025, 5, 30)] == "unverified"
+    assert divs[date(2025, 10, 27)] == "unverified"
