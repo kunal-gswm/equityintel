@@ -305,6 +305,19 @@ def parse_reference_csv(
     return total_rows, valid_rows, errors
 
 
+def _validate_source_licensing(source: DataSource) -> None:
+    if source.licensing_status == "prohibited":
+        raise ValidationDomainError(
+            f"cannot ingest security master from prohibited source '{source.provider_name}' "
+            "(licensing_status='prohibited')"
+        )
+    if source.licensing_status == "unknown":
+        raise ValidationDomainError(
+            f"cannot ingest security master from unreviewed source '{source.provider_name}' "
+            "(licensing_status='unknown'); review and classify source licensing before ingestion"
+        )
+
+
 def _get_or_create_reference_source(
     db: Session, exchange: ExchangeCode, data_source_id: UUID | None
 ) -> DataSource:
@@ -312,10 +325,7 @@ def _get_or_create_reference_source(
         source = db.get(DataSource, data_source_id)
         if source is None:
             raise NotFoundError(f"data_source {data_source_id} not found")
-        if source.licensing_status == "prohibited":
-            raise ValidationDomainError(
-                f"cannot ingest security master from prohibited source '{source.provider_name}'"
-            )
+        _validate_source_licensing(source)
         return source
 
     provider_name = DEFAULT_NSE_SOURCE_NAME if exchange == "NSE" else DEFAULT_BSE_SOURCE_NAME
@@ -323,10 +333,7 @@ def _get_or_create_reference_source(
         select(DataSource).where(DataSource.provider_name == provider_name)
     ).first()
     if existing is not None:
-        if existing.licensing_status == "prohibited":
-            raise ValidationDomainError(
-                f"cannot ingest security master from prohibited source '{existing.provider_name}'"
-            )
+        _validate_source_licensing(existing)
         return existing
 
     source = DataSource(
@@ -461,28 +468,6 @@ def ingest_security_master(
     effective_date = payload.as_of_date or now_utc.date()
 
     for row in valid_rows:
-        isin_issuer = db.get(IsinIssuer, row.isin)
-        if isin_issuer is not None:
-            company_id = isin_issuer.company_id
-        else:
-            existing_company = db.scalars(
-                select(Company).where(func.lower(Company.legal_name) == row.company_name.lower())
-            ).first()
-            if existing_company is not None:
-                company_id = existing_company.id
-            else:
-                new_company = Company(
-                    legal_name=row.company_name,
-                    common_name=row.company_name,
-                )
-                db.add(new_company)
-                db.flush()
-                company_id = new_company.id
-                created_companies += 1
-
-            db.add(IsinIssuer(isin=row.isin, company_id=company_id))
-            db.flush()
-
         existing_by_isin = db.scalars(
             select(Security).where(
                 Security.exchange == row.exchange,
@@ -532,6 +517,30 @@ def ingest_security_master(
                         )
                     )
                     continue
+
+            isin_issuer = db.get(IsinIssuer, row.isin)
+            if isin_issuer is not None:
+                company_id = isin_issuer.company_id
+            else:
+                existing_company = db.scalars(
+                    select(Company).where(
+                        func.lower(Company.legal_name) == row.company_name.lower()
+                    )
+                ).first()
+                if existing_company is not None:
+                    company_id = existing_company.id
+                else:
+                    new_company = Company(
+                        legal_name=row.company_name,
+                        common_name=row.company_name,
+                    )
+                    db.add(new_company)
+                    db.flush()
+                    company_id = new_company.id
+                    created_companies += 1
+
+                db.add(IsinIssuer(isin=row.isin, company_id=company_id))
+                db.flush()
 
             db.add(
                 Security(
@@ -604,6 +613,40 @@ def ingest_security_master(
         else:
             unchanged_securities += 1
 
+    if payload.fail_on_invalid and errors:
+        _record_failed_retrieval(
+            db,
+            source_id=source.id,
+            source_reference=source_ref,
+            error_detail=f"{len(errors)} invalid row(s) rejected with fail_on_invalid=true",
+        )
+        raise ValidationDomainError(
+            f"security-master ingestion rejected {len(errors)} invalid row(s): {errors[0].reason}"
+        )
+
+    accepted_rows = created_securities + updated_securities + unchanged_securities
+    rejected_rows = len(errors)
+    final_meta = {
+        "workflow": "security_master_ingestion",
+        "exchange": payload.exchange,
+        "total_rows": total_rows,
+        "accepted_rows": accepted_rows,
+        "rejected_rows": rejected_rows,
+    }
+    retrieval.retrieval_status = "succeeded" if rejected_rows == 0 else "partial"
+    retrieval.metadata_json = final_meta
+    normalized_record.normalization_status = "normalized" if rejected_rows == 0 else "partial"
+    normalized_record.normalized_data_json = {
+        "exchange": payload.exchange,
+        "total_rows": total_rows,
+        "accepted_rows": accepted_rows,
+        "rejected_rows": rejected_rows,
+    }
+    normalized_record.notes = (
+        f"{payload.exchange} reference ingestion "
+        f"({accepted_rows} accepted, {rejected_rows} rejected)"
+    )
+
     db.commit()
 
     return SecurityMasterIngestionReport(
@@ -613,8 +656,8 @@ def ingest_security_master(
         payload_checksum=checksum,
         exchange=payload.exchange,
         total_rows=total_rows,
-        valid_rows=len(valid_rows),
-        invalid_rows=len(errors),
+        valid_rows=accepted_rows,
+        invalid_rows=rejected_rows,
         created_companies=created_companies,
         created_securities=created_securities,
         updated_securities=updated_securities,

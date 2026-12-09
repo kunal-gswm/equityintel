@@ -202,3 +202,141 @@ BADSYM,Invalid Co,EQ,25-AUG-2004,BADISIN
     assert db.scalar(select(IsinIssuer)) is None
     assert db.scalar(select(Company)) is None
     assert db.scalar(select(Security)) is None
+
+
+def test_db_conflict_leaves_no_orphan_issuer_and_updates_provenance(
+    db_and_client: tuple[Session, TestClient],
+) -> None:
+    db, _ = db_and_client
+
+    first = ingest_security_master(
+        db,
+        SecurityMasterIngestRequest(exchange="NSE", csv_content=NSE_SAMPLE_CSV),
+    )
+    first_retrieval = db.get(SourceRetrieval, first.retrieval_id)
+    first_norm = db.scalar(
+        select(NormalizedRecord).where(NormalizedRecord.retrieval_id == first.retrieval_id)
+    )
+    assert first_retrieval is not None
+    assert first_retrieval.retrieval_status == "succeeded"
+    assert first_norm is not None
+    assert first_norm.normalization_status == "normalized"
+
+    conflict_and_valid_csv = (
+        "SYMBOL,NAME OF COMPANY,SERIES,DATE OF LISTING,ISIN NUMBER\n"
+        "TCS,Conflict Corp Limited,EQ,01-JAN-2020,INE999A01010\n"
+        "WIPRO,Wipro Limited,EQ,10-MAY-1995,INE075A01022\n"
+    )
+    partial_report = ingest_security_master(
+        db,
+        SecurityMasterIngestRequest(exchange="NSE", csv_content=conflict_and_valid_csv),
+    )
+    assert partial_report.total_rows == 2
+    assert partial_report.valid_rows == 1
+    assert partial_report.invalid_rows == 1
+    assert partial_report.created_companies == 1
+    assert partial_report.created_securities == 1
+    assert len(partial_report.errors) == 1
+    assert partial_report.errors[0].isin == "INE999A01010"
+
+    # Conflicting row left no orphan Company, IsinIssuer, or Security
+    assert (
+        db.scalar(select(Company).where(Company.legal_name == "Conflict Corp Limited"))
+        is None
+    )
+    assert db.get(IsinIssuer, "INE999A01010") is None
+    assert db.scalar(select(Security).where(Security.isin == "INE999A01010")) is None
+
+    # Valid row in same batch was persisted
+    assert db.scalar(select(Security).where(Security.symbol == "WIPRO")) is not None
+
+    # Provenance statuses and counts match final ingestion outcome
+    partial_retrieval = db.get(SourceRetrieval, partial_report.retrieval_id)
+    partial_norm = db.scalar(
+        select(NormalizedRecord).where(
+            NormalizedRecord.retrieval_id == partial_report.retrieval_id
+        )
+    )
+    assert partial_retrieval is not None
+    assert partial_retrieval.retrieval_status == "partial"
+    assert partial_retrieval.metadata_json is not None
+    assert partial_retrieval.metadata_json["total_rows"] == 2
+    assert partial_retrieval.metadata_json["accepted_rows"] == 1
+    assert partial_retrieval.metadata_json["rejected_rows"] == 1
+
+    assert partial_norm is not None
+    assert partial_norm.normalization_status == "partial"
+    assert partial_norm.normalized_data_json["accepted_rows"] == 1
+    assert partial_norm.normalized_data_json["rejected_rows"] == 1
+
+    # fail_on_invalid=True rolls back entire batch on DB-level conflict
+    atomic_conflict_csv = (
+        "SYMBOL,NAME OF COMPANY,SERIES,DATE OF LISTING,ISIN NUMBER\n"
+        "HCLTECH,HCL Technologies Limited,EQ,11-JAN-2000,INE860A01027\n"
+        "TCS,Another Conflict Corp,EQ,01-JAN-2020,INE888A01019\n"
+    )
+    with pytest.raises(ValidationDomainError, match="invalid row"):
+        ingest_security_master(
+            db,
+            SecurityMasterIngestRequest(
+                exchange="NSE",
+                csv_content=atomic_conflict_csv,
+                fail_on_invalid=True,
+            ),
+        )
+    assert db.scalar(select(Security).where(Security.symbol == "HCLTECH")) is None
+    assert db.scalar(select(Company).where(Company.legal_name == "Another Conflict Corp")) is None
+
+
+def test_licensing_policy_rejects_unknown_and_prohibited_allows_restricted_and_permitted(
+    db_and_client: tuple[Session, TestClient],
+) -> None:
+    db, _ = db_and_client
+
+    unknown_src = DataSource(
+        provider_name="Unreviewed Master",
+        source_type="REFERENCE_MASTER",
+        licensing_status="unknown",
+    )
+    restricted_src = DataSource(
+        provider_name="Restricted Master",
+        source_type="REFERENCE_MASTER",
+        licensing_status="restricted",
+    )
+    permitted_src = DataSource(
+        provider_name="Permitted Master",
+        source_type="REFERENCE_MASTER",
+        licensing_status="permitted",
+    )
+    db.add_all([unknown_src, restricted_src, permitted_src])
+    db.commit()
+
+    with pytest.raises(ValidationDomainError, match="unreviewed source"):
+        ingest_security_master(
+            db,
+            SecurityMasterIngestRequest(
+                data_source_id=unknown_src.id,
+                exchange="NSE",
+                csv_content=NSE_SAMPLE_CSV,
+            ),
+        )
+
+    restricted_report = ingest_security_master(
+        db,
+        SecurityMasterIngestRequest(
+            data_source_id=restricted_src.id,
+            exchange="NSE",
+            csv_content=NSE_SAMPLE_CSV,
+        ),
+    )
+    assert restricted_report.valid_rows == 3
+
+    permitted_report = ingest_security_master(
+        db,
+        SecurityMasterIngestRequest(
+            data_source_id=permitted_src.id,
+            exchange="NSE",
+            csv_content=NSE_SAMPLE_CSV,
+        ),
+    )
+    assert permitted_report.unchanged_securities == 3
