@@ -29,6 +29,7 @@ next-env.d.ts
 logs/
 tmp/
 temp/
+backend/data/
 
 # OS / Editor
 .DS_Store
