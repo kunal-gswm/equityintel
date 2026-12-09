@@ -30,6 +30,7 @@ logs/
 tmp/
 temp/
 backend/data/
+backend/tests/fixtures/t22_actual_pilot/tejhq/
 
 # OS / Editor
 .DS_Store

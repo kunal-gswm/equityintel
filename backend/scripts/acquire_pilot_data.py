@@ -1326,7 +1326,7 @@ def run_pilot_ingestion(db: Session, raw_dir: Path = RAW_DIR) -> dict[str, Any]:
             date(2023, 4, 1),
             date(2024, 3, 31),
             "2023-24",
-            datetime(2024, 4, 18, 12, 0, tzinfo=UTC),
+            datetime(2025, 4, 17, 12, 0, tzinfo=UTC),
         ),
     ):
         m = infy_parsed[fy_key]

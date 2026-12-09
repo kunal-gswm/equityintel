@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import io
+import re
+import shutil
 from collections.abc import Generator
 from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal
@@ -40,6 +42,10 @@ from app.valuations.schemas import ValuationCalculateRequest
 from scripts.acquire_pilot_data import run_pilot_ingestion
 
 ACTUAL_RAW_DIR = Path(__file__).resolve().parent / "fixtures" / "t22_actual_pilot"
+TEJHQ_CACHE_DIR = ACTUAL_RAW_DIR / "tejhq"
+VALIDATION_REPORT_PATH = (
+    Path(__file__).resolve().parents[2] / "docs" / "validation" / "T22_END_TO_END_PILOT.md"
+)
 AS_OF_PILOT = date(2026, 12, 8)
 EXPECTED_SECTION_ORDER = [
     "cover",
@@ -71,15 +77,25 @@ REQUIRED_RAW_FILES = [
 
 @pytest.fixture()
 def pilot_e2e_db(tmp_path: Path) -> Generator[Session, None, None]:
-    """Create an isolated SQLite DB from tracked actual pilot artifacts (no synthetic fallback)."""
+    """Create an isolated SQLite DB from tracked public filings + prepared TejHQ cache."""
     manifest_path = ACTUAL_RAW_DIR / "SHA256SUMS.txt"
-    if not ACTUAL_RAW_DIR.is_dir() or not manifest_path.is_file():
+    tejhq_manifest_path = ACTUAL_RAW_DIR / "TEJHQ_SHA256SUMS.txt"
+    if (
+        not ACTUAL_RAW_DIR.is_dir()
+        or not manifest_path.is_file()
+        or not tejhq_manifest_path.is_file()
+    ):
+        pytest.fail(f"Tracked T22 actual pilot fixtures or manifests missing: {ACTUAL_RAW_DIR}")
+    if not TEJHQ_CACHE_DIR.is_dir():
         pytest.fail(
-            f"Tracked T22 actual pilot fixtures or SHA256SUMS.txt missing: {ACTUAL_RAW_DIR}"
+            "TejHQ dataset artifacts are not redistributed in Git due to upstream "
+            "exchange-public-data terms. Run 'cd backend && uv run python -m "
+            "scripts.prepare_t22_fixtures' to fetch and verify pinned SHA-256 checksums."
         )
-    missing_files = [f for f in REQUIRED_RAW_FILES if not (ACTUAL_RAW_DIR / f).is_file()]
-    if missing_files:
-        pytest.fail(f"Actual pilot raw artifacts missing: {missing_files}")
+
+    staged_raw = tmp_path / "pilot_raw"
+    staged_raw.mkdir(parents=True, exist_ok=True)
+
     for line in manifest_path.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
@@ -88,13 +104,44 @@ def pilot_e2e_db(tmp_path: Path) -> Generator[Session, None, None]:
         assert artifact.is_file(), f"Manifest artifact missing: {fname}"
         actual_sha = hashlib.sha256(artifact.read_bytes()).hexdigest()
         assert actual_sha == expected_sha, f"Checksum mismatch for {fname}"
+        shutil.copy2(artifact, staged_raw / fname)
+
+    for line in tejhq_manifest_path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        expected_sha, fname = line.split(None, 1)
+        artifact = TEJHQ_CACHE_DIR / fname
+        if not artifact.is_file():
+            pytest.fail(
+                f"Prepared TejHQ artifact missing ({fname}). "
+                "Run 'cd backend && uv run python -m scripts.prepare_t22_fixtures'."
+            )
+        actual_sha = hashlib.sha256(artifact.read_bytes()).hexdigest()
+        assert actual_sha == expected_sha, f"Checksum mismatch for {fname}"
+        shutil.copy2(artifact, staged_raw / fname)
+
+    for derived_name in (
+        "tejhq_nse_IREDA_pages.json",
+        "tejhq_nse_IREDA.json",
+        "tejhq_nse_INFY_pages.json",
+        "tejhq_nse_INFY.json",
+        "tejhq_actions_INFY_pages.json",
+        "tejhq_actions_INFY.json",
+    ):
+        derived = TEJHQ_CACHE_DIR / derived_name
+        if not derived.is_file():
+            pytest.fail(
+                f"Prepared TejHQ manifest/combined file missing ({derived_name}). "
+                "Run 'cd backend && uv run python -m scripts.prepare_t22_fixtures'."
+            )
+        shutil.copy2(derived, staged_raw / derived_name)
 
     db_path = tmp_path / "t22_actual_pilot.db"
     engine = create_db_engine(f"sqlite:///{db_path.as_posix()}")
     Base.metadata.create_all(engine)
     session_factory = create_session_factory(engine)
     db = session_factory()
-    run_pilot_ingestion(db, raw_dir=ACTUAL_RAW_DIR)
+    run_pilot_ingestion(db, raw_dir=staged_raw)
     try:
         yield db
     finally:
@@ -173,7 +220,8 @@ def test_t22_actual_pilot_fixture_and_provenance(pilot_e2e_db: Session) -> None:
         ("2023-24", "consolidated", date(2024, 3, 31)),
         ("2024-25", "consolidated", date(2025, 3, 31)),
     ]
-    assert infy_periods[0].published_at == datetime(2024, 4, 18, 12, 0)
+    # Both FY25 and comparative FY24 come from 0001067491-25-000008/exv99w03.htm (filed 2025-04-17)
+    assert infy_periods[0].published_at == datetime(2025, 4, 17, 12, 0)
     assert infy_periods[1].published_at == datetime(2025, 4, 17, 12, 0)
 
     # Infosys: 4 verified dividend records + special-dividend uniqueness limitation documented
@@ -251,7 +299,7 @@ def test_t22_actual_pilot_fixture_and_provenance(pilot_e2e_db: Session) -> None:
     assert "'INFY'" in (actions_recs[0].normalized_data_json.get("where") or "")
     assert "config=actions" in (actions_recs[0].normalized_data_json.get("source_url") or "")
     act_sha = hashlib.sha256(
-        (ACTUAL_RAW_DIR / "tejhq_actions_INFY_page_0.json").read_bytes()
+        (TEJHQ_CACHE_DIR / "tejhq_actions_INFY_page_0.json").read_bytes()
     ).hexdigest()
     assert act_ret.payload_checksum == act_rp.payload_checksum == act_sha
 
@@ -279,7 +327,7 @@ def test_t22_actual_pilot_fixture_and_provenance(pilot_e2e_db: Session) -> None:
             ret, rp = _raw_for_retrieval(rec.retrieval_id)
             assert f"offset={off}" in (rec.normalized_data_json.get("source_url") or "")
             page_sha = hashlib.sha256(
-                (ACTUAL_RAW_DIR / f"tejhq_nse_{sym}_page_{off}.json").read_bytes()
+                (TEJHQ_CACHE_DIR / f"tejhq_nse_{sym}_page_{off}.json").read_bytes()
             ).hexdigest()
             assert ret.payload_checksum == rp.payload_checksum == page_sha
             assert rec.normalized_data_json["sha256"] == page_sha
@@ -704,14 +752,22 @@ def test_t22_temporal_integrity_reports_pdf_and_reproducibility(pilot_e2e_db: Se
             FinancialPeriod.company_id == ireda.id, FinancialPeriod.fiscal_year == "2024-25"
         )
     )
-    in_fy24 = pilot_e2e_db.scalar(
+    in_fy25 = pilot_e2e_db.scalar(
         select(FinancialPeriod).where(
-            FinancialPeriod.company_id == infy.id, FinancialPeriod.fiscal_year == "2023-24"
+            FinancialPeriod.company_id == infy.id, FinancialPeriod.fiscal_year == "2024-25"
         )
     )
-    assert ir_fy25 is not None and in_fy24 is not None
+    assert ir_fy25 is not None and in_fy25 is not None
     assert hist_ireda.input_snapshot_json["financial_period_id"] == str(ir_fy25.id)
-    assert hist_infy.input_snapshot_json["financial_period_id"] == str(in_fy24.id)
+    # Both Infosys periods were published in 2025-04-17 FY25 filing -> excluded at 2025-04-16
+    assert hist_infy.input_snapshot_json["financial_period_id"] is None
+
+    hist_infy_apr18 = rep_svc.generate_research_report(
+        pilot_e2e_db,
+        infy.id,
+        ResearchReportGenerateRequest(as_of_date=date(2025, 4, 18), security_id=infy_sec.id),
+    )
+    assert hist_infy_apr18.input_snapshot_json["financial_period_id"] == str(in_fy25.id)
 
     # Both companies: full report, PDF/API parity, and T21 reproducibility
     def _override_db() -> Generator[Session, None, None]:
@@ -810,3 +866,25 @@ def test_t22_temporal_integrity_reports_pdf_and_reproducibility(pilot_e2e_db: Se
             assert "[CALCULATED RESULT]" in pdf_text
     finally:
         app.dependency_overrides.clear()
+
+
+def test_t22_validation_report_checksums_match_manifests() -> None:
+    """Every 64-hex SHA-256 documented in T22_END_TO_END_PILOT.md must match manifests."""
+    report_text = VALIDATION_REPORT_PATH.read_text(encoding="utf-8")
+    allowed_hashes: set[str] = set()
+    for manifest in (ACTUAL_RAW_DIR / "SHA256SUMS.txt", ACTUAL_RAW_DIR / "TEJHQ_SHA256SUMS.txt"):
+        for line in manifest.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                sha, _ = line.split(None, 1)
+                allowed_hashes.add(sha)
+    # Include UTF-8 normalized RawPayload checksums for IREDA PIB HTML releases
+    for html_name in ("ireda_pib_fy24.html", "ireda_pib_fy25.html"):
+        allowed_hashes.add(
+            hashlib.sha256(
+                (ACTUAL_RAW_DIR / html_name).read_text(encoding="utf-8").encode("utf-8")
+            ).hexdigest()
+        )
+    doc_hashes = set(re.findall(r"\b[0-9a-f]{64}\b", report_text))
+    assert len(doc_hashes) >= 10
+    unknown = doc_hashes - allowed_hashes
+    assert not unknown, f"Report contains checksums not matching manifests: {unknown}"
