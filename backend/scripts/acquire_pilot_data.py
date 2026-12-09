@@ -71,10 +71,10 @@ INFY_DIVIDEND_EVENTS: tuple[dict[str, Any], ...] = (
         "filename": "infy_div_2024_05_31.htm",
         "url": ("https://www.sec.gov/Archives/edgar/data/1067491/000106749124000014/exv99w03.htm"),
         "published_at": datetime(2024, 4, 18, 12, 0, tzinfo=UTC),
-        "expected_pattern": r"final\s+dividend[^\d]{0,40}20",
+        "expected_pattern": r"final\s+dividend\s+of\s+[^0-9]{0,5}20",
         "notes": (
-            "FY24 Final Dividend INR 20.00/share (SEC 6-K 0001067491-24-000014). "
-            "Special Dividend INR 8.00/share also had ex_date 2024-05-31 but cannot be "
+            "FY24 Final Dividend INR 20.00/share (SEC 6-K 0001067491-24-000014 exv99w03.htm). "
+            "Special Dividend INR 8.00/share also had record/ex_date 2024-05-31 but cannot be "
             "stored separately under unique (security_id, ex_date, action_type)."
         ),
     },
@@ -82,28 +82,32 @@ INFY_DIVIDEND_EVENTS: tuple[dict[str, Any], ...] = (
         "ex_date": date(2024, 10, 29),
         "cash_amount": Decimal("21.00"),
         "filename": "infy_div_2024_10_29.htm",
-        "url": ("https://www.sec.gov/Archives/edgar/data/1067491/000106749124000032/exv99w02.htm"),
+        "url": ("https://www.sec.gov/Archives/edgar/data/1067491/000106749124000032/exv99w03.htm"),
         "published_at": datetime(2024, 10, 17, 12, 0, tzinfo=UTC),
-        "expected_pattern": r"interim\s+dividend[^\d]{0,40}21",
-        "notes": "FY25 Interim Dividend INR 21.00/share (SEC 6-K 0001067491-24-000032).",
+        "expected_pattern": r"interim\s+dividend\s+of\s+[^0-9]{0,5}21",
+        "notes": (
+            "FY25 Interim Dividend INR 21.00/share (SEC 6-K 0001067491-24-000032 exv99w03.htm)."
+        ),
     },
     {
         "ex_date": date(2025, 5, 30),
         "cash_amount": Decimal("22.00"),
         "filename": "infy_div_2025_05_30.htm",
-        "url": ("https://www.sec.gov/Archives/edgar/data/1067491/000106749125000008/exv99w02.htm"),
+        "url": ("https://www.sec.gov/Archives/edgar/data/1067491/000106749125000008/exv99w03.htm"),
         "published_at": datetime(2025, 4, 17, 12, 0, tzinfo=UTC),
-        "expected_pattern": r"final\s+dividend[^\d]{0,40}22",
-        "notes": "FY25 Final Dividend INR 22.00/share (SEC 6-K 0001067491-25-000008).",
+        "expected_pattern": r"final\s+dividend\s+of\s+[^0-9]{0,5}22",
+        "notes": "FY25 Final Dividend INR 22.00/share (SEC 6-K 0001067491-25-000008 exv99w03.htm).",
     },
     {
         "ex_date": date(2025, 10, 27),
         "cash_amount": Decimal("23.00"),
         "filename": "infy_div_2025_10_27.htm",
-        "url": ("https://www.sec.gov/Archives/edgar/data/1067491/000106749125000034/exv99w02.htm"),
+        "url": ("https://www.sec.gov/Archives/edgar/data/1067491/000106749125000034/exv99w03.htm"),
         "published_at": datetime(2025, 10, 16, 12, 0, tzinfo=UTC),
-        "expected_pattern": r"interim\s+dividend[^\d]{0,40}23",
-        "notes": "FY26 Interim Dividend INR 23.00/share (SEC 6-K 0001067491-25-000034).",
+        "expected_pattern": r"interim\s+dividend\s+of\s+[^0-9]{0,5}23",
+        "notes": (
+            "FY26 Interim Dividend INR 23.00/share (SEC 6-K 0001067491-25-000034 exv99w03.htm)."
+        ),
     },
 )
 
@@ -170,10 +174,14 @@ def ensure_raw_files(raw_dir: Path = RAW_DIR) -> dict[str, Path]:
 
     for sym in ("IREDA", "INFY"):
         target = raw_dir / f"tejhq_nse_{sym}.json"
-        if not target.exists():
+        pages_manifest = raw_dir / f"tejhq_nse_{sym}_pages.json"
+        if not target.exists() or not pages_manifest.exists():
             all_rows: list[dict[str, Any]] = []
+            page_records: list[dict[str, Any]] = []
             offset = 0
+            length = 100
             where_clause = f'"symbol"=\'{sym}\' AND "year">=2024'
+            num_rows_total: int | None = None
             while True:
                 resp = _get_with_retry(
                     "https://datasets-server.huggingface.co/filter",
@@ -183,21 +191,54 @@ def ensure_raw_files(raw_dir: Path = RAW_DIR) -> dict[str, Path]:
                         "split": "train",
                         "where": where_clause,
                         "offset": offset,
-                        "length": 100,
+                        "length": length,
                     },
                     timeout=30,
                 )
+                raw_bytes = resp.content
                 data = resp.json()
                 rows = [x["row"] for x in data.get("rows", [])]
+                if num_rows_total is None:
+                    num_rows_total = int(data.get("num_rows_total", 0))
+                    if num_rows_total <= 0:
+                        raise ValueError(f"Empty dataset returned for {sym}.")
                 if not rows:
-                    break
+                    raise ValueError(
+                        f"Incomplete pagination for {sym}: got 0 rows at offset={offset} "
+                        f"out of {num_rows_total}."
+                    )
+                page_fn = f"tejhq_nse_{sym}_page_{offset}.json"
+                (raw_dir / page_fn).write_bytes(raw_bytes)
+                page_records.append(
+                    {
+                        "page_file": page_fn,
+                        "dataset": "tejhq/indian-markets",
+                        "config": "nse",
+                        "split": "train",
+                        "where": where_clause,
+                        "offset": offset,
+                        "length": length,
+                        "returned_rows": len(rows),
+                        "num_rows_total": num_rows_total,
+                        "http_status": resp.status_code,
+                        "source_url": str(resp.url),
+                        "retrieved_at": datetime.now(UTC).isoformat(),
+                        "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+                    }
+                )
                 all_rows.extend(rows)
                 offset += len(rows)
-                if offset >= data.get("num_rows_total", 0):
+                if offset >= num_rows_total:
                     break
                 time.sleep(0.2)
+            if len(all_rows) != num_rows_total:
+                raise ValueError(
+                    f"Row count mismatch for {sym}: expected {num_rows_total}, got {len(all_rows)}."
+                )
+            pages_manifest.write_text(json.dumps(page_records, indent=2), encoding="utf-8")
             target.write_text(json.dumps(all_rows, indent=2), encoding="utf-8")
         paths[f"nse_{sym}"] = target
+        paths[f"nse_{sym}_pages"] = pages_manifest
 
     infy_htm = raw_dir / "infy_indas_fy25_exv99w03.htm"
     if not infy_htm.exists():
@@ -676,6 +717,21 @@ def _ingest_period_if_absent(
     return period, True
 
 
+def parse_dividend_record_date(raw_html: str) -> date | None:
+    """Extract an explicitly stated dividend record date from an Infosys 6-K HTML filing."""
+    plain = _strip_html(raw_html)
+    m = re.search(
+        r"record\s+date\s+for\s+the\s+(?:purpose\s+of\s+the\s+)?payment\s+"
+        r"(?:of\s+(?:final(?:\s+and\s+special)?\s+)?dividend\s+)?is\s+"
+        r"([A-Za-z]+\s+\d{1,2},\s+\d{4})",
+        plain,
+        re.IGNORECASE,
+    )
+    if not m:
+        return None
+    return datetime.strptime(m.group(1), "%B %d, %Y").date()
+
+
 def _register_dividend_if_absent(
     db: Session,
     *,
@@ -700,7 +756,9 @@ def _register_dividend_if_absent(
         return False
 
     plain = _strip_html(raw_html)
-    is_verified = bool(re.search(expected_pattern, plain, re.IGNORECASE))
+    amount_ok = bool(re.search(expected_pattern, plain, re.IGNORECASE))
+    parsed_record_date = parse_dividend_record_date(raw_html)
+    is_verified = amount_ok and parsed_record_date is not None
     ca_service.register_corporate_action(
         db,
         CorporateActionCreate(
@@ -708,7 +766,7 @@ def _register_dividend_if_absent(
             data_source_id=data_source_id,
             action_type="DIVIDEND",
             ex_date=ex_date,
-            record_date=ex_date,
+            record_date=parsed_record_date,
             cash_amount=cash_amount,
             currency="INR",
             verification_status="verified" if is_verified else "unverified",
@@ -725,61 +783,84 @@ def _ingest_market_from_raw_json(
     db: Session,
     *,
     raw_path: Path,
+    pages_manifest_path: Path,
     security: Security,
     data_source_id: UUID,
 ) -> Any:
-    raw_json_text = raw_path.read_text(encoding="utf-8")
-    rows = json.loads(raw_json_text)
+    pages_meta = json.loads(pages_manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(pages_meta, list) or not pages_meta:
+        raise ValueError(f"Missing or empty pages manifest for {security.symbol}.")
+
+    reconstructed_rows: list[dict[str, Any]] = []
+    expected_total: int | None = None
+    for page in pages_meta:
+        if page.get("http_status") != 200:
+            raise ValueError(
+                f"Page {page.get('page_file')} did not succeed (HTTP {page.get('http_status')})."
+            )
+        page_file = raw_path.parent / str(page["page_file"])
+        raw_bytes = page_file.read_bytes()
+        actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+        if actual_sha != page.get("sha256"):
+            raise ValueError(f"SHA-256 mismatch on raw market API page {page_file.name}.")
+        payload_obj = json.loads(raw_bytes.decode("utf-8"))
+        page_rows = [x["row"] for x in payload_obj.get("rows", [])]
+        if len(page_rows) != page.get("returned_rows"):
+            raise ValueError(f"Row count mismatch inside page {page_file.name}.")
+        if expected_total is None:
+            expected_total = int(page.get("num_rows_total", 0))
+        reconstructed_rows.extend(page_rows)
+
+    if expected_total is None or len(reconstructed_rows) != expected_total:
+        raise ValueError(
+            f"Incomplete paginated dataset for {security.symbol}: "
+            f"expected {expected_total}, got {len(reconstructed_rows)}."
+        )
+
     start_d, end_d = validate_market_dataset_rows(
-        rows,
+        reconstructed_rows,
         expected_symbol=security.symbol,
         expected_series=security.series or "EQ",
     )
     dataset_ref = f"{TEJHQ_DATASET_URL}#config=nse&split=train&symbol={security.symbol}"
 
-    # Preserve exact upstream JSON response artifact before CSV ingestion when bars are new
+    # Preserve every exact HTTP page response body as its own retrieval + raw payload
     if (
         md_service.query_ohlcv(
             db, security.id, start_date=start_d, end_date=end_d
         ).observed_sessions
         == 0
     ):
-        ret = prov_service.record_retrieval(
-            db,
-            SourceRetrievalCreate(
-                data_source_id=data_source_id,
-                retrieval_status="succeeded",
-                source_url=dataset_ref,
-                published_at=datetime.combine(end_d, datetime.min.time(), tzinfo=UTC),
-                raw_payload=RawPayloadCreate(
-                    content_type="application/json",
-                    raw_content=raw_json_text,
+        for page in pages_meta:
+            page_text = (raw_path.parent / str(page["page_file"])).read_text(encoding="utf-8")
+            ret = prov_service.record_retrieval(
+                db,
+                SourceRetrievalCreate(
+                    data_source_id=data_source_id,
+                    retrieval_status="succeeded",
+                    source_url=str(page["source_url"]),
+                    retrieved_at=datetime.fromisoformat(str(page["retrieved_at"])),
+                    published_at=datetime.combine(end_d, datetime.min.time(), tzinfo=UTC),
+                    raw_payload=RawPayloadCreate(
+                        content_type="application/json",
+                        raw_content=page_text,
+                    ),
                 ),
-            ),
-        )
-        prov_service.create_normalized_record(
-            db,
-            NormalizedRecordCreate(
-                data_source_id=data_source_id,
-                retrieval_id=ret.id,
-                raw_payload_id=ret.raw_payload_id,
-                record_domain="market_data_raw_dataset",
-                transformation_id="tejhq_hf_json.v1",
-                normalization_status="normalized",
-                normalized_data_json={
-                    "dataset": "tejhq/indian-markets",
-                    "config": "nse",
-                    "split": "train",
-                    "symbol": security.symbol,
-                    "start_date": start_d.isoformat(),
-                    "end_date": end_d.isoformat(),
-                    "row_count": len(rows),
-                    "raw_sha256": hashlib.sha256(raw_json_text.encode("utf-8")).hexdigest(),
-                },
-            ),
-        )
+            )
+            prov_service.create_normalized_record(
+                db,
+                NormalizedRecordCreate(
+                    data_source_id=data_source_id,
+                    retrieval_id=ret.id,
+                    raw_payload_id=ret.raw_payload_id,
+                    record_domain="market_data_api_page",
+                    transformation_id="tejhq_hf_page.v1",
+                    normalization_status="normalized",
+                    normalized_data_json=page,
+                ),
+            )
 
-    csv_text, _, _ = _rows_to_nse_csv(rows)
+    csv_text, _, _ = _rows_to_nse_csv(reconstructed_rows)
     return md_service.ingest_daily_ohlcv(
         db,
         MarketDataIngestRequest(
@@ -884,12 +965,14 @@ def run_pilot_ingestion(db: Session, raw_dir: Path = RAW_DIR) -> dict[str, Any]:
     ireda_md = _ingest_market_from_raw_json(
         db,
         raw_path=paths["nse_IREDA"],
+        pages_manifest_path=paths["nse_IREDA_pages"],
         security=ireda_sec,
         data_source_id=tej_source.id,
     )
     infy_md = _ingest_market_from_raw_json(
         db,
         raw_path=paths["nse_INFY"],
+        pages_manifest_path=paths["nse_INFY_pages"],
         security=infy_sec,
         data_source_id=tej_source.id,
     )

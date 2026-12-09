@@ -1,7 +1,9 @@
 """Tests for T22 pilot data acquisition, source validation, mappings, and idempotency."""
 
+import hashlib
 import json
 from collections.abc import Generator
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
@@ -17,6 +19,7 @@ from app.provenance.models import NormalizedRecord, RawPayload, SourceRetrieval
 from app.quality.models import ValidationResult
 from scripts.acquire_pilot_data import (
     INFY_DIVIDEND_EVENTS,
+    parse_dividend_record_date,
     parse_infy_indas_html,
     parse_ireda_pib_fy24,
     parse_ireda_pib_fy25,
@@ -110,13 +113,54 @@ def _create_raw_fixtures(raw_dir: Path) -> None:
             },
         ]
         (raw_dir / f"tejhq_nse_{sym}.json").write_text(json.dumps(rows), encoding="utf-8")
+        # Synthetic 2-page HTTP response fixtures
+        pages_meta = []
+        for idx, row in enumerate(rows):
+            page_body = json.dumps({"rows": [{"row": row}], "num_rows_total": len(rows)}).encode(
+                "utf-8"
+            )
+            page_fn = f"tejhq_nse_{sym}_page_{idx}.json"
+            (raw_dir / page_fn).write_bytes(page_body)
+            pages_meta.append(
+                {
+                    "page_file": page_fn,
+                    "dataset": "tejhq/indian-markets",
+                    "config": "nse",
+                    "split": "train",
+                    "where": f'"symbol"=\'{sym}\' AND "year">=2024',
+                    "offset": idx,
+                    "length": 1,
+                    "returned_rows": 1,
+                    "num_rows_total": len(rows),
+                    "http_status": 200,
+                    "source_url": f"https://datasets-server.huggingface.co/filter?offset={idx}",
+                    "retrieved_at": "2026-12-09T09:00:00+00:00",
+                    "sha256": hashlib.sha256(page_body).hexdigest(),
+                }
+            )
+        (raw_dir / f"tejhq_nse_{sym}_pages.json").write_text(
+            json.dumps(pages_meta), encoding="utf-8"
+        )
 
     (raw_dir / "infy_indas_fy25_exv99w03.htm").write_text(_sample_infy_html(), encoding="utf-8")
     div_texts = {
-        "infy_div_2024_05_31.htm": "<html>Final dividend of 20 per share</html>",
-        "infy_div_2024_10_29.htm": "<html>Interim dividend of 21 per share</html>",
-        "infy_div_2025_05_30.htm": "<html>Final dividend of 22 per share</html>",
-        "infy_div_2025_10_27.htm": "<html>Interim dividend of 23 per share</html>",
+        "infy_div_2024_05_31.htm": (
+            "<html>Final dividend of 20/- per share. "
+            "The record date for the payment of final and special dividend is May 31, 2024.</html>"
+        ),
+        "infy_div_2024_10_29.htm": (
+            "<html>Interim dividend of 21/- per share. "
+            "The record date for the payment is October 29, 2024.</html>"
+        ),
+        "infy_div_2025_05_30.htm": (
+            "<html>Final dividend of 22/- per share. "
+            "The record date for the purpose of the payment of final dividend is "
+            "May 30, 2025.</html>"
+        ),
+        "infy_div_2025_10_27.htm": (
+            "<html>Interim dividend of 23/- per share. "
+            "The record date for the payment is October 27, 2025.</html>"
+        ),
     }
     for ev in INFY_DIVIDEND_EVENTS:
         (raw_dir / ev["filename"]).write_text(div_texts[ev["filename"]], encoding="utf-8")
@@ -241,12 +285,25 @@ def test_pilot_ingestion_provenance_dividends_quality_and_idempotency(
         assert pilot_db.get(SourceRetrieval, n.retrieval_id) is not None
         assert pilot_db.get(RawPayload, n.raw_payload_id) is not None
 
-    # Event-specific dividend provenance
+    # Event-specific dividend provenance + parsed record_date
     divs = list(pilot_db.scalars(select(CorporateAction)).all())
     assert len(divs) == 4
     urls = {pilot_db.get(SourceRetrieval, d.retrieval_id).source_reference for d in divs}
     assert len(urls) == 4
     assert all(d.verification_status == "verified" for d in divs)
+    assert all(d.record_date is not None for d in divs)
+
+    # Multi-page market API raw response provenance (2 pages x 2 symbols = 4 page records)
+    page_records = list(
+        pilot_db.scalars(
+            select(NormalizedRecord).where(NormalizedRecord.record_domain == "market_data_api_page")
+        ).all()
+    )
+    assert len(page_records) == 4
+    for pr in page_records:
+        rp = pilot_db.get(RawPayload, pr.raw_payload_id)
+        assert rp is not None
+        assert rp.payload_checksum == pr.normalized_data_json["sha256"]
 
     # Derived EBIT note & no total_debt on Infosys
     infy_ebits = list(
@@ -280,3 +337,50 @@ def test_pilot_ingestion_provenance_dividends_quality_and_idempotency(
             insuff = sum(1 for r in rules if r.status == "insufficient_data")
             assert passed == 5
             assert insuff == 4
+
+
+def test_dividend_missing_record_date_or_amount_stays_unverified(
+    pilot_db: Session, tmp_path: Path
+) -> None:
+    assert parse_dividend_record_date(
+        "<html>The record date for the payment is October 29, 2024.</html>"
+    ) == date(2024, 10, 29)
+    assert parse_dividend_record_date("<html>No record date disclosed.</html>") is None
+
+    raw_dir = tmp_path / "pilot_unverified"
+    _create_raw_fixtures(raw_dir)
+    # Remove record date from one dividend fixture and mismatch amount on another
+    (raw_dir / "infy_div_2024_10_29.htm").write_text(
+        "<html>Interim dividend of 21/- per share.</html>", encoding="utf-8"
+    )
+    (raw_dir / "infy_div_2025_05_30.htm").write_text(
+        "<html>Final dividend of 99/- per share. "
+        "The record date for the payment is May 30, 2025.</html>",
+        encoding="utf-8",
+    )
+    run_pilot_ingestion(pilot_db, raw_dir=raw_dir)
+
+    d_no_rd = pilot_db.scalars(
+        select(CorporateAction).where(CorporateAction.ex_date == date(2024, 10, 29))
+    ).one()
+    assert d_no_rd.record_date is None
+    assert d_no_rd.verification_status == "unverified"
+
+    d_bad_amt = pilot_db.scalars(
+        select(CorporateAction).where(CorporateAction.ex_date == date(2025, 5, 30))
+    ).one()
+    assert d_bad_amt.verification_status == "unverified"
+
+
+def test_incomplete_or_tampered_market_pagination_rejected(
+    pilot_db: Session, tmp_path: Path
+) -> None:
+    raw_dir = tmp_path / "pilot_bad_pages"
+    _create_raw_fixtures(raw_dir)
+    pages_path = raw_dir / "tejhq_nse_INFY_pages.json"
+    pages = json.loads(pages_path.read_text(encoding="utf-8"))
+    # Drop page 1 so total rows (1) != num_rows_total (2)
+    pages_path.write_text(json.dumps(pages[:1]), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Incomplete paginated dataset"):
+        run_pilot_ingestion(pilot_db, raw_dir=raw_dir)

@@ -58,27 +58,29 @@
 
 ## 4. Dividend Event-Level Evidence (`NSE:INFY`)
 
-| Ex-Date | Type | Amount (INR) | Status | Event-Specific Official SEC EDGAR 6-K Source |
-| :--- | :--- | :--- | :--- | :--- |
-| `2024-05-31` | Final | `20.00` | `verified` | `https://www.sec.gov/Archives/edgar/data/1067491/000106749124000014/exv99w03.htm` (filed `2024-04-18`) |
-| `2024-10-29` | Interim | `21.00` | `verified` | `https://www.sec.gov/Archives/edgar/data/1067491/000106749124000032/exv99w02.htm` (filed `2024-10-17`) |
-| `2025-05-30` | Final | `22.00` | `verified` | `https://www.sec.gov/Archives/edgar/data/1067491/000106749125000008/exv99w02.htm` (filed `2025-04-17`) |
-| `2025-10-27` | Interim | `23.00` | `verified` | `https://www.sec.gov/Archives/edgar/data/1067491/000106749125000034/exv99w02.htm` (filed `2025-10-16`) |
+| Ex-Date | Record Date (Parsed) | Type | Amount (INR) | Status | Event-Specific Official SEC EDGAR 6-K Source |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `2024-05-31` | `2024-05-31` | Final | `20.00` | `verified` | `https://www.sec.gov/Archives/edgar/data/1067491/000106749124000014/exv99w03.htm` (filed `2024-04-18`) |
+| `2024-10-29` | `2024-10-29` | Interim | `21.00` | `verified` | `https://www.sec.gov/Archives/edgar/data/1067491/000106749124000032/exv99w03.htm` (filed `2024-10-17`) |
+| `2025-05-30` | `2025-05-30` | Final | `22.00` | `verified` | `https://www.sec.gov/Archives/edgar/data/1067491/000106749125000008/exv99w03.htm` (filed `2025-04-17`) |
+| `2025-10-27` | `2025-10-27` | Interim | `23.00` | `verified` | `https://www.sec.gov/Archives/edgar/data/1067491/000106749125000034/exv99w03.htm` (filed `2025-10-16`) |
 
-*Limitation:* `corporate_actions` enforces unique `(security_id, ex_date, action_type)`. Infosys's FY24 Special Dividend (`₹8.00` on `2024-05-31`) cannot be stored as a separate `DIVIDEND` row on `2024-05-31` and is recorded in `notes` without silently combining amounts.
+- **Record-date vs. ex-date separation:** `record_date` is parsed directly from each `exv99w03.htm` ("Form of Release to Stock Exchanges") via `parse_dividend_record_date()` and is never copied from `ex_date`. Under SEBI T+1 settlement, `ex_date` equals `record_date` on active NSE trading days (`2024-05-31`, `2024-10-29`, `2025-05-30`, `2025-10-27`). If `record_date` or the expected amount cannot be verified in the HTML, `verification_status` remains `unverified`.
+- *Limitation:* `corporate_actions` enforces unique `(security_id, ex_date, action_type)`. Infosys's FY24 Special Dividend (`₹8.00` on `2024-05-31`) cannot be stored as a separate `DIVIDEND` row on `2024-05-31` and is recorded in `notes` without silently combining amounts.
 
 ---
 
 ## 5. Market Data Dataset Provenance & Validation
 
-- **Dataset:** `tejhq/indian-markets` (`config="nse"`, `split="train"`, `where="\"symbol\"='<SYM>' AND \"year\">=2024"`).
+- **Dataset & Paginated API Requests:** `datasets-server.huggingface.co/filter` over `tejhq/indian-markets` (`config="nse"`, `split="train"`, `where="\"symbol\"='<SYM>' AND \"year\">=2024"`, `length=100`).
+- **Exact Page-Level Response Preservation:** Each of the `16` pagination HTTP responses (`8` pages for `IREDA`, `8` pages for `INFY`, offsets `0..700`) is stored verbatim as its own `RawPayload` (`application/json`) linked to a `SourceRetrieval` (`source_url`, `retrieved_at`, `http_status = 200`) and a `NormalizedRecord` (`record_domain = "market_data_api_page"`) capturing `dataset`, `config`, `split`, `where`, `offset`, `length`, `returned_rows`, `num_rows_total = 729`, and `sha256`.
+- **Raw Responses vs. Normalized Rows:** Raw HTTP response bodies (`tejhq_nse_*_page_*.json`) are preserved separately from the combined normalized row array (`tejhq_nse_*.json`) and the NSE CSV passed to `md_service.ingest_daily_ohlcv()`. Incomplete or checksum-mismatched pagination raises `ValueError` and aborts before ingestion.
 - **Coverage:** `729` unadjusted NSE `EQ` trading sessions (`2024-01-01` to `2026-12-08`) each for `IREDA` and `INFY`.
-- **Pre-Ingestion Validation:** `validate_market_dataset_rows()` checks non-empty list, exact `symbol` and `series == "EQ"`, valid non-duplicate dates, positive OHLC envelope (`low <= min(o, c) <= max(o, c) <= high`), and non-negative integer volume.
-- **Provenance Limitation:** TejHQ is an MIT-licensed secondary aggregation derived from official NSE Bhavcopies; raw JSON responses are preserved as `RawPayload` (`application/json`) alongside the ingested CSV payloads.
+- **Provenance Limitation:** TejHQ is an MIT-licensed secondary aggregation derived from official NSE Bhavcopies.
 
 ---
 
 ## 6. Provenance, Idempotency & Safe Rebuild Strategy
 
-- **Verification on `equityintel.db`:** `26` `raw_payloads` persisted with `0` SHA-256 `payload_checksum` mismatches; `0` broken `normalized_records` links; re-running `python -m scripts.acquire_pilot_data` yields `0` new bars (`729` skipped each), `0` new dividends, and `0` new financial periods.
-- **Safe Correction Strategy:** Historical records are never mutated in-place; when correcting pilot acquisition provenance in local development, rebuild cleanly from Alembic base (`alembic upgrade head` followed by `python -m scripts.acquire_pilot_data`).
+- **Verification on `equityintel.db`:** `28` `raw_payloads` persisted with `0` SHA-256 `payload_checksum` mismatches; `0` broken `normalized_records` links; re-running `python -m scripts.acquire_pilot_data` yields `0` new bars (`729` skipped each), `0` new dividends, and `0` new financial periods.
+- **Safe Correction Strategy:** Historical records are never mutated in-place; when correcting pilot acquisition provenance in local development, remove the local SQLite file, run `alembic upgrade head`, and re-run `python -m scripts.acquire_pilot_data`.
