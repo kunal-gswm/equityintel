@@ -2,12 +2,13 @@
 
 import { useState } from "react";
 import {
-  buildDefaultPdfFilename,
   claimBadgeClass,
   coverageBadgeClass,
+  extractReportOwnSymbol,
   formatClaimLabel,
   formatDisplayValue,
   formatSourceRefEntries,
+  resolveReportPdfFallbackFilename,
   sortSectionsInOrder,
 } from "@/features/reports/formatters";
 import { ApiClientError } from "@/lib/api/client";
@@ -20,7 +21,8 @@ import type {
 
 interface ReportViewerProps {
   report: ResearchReportDetailRead;
-  securitySymbol?: string;
+  selectedSecurityId?: string | null;
+  selectedSecuritySymbol?: string;
 }
 
 function ProvenancePills({ sourceRef }: { sourceRef?: Record<string, unknown> }) {
@@ -360,10 +362,20 @@ function SectionStructuredContent({ section }: { section: ResearchReportSectionR
   return null;
 }
 
-export function ReportViewer({ report, securitySymbol }: ReportViewerProps) {
+export function ReportViewer({
+  report,
+  selectedSecurityId,
+  selectedSecuritySymbol,
+}: ReportViewerProps) {
   const [pdfDownloading, setPdfDownloading] = useState(false);
   const [pdfError, setPdfError] = useState<string | null>(null);
   const orderedSections = sortSectionsInOrder(report.sections);
+  const ownSymbol = extractReportOwnSymbol(report);
+  const isSecurityMismatch =
+    selectedSecurityId !== undefined &&
+    selectedSecurityId !== null &&
+    report.security_id !== null &&
+    report.security_id !== selectedSecurityId;
 
   async function handleExportPdf() {
     if (pdfDownloading) {
@@ -372,7 +384,11 @@ export function ReportViewer({ report, securitySymbol }: ReportViewerProps) {
     setPdfError(null);
     setPdfDownloading(true);
     try {
-      const fallbackName = buildDefaultPdfFilename(report, securitySymbol);
+      const fallbackName = resolveReportPdfFallbackFilename(
+        report,
+        selectedSecurityId,
+        selectedSecuritySymbol,
+      );
       const { blob, filename } = await fetchReportPdfBlob(report.id, fallbackName);
       triggerBrowserBlobDownload(blob, filename);
     } catch (err) {
@@ -395,6 +411,16 @@ export function ReportViewer({ report, securitySymbol }: ReportViewerProps) {
           <div className="meta-grid">
             <span>
               <strong>Report ID:</strong> <span className="mono">{report.id}</span>
+            </span>
+            <span>
+              <strong>Report Security:</strong>{" "}
+              {report.security_id === null ? (
+                <span className="status-label">Company-wide (null)</span>
+              ) : (
+                <span className="mono">
+                  {ownSymbol ? `${ownSymbol} (${report.security_id})` : report.security_id}
+                </span>
+              )}
             </span>
             <span>
               <strong>As-Of Date:</strong> <span className="mono">{report.as_of_date}</span>
@@ -438,6 +464,17 @@ export function ReportViewer({ report, securitySymbol }: ReportViewerProps) {
           )}
         </div>
       </div>
+
+      {isSecurityMismatch && (
+        <div className="alert-box alert-warn" role="status">
+          <span>
+            <strong>Security Scope Notice:</strong> This persisted report is scoped to security{" "}
+            <span className="mono">{report.security_id}</span>
+            {ownSymbol ? ` (${ownSymbol})` : ""}, which differs from the currently selected
+            listing (<span className="mono">{selectedSecurityId}</span>).
+          </span>
+        </div>
+      )}
 
       {report.missing_data_json.length > 0 && (
         <div className="alert-box alert-warn">

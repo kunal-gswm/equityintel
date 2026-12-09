@@ -78,6 +78,40 @@ export function sortSectionsInOrder(
   return [...sections].sort((a, b) => a.section_order - b.section_order);
 }
 
+export function extractReportOwnSymbol(
+  report: ResearchReportSummaryRead & {
+    sections?: ResearchReportSectionRead[];
+  },
+): string | undefined {
+  const cover = report.sections?.find((s) => s.section_key === "cover");
+  const sec = cover?.structured_content_json?.security;
+  if (typeof sec === "object" && sec !== null && "symbol" in sec) {
+    const sym = (sec as { symbol?: unknown }).symbol;
+    if (typeof sym === "string" && sym.trim() !== "") {
+      return sym.trim();
+    }
+  }
+  return undefined;
+}
+
+export function resolveReportPdfFallbackFilename(
+  report: ResearchReportSummaryRead & {
+    sections?: ResearchReportSectionRead[];
+  },
+  selectedSecurityId?: string | null,
+  selectedSecuritySymbol?: string,
+): string {
+  const ownSymbol = extractReportOwnSymbol(report);
+  const matchingSelectedSymbol =
+    report.security_id !== null &&
+    selectedSecurityId !== null &&
+    selectedSecurityId !== undefined &&
+    report.security_id === selectedSecurityId
+      ? selectedSecuritySymbol
+      : undefined;
+  return buildDefaultPdfFilename(report, ownSymbol ?? matchingSelectedSymbol);
+}
+
 export function buildDefaultPdfFilename(
   report: ResearchReportSummaryRead,
   symbol?: string,

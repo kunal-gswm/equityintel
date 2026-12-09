@@ -38,6 +38,7 @@ export function ResearchWorkspace() {
 
   const selectionSeqRef = useRef(0);
   const reportSeqRef = useRef(0);
+  const detailAbortRef = useRef<AbortController | null>(null);
 
   const loadCompanyHistory = useCallback(
     async (companyId: string, seq: number, signal?: AbortSignal) => {
@@ -91,6 +92,8 @@ export function ResearchWorkspace() {
       return;
     }
     const seq = ++selectionSeqRef.current;
+    reportSeqRef.current += 1;
+    detailAbortRef.current?.abort();
     const controller = new AbortController();
     setSecurityDetail(null);
     setReportState({ kind: "idle" });
@@ -111,15 +114,22 @@ export function ResearchWorkspace() {
   }, [selectedMatch, loadCompanyHistory]);
 
   async function handleSelectHistoricalReport(reportId: string) {
+    const selSeq = selectionSeqRef.current;
     const seq = ++reportSeqRef.current;
+    detailAbortRef.current?.abort();
+    const controller = new AbortController();
+    detailAbortRef.current = controller;
     setReportState({ kind: "loading", reportId });
     try {
-      const detail = await getReportDetail(reportId);
-      if (seq === reportSeqRef.current) {
+      const detail = await getReportDetail(reportId, controller.signal);
+      if (selSeq === selectionSeqRef.current && seq === reportSeqRef.current) {
         setReportState({ kind: "ok", report: detail });
       }
     } catch (err) {
-      if (seq === reportSeqRef.current) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return;
+      }
+      if (selSeq === selectionSeqRef.current && seq === reportSeqRef.current) {
         setReportState({
           kind: "error",
           message:
@@ -210,6 +220,7 @@ export function ResearchWorkspace() {
                   ? reportState.reportId
                   : null
             }
+            selectedSecurityId={selectedMatch.security_id}
             errorMessage={historyState.kind === "error" ? historyState.message : undefined}
             onSelectReport={(id) => void handleSelectHistoricalReport(id)}
             onRetry={() =>
@@ -242,7 +253,8 @@ export function ResearchWorkspace() {
           </h2>
           <ReportViewer
             report={reportState.report}
-            securitySymbol={selectedMatch?.symbol}
+            selectedSecurityId={selectedMatch?.security_id ?? null}
+            selectedSecuritySymbol={selectedMatch?.symbol}
           />
         </section>
       )}

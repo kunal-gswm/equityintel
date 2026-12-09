@@ -6,6 +6,7 @@ interface ReportHistoryListProps {
   status: "loading" | "ok" | "error";
   reports: ResearchReportSummaryRead[];
   selectedReportId: string | null;
+  selectedSecurityId?: string | null;
   errorMessage?: string;
   onSelectReport: (reportId: string) => void;
   onRetry?: () => void;
@@ -15,6 +16,7 @@ export function ReportHistoryList({
   status,
   reports,
   selectedReportId,
+  selectedSecurityId,
   errorMessage,
   onSelectReport,
   onRetry,
@@ -55,6 +57,7 @@ export function ReportHistoryList({
           <tr>
             <th>As-Of Date</th>
             <th>Report ID</th>
+            <th>Security</th>
             <th>Template</th>
             <th>Basis</th>
             <th>Missing Data</th>
@@ -65,6 +68,10 @@ export function ReportHistoryList({
         <tbody>
           {reports.map((rep) => {
             const isSelected = rep.id === selectedReportId;
+            const matchesSelectedSecurity =
+              selectedSecurityId !== undefined &&
+              selectedSecurityId !== null &&
+              rep.security_id === selectedSecurityId;
             return (
               <tr
                 key={rep.id}
@@ -72,6 +79,23 @@ export function ReportHistoryList({
               >
                 <td className="mono">{rep.as_of_date}</td>
                 <td className="mono">{rep.id.slice(0, 8)}</td>
+                <td>
+                  {rep.security_id === null ? (
+                    <span className="status-label">Company-wide</span>
+                  ) : (
+                    <span
+                      className={
+                        matchesSelectedSecurity
+                          ? "status-label status-label-ok mono"
+                          : "status-label mono"
+                      }
+                      title={rep.security_id}
+                    >
+                      {rep.security_id.slice(0, 8)}
+                      {matchesSelectedSecurity ? " (selected)" : ""}
+                    </span>
+                  )}
+                </td>
                 <td className="mono">
                   {rep.template_id} ({rep.template_revision})
                 </td>

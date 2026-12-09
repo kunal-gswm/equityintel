@@ -19,6 +19,7 @@ const {
   buildDefaultPdfFilename,
   formatClaimLabel,
   formatDisplayValue,
+  resolveReportPdfFallbackFilename,
   sortSectionsInOrder,
 } = await import("@/features/reports/formatters");
 const { ReportHistoryList } = await import("@/features/reports/ReportHistoryList");
@@ -523,4 +524,109 @@ test("ReportHistoryList, SecuritySearchPanel, and ReportGenerationForm render ex
   );
   assert.match(formHtml, /As-Of Date \(Required\)/);
   assert.match(formHtml, /Generate Research Report/);
+});
+
+test("ReportHistoryList and ReportViewer preserve security identity across NSE, BSE, and company-wide reports", () => {
+  const nseSecId = "33333333-3333-3333-3333-333333333333";
+  const bseSecId = "55555555-5555-5555-5555-555555555555";
+
+  const nseReport = makeSampleReport();
+  const bseReport = {
+    ...makeSampleReport(),
+    id: "66666666-6666-6666-6666-666666666666",
+    security_id: bseSecId,
+  };
+  const companyWideReport = {
+    ...makeSampleReport(),
+    id: "77777777-7777-7777-7777-777777777777",
+    security_id: null,
+  };
+
+  // 1. History preserves all three (NSE, BSE, Company-wide) without filtering
+  const multiHistHtml = renderToStaticMarkup(
+    React.createElement(ReportHistoryList, {
+      status: "ok",
+      reports: [nseReport, bseReport, companyWideReport],
+      selectedReportId: bseReport.id,
+      selectedSecurityId: nseSecId,
+      onSelectReport: () => {},
+    }),
+  );
+  assert.match(multiHistHtml, /33333333 \(selected\)/);
+  assert.match(multiHistHtml, /55555555/);
+  assert.match(multiHistHtml, /Company-wide/);
+
+  // 2. Viewer shows explicit mismatch notice when report security differs from selected listing
+  const mismatchHtml = renderToStaticMarkup(
+    React.createElement(ReportViewer, {
+      report: bseReport,
+      selectedSecurityId: nseSecId,
+      selectedSecuritySymbol: "RELIANCE_NSE",
+    }),
+  );
+  assert.match(mismatchHtml, /Security Scope Notice/);
+  assert.match(mismatchHtml, /55555555-5555-5555-5555-555555555555/);
+  assert.match(mismatchHtml, /33333333-3333-3333-3333-333333333333/);
+
+  // 3. Viewer distinguishes company-wide report (security_id = null)
+  const cwHtml = renderToStaticMarkup(
+    React.createElement(ReportViewer, {
+      report: companyWideReport,
+      selectedSecurityId: nseSecId,
+      selectedSecuritySymbol: "RELIANCE_NSE",
+    }),
+  );
+  assert.match(cwHtml, /Company-wide \(null\)/);
+  assert.doesNotMatch(cwHtml, /Security Scope Notice/);
+
+  // 4. PDF fallback filename never uses selectedSecuritySymbol for mismatched or company-wide report
+  assert.equal(
+    resolveReportPdfFallbackFilename(bseReport, nseSecId, "RELIANCE_NSE"),
+    "22222222_2026-06-01_66666666.pdf",
+  );
+  assert.equal(
+    resolveReportPdfFallbackFilename(companyWideReport, nseSecId, "RELIANCE_NSE"),
+    "22222222_2026-06-01_77777777.pdf",
+  );
+  // Matching security uses selected symbol
+  assert.equal(
+    resolveReportPdfFallbackFilename(nseReport, nseSecId, "RELIANCE_NSE"),
+    "RELIANCE_NSE_2026-06-01_11111111.pdf",
+  );
+  // Report's own cover symbol takes precedence even when selectedSecurityId differs
+  const bseWithCoverSymbol = {
+    ...bseReport,
+    sections: bseReport.sections.map((s) =>
+      s.section_key === "cover"
+        ? {
+            ...s,
+            structured_content_json: {
+              ...s.structured_content_json,
+              security: { exchange: "BSE", symbol: "RELIANCE_BSE" },
+            },
+          }
+        : s,
+    ),
+  };
+  assert.equal(
+    resolveReportPdfFallbackFilename(bseWithCoverSymbol, nseSecId, "RELIANCE_NSE"),
+    "RELIANCE_BSE_2026-06-01_66666666.pdf",
+  );
+});
+
+test("getReportDetail propagates AbortError when selection changes mid-flight", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    const ac = new AbortController();
+    globalThis.fetch = async (_url, init) => {
+      assert.equal(init.signal.aborted, true);
+      throw new DOMException("Aborted", "AbortError");
+    };
+    ac.abort();
+    await assert.rejects(() => getReportDetail("old-report-id", ac.signal), {
+      name: "AbortError",
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
