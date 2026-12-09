@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 from app.config import Settings, get_settings
 from app.db import Base, create_db_engine, create_session_factory, get_db
 from app.financials.models import FinancialPeriod
+from app.frameworks.catalogue import CRITERION_CATALOGUE, CRITERION_THRESHOLDS
 from app.growth.models import GrowthResult
 from app.main import create_app
 from app.market_data.models import MarketObservation
@@ -1476,4 +1477,152 @@ def test_immutable_catalogue_snapshot_contains_definitions_and_thresholds(
         assert crit["definition"]
         assert crit["evaluation_logic"]
         assert "thresholds" in crit
-        assert crit["thresholds"]
+        assert crit["thresholds"] == CRITERION_THRESHOLDS[crit["criterion_id"]]
+
+
+def test_complete_threshold_catalogue_and_snapshot_immutability(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert len(CRITERION_CATALOGUE) == 18
+    for crit in CRITERION_CATALOGUE:
+        assert crit.criterion_id in CRITERION_THRESHOLDS
+        t = CRITERION_THRESHOLDS[crit.criterion_id]
+        assert "insufficient" in t
+        if "sector_variants" in t and "pass" not in t:
+            # Sector-specific thresholds must still define pass/concern/fail per applicable variant
+            variants = t["sector_variants"]
+            assert any("pass" in v and "concern" in v and "fail" in v for v in variants.values())
+        else:
+            assert "pass" in t
+            assert "concern" in t
+            assert "fail" in t
+
+    cid, sid, _, _, _ = _seed_company_security_provenance(
+        client, "Immutable Snap Co", sector="Manufacturing", symbol="IMMSNP", isin="INE003A01010"
+    )
+    created = client.post(
+        f"/api/v1/frameworks/companies/{cid}/assess",
+        json={
+            "assessment_date": "2026-06-01",
+            "security_id": sid,
+            "framework_ids": ["graham_inspired"],
+        },
+    )
+    assert created.status_code == 201, created.text
+    run_id = created.json()["id"]
+    orig_snap = created.json()["catalogue_snapshot_json"]
+
+    # Simulate a later catalogue threshold change in memory
+    mutated = dict(CRITERION_THRESHOLDS["GRH_MARGIN_OF_SAFETY"])
+    mutated["pass"] = {"mos": {"op": "gte", "value": "0.50"}}
+    monkeypatch.setitem(CRITERION_THRESHOLDS, "GRH_MARGIN_OF_SAFETY", mutated)
+
+    fetched = client.get(f"/api/v1/frameworks/{run_id}")
+    assert fetched.status_code == 200
+    persisted_snap = fetched.json()["catalogue_snapshot_json"]
+    assert persisted_snap == orig_snap
+    mos_crit = next(
+        c for c in persisted_snap["criteria"] if c["criterion_id"] == "GRH_MARGIN_OF_SAFETY"
+    )
+    assert mos_crit["thresholds"]["pass"] == {"mos": {"op": "gte", "value": "0.30"}}
+
+
+def test_margin_of_safety_ambiguous_multi_security_requires_explicit_security(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    cid, sid1, src, ret, norm = _seed_company_security_provenance(
+        client, "Multi Sec Co", sector="Manufacturing", symbol="MSEC1", isin="INE003A01011"
+    )
+    sid2_resp = client.post(
+        "/api/v1/securities",
+        json={
+            "company_id": cid,
+            "exchange": "BSE",
+            "symbol": "MSEC2",
+            "bse_security_code": "500111",
+            "series": "A",
+            "isin": "INE003A01011",
+            "security_type": "EQUITY",
+            "listing_status": "ACTIVE",
+        },
+    )
+    assert sid2_resp.status_code == 201, sid2_resp.text
+    sid2 = sid2_resp.json()["id"]
+
+    # sid1: intrinsic 150 vs close 90 -> MOS 40% (pass)
+    # sid2: intrinsic 100 vs close 120 -> MOS -20% (fail)
+    _seed_market_price(
+        db_session, sid1, src, ret, norm, trading_date=date(2026, 6, 1), close_price="90.00"
+    )
+    _seed_market_price(
+        db_session, sid2, src, ret, norm, trading_date=date(2026, 6, 1), close_price="120.00"
+    )
+    for sec_id, intr, h in [
+        (sid1, Decimal("150.00"), "1" * 64),
+        (sid2, Decimal("100.00"), "2" * 64),
+    ]:
+        db_session.add(
+            ValuationRun(
+                company_id=UUID(cid),
+                security_id=UUID(sec_id),
+                template_id="non_financial_operating_company",
+                template_revision="1.0.0",
+                suitability_tier="eligible",
+                method_id="fcff_dcf",
+                formula_version="fcff_dcf.v1",
+                valuation_date=date(2026, 6, 1),
+                price_date=date(2026, 6, 1),
+                currency="INR",
+                status="calculated",
+                intrinsic_value_per_share=intr,
+                reported_inputs_json={},
+                derived_metrics_json={},
+                assumptions_json={},
+                assumption_hash=h,
+                outputs_json={},
+                missing_inputs_json=[],
+                warnings_json=[],
+                limitations_json=[],
+                validation_refs_json={},
+                created_by="test",
+            )
+        )
+    db_session.commit()
+
+    # Without security_id: ambiguous -> insufficient (never falls back across securities)
+    r_ambig = client.post(
+        f"/api/v1/frameworks/companies/{cid}/assess",
+        json={"assessment_date": "2026-06-01", "framework_ids": ["graham_inspired"]},
+    )
+    assert r_ambig.status_code == 201, r_ambig.text
+    mos_ambig = {r["criterion_id"]: r for r in r_ambig.json()["results"]}["GRH_MARGIN_OF_SAFETY"]
+    assert mos_ambig["status"] == "insufficient"
+    assert "security_id" in mos_ambig["missing_evidence_json"]
+
+    # With sid1 -> pass
+    r_s1 = client.post(
+        f"/api/v1/frameworks/companies/{cid}/assess",
+        json={
+            "assessment_date": "2026-06-01",
+            "security_id": sid1,
+            "framework_ids": ["graham_inspired"],
+        },
+    )
+    mos_s1 = {r["criterion_id"]: r for r in r_s1.json()["results"]}["GRH_MARGIN_OF_SAFETY"]
+    assert mos_s1["status"] == "pass"
+    assert mos_s1["provenance_refs_json"]["security_id"] == sid1
+
+    # With sid2 -> fail
+    r_s2 = client.post(
+        f"/api/v1/frameworks/companies/{cid}/assess",
+        json={
+            "assessment_date": "2026-06-01",
+            "security_id": sid2,
+            "framework_ids": ["graham_inspired"],
+        },
+    )
+    mos_s2 = {r["criterion_id"]: r for r in r_s2.json()["results"]}["GRH_MARGIN_OF_SAFETY"]
+    assert mos_s2["status"] == "fail"
+    assert mos_s2["provenance_refs_json"]["security_id"] == sid2

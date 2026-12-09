@@ -1,6 +1,7 @@
 """Centralized, versioned catalogue of principle-inspired assessment frameworks."""
 
 from dataclasses import dataclass
+from typing import Any
 
 from app.quality import rules as quality_rules
 
@@ -422,52 +423,339 @@ CRITERION_CATALOGUE: tuple[CriterionDefinition, ...] = (
     ),
 )
 
-CRITERION_THRESHOLDS: dict[str, dict[str, object]] = {
-    "BUF_PROFITABILITY_CONSISTENCY": {"pass_min": "0.15", "concern_min": "0.08"},
-    "BUF_ROE_AND_CAPITAL_EFFICIENCY": {"pass_min": "0.15", "concern_min": "0.10"},
-    "BUF_DEBT_AND_INTEREST_COVERAGE": {
-        "pass": {"debt_to_equity_max": "0.5", "interest_coverage_min": "5.0"},
-        "concern": {"debt_to_equity_max": "1.0", "interest_coverage_min": "2.5"},
+CRITERION_THRESHOLDS: dict[str, dict[str, Any]] = {
+    "BUF_PROFITABILITY_CONSISTENCY": {
+        "sector_variants": {
+            "non_financial_operating_company": {"metric": "ratio.operating_profit_margin"},
+            "lender_nbfc": {"metric": "ratio.net_profit_margin"},
+        },
+        "combination": "single",
+        "pass": {"op": "gte", "value": "0.15"},
+        "concern": {"op": "gte_and_lt", "min_inclusive": "0.08", "max_exclusive": "0.15"},
+        "fail": {"op": "lt", "value": "0.08", "includes_zero_and_negative": True},
+        "insufficient": ["missing_period", "t10_income_statement_gate", "missing_ratio"],
     },
-    "BUF_OCF_AND_EARNINGS_QUALITY": {"pass": "ocf > 0 and ocf >= pat", "concern": "0 < ocf < pat"},
-    "BUF_RESILIENCE_AND_GROWTH": {"pass_min_pct": "5", "concern_min_pct": "0"},
+    "BUF_ROE_AND_CAPITAL_EFFICIENCY": {
+        "sector_variants": {
+            "non_financial_operating_company": {
+                "metrics": ["ratio.roe", "ratio.roce"],
+                "combination": "all",
+            },
+            "lender_nbfc": {"metrics": ["ratio.roe"], "combination": "single"},
+        },
+        "pass": {"all_metrics": {"op": "gte", "value": "0.15"}},
+        "concern": {"all_metrics": {"op": "gte", "value": "0.10"}, "not_pass": True},
+        "fail": {"any_metric": {"op": "lt", "value": "0.10", "includes_zero_and_negative": True}},
+        "insufficient": ["missing_period", "t10_mixed_gate", "missing_roe_or_roce"],
+    },
+    "BUF_DEBT_AND_INTEREST_COVERAGE": {
+        "sector_variants": {
+            "non_financial_operating_company": {
+                "metrics": ["ratio.debt_to_equity", "ratio.interest_coverage"],
+                "combination": "all",
+            },
+            "lender_nbfc": {"applicable": False},
+        },
+        "pass": {
+            "debt_to_equity": {"min_inclusive": "0", "max_inclusive": "0.5"},
+            "interest_coverage": {"op": "gte", "value": "5.0"},
+        },
+        "concern": {
+            "debt_to_equity": {"min_inclusive": "0", "max_inclusive": "1.0"},
+            "interest_coverage": {"op": "gte", "value": "2.5"},
+            "not_pass": True,
+        },
+        "fail": {
+            "any_of": [
+                {"debt_to_equity": {"lt": "0"}},
+                {"debt_to_equity": {"gt": "1.0"}},
+                {"interest_coverage": {"lt": "2.5", "includes_zero_and_negative": True}},
+            ]
+        },
+        "insufficient": [
+            "missing_period",
+            "t10_mixed_gate",
+            "missing_debt_to_equity_or_interest_coverage",
+        ],
+    },
+    "BUF_OCF_AND_EARNINGS_QUALITY": {
+        "sector_variants": {
+            "non_financial_operating_company": {
+                "metrics": ["cash_flow.operating_cash_flow", "income_statement.profit_after_tax"],
+                "combination": "comparison",
+            },
+            "lender_nbfc": {"applicable": False},
+        },
+        "pass": {"operating_cash_flow": {"gt": "0", "gte_metric": "profit_after_tax"}},
+        "concern": {"operating_cash_flow": {"gt": "0", "lt_metric": "profit_after_tax"}},
+        "fail": {"operating_cash_flow": {"lte": "0", "includes_zero_and_negative": True}},
+        "insufficient": [
+            "missing_period",
+            "t10_cash_flow_gate",
+            "missing_ocf_or_pat",
+            "unit_mismatch",
+        ],
+    },
+    "BUF_RESILIENCE_AND_GROWTH": {
+        "metrics": ["growth.revenue_growth", "growth.net_profit_growth"],
+        "combination": "all",
+        "pass": {"all_metrics_pct": {"op": "gte", "value": "5"}},
+        "concern": {"all_metrics_pct": {"op": "gte", "value": "0"}, "not_pass": True},
+        "fail": {"any_metric_pct": {"op": "lt", "value": "0"}},
+        "insufficient": [
+            "missing_period",
+            "t10_income_statement_gate",
+            "missing_revenue_or_net_profit_growth",
+        ],
+    },
     "GRH_FINANCIAL_STRENGTH_LIQUIDITY": {
-        "pass": {"current_ratio_min": "2.0", "debt_to_equity_max": "1.0"},
-        "concern": {"current_ratio_min": "1.25", "debt_to_equity_max": "1.5"},
+        "sector_variants": {
+            "non_financial_operating_company": {
+                "metrics": ["ratio.current_ratio", "ratio.debt_to_equity"],
+                "combination": "all",
+            },
+            "lender_nbfc": {"applicable": False},
+        },
+        "pass": {
+            "current_ratio": {"op": "gte", "value": "2.0"},
+            "debt_to_equity": {"min_inclusive": "0", "max_inclusive": "1.0"},
+        },
+        "concern": {
+            "current_ratio": {"op": "gte", "value": "1.25"},
+            "debt_to_equity": {"min_inclusive": "0", "max_inclusive": "1.5"},
+            "not_pass": True,
+        },
+        "fail": {
+            "any_of": [
+                {"current_ratio": {"lt": "1.25", "includes_zero_and_negative": True}},
+                {"debt_to_equity": {"lt": "0"}},
+                {"debt_to_equity": {"gt": "1.5"}},
+            ]
+        },
+        "insufficient": [
+            "missing_period",
+            "t10_balance_sheet_gate",
+            "missing_current_ratio_or_debt_to_equity",
+        ],
     },
     "GRH_EARNINGS_CONSISTENCY": {
-        "min_validated_annual_periods": 2,
-        "max_periods": 3,
-        "pass_losses": 0,
-        "concern_losses": 1,
+        "metric": "income_statement.profit_after_tax",
+        "required_observations": {"min": 2, "max": 3, "frequency": "annual", "t10_validated": True},
+        "non_positive_rule": {"op": "lte", "value": "0"},
+        "pass": {"non_positive_count": {"op": "eq", "value": 0}},
+        "concern": {"non_positive_count": {"op": "eq", "value": 1}},
+        "fail": {"non_positive_count": {"op": "gte", "value": 2}},
+        "insufficient": [
+            "missing_period",
+            "t10_income_statement_gate",
+            "fewer_than_2_t10_validated_annual_periods",
+        ],
     },
     "GRH_VALUATION_MULTIPLES": {
-        "operating": {
-            "pass": {"pe_gt": "0", "pe_max": "15", "pb_gt": "0", "pb_max": "1.5"},
-            "concern": {"pe_gt": "0", "pe_max": "25", "pb_gt": "0", "pb_max": "3.0"},
+        "sector_variants": {
+            "non_financial_operating_company": {
+                "metrics": ["valuation.pe", "valuation.pb"],
+                "combination": "all",
+                "pass": {
+                    "pe": {"gt": "0", "lte": "15"},
+                    "pb": {"gt": "0", "lte": "1.5"},
+                },
+                "concern": {
+                    "pe": {"gt": "0", "lte": "25"},
+                    "pb": {"gt": "0", "lte": "3.0"},
+                    "not_pass": True,
+                },
+                "fail": {
+                    "any_of": [
+                        {"pe": {"lte": "0", "policy": "non_positive_not_meaningful"}},
+                        {"pb": {"lte": "0", "policy": "non_positive_not_meaningful"}},
+                        {"pe": {"gt": "25"}},
+                        {"pb": {"gt": "3.0"}},
+                    ]
+                },
+            },
+            "lender_nbfc": {
+                "metrics": ["valuation.pb"],
+                "combination": "single",
+                "pass": {"pb": {"gt": "0", "lte": "1.5"}},
+                "concern": {"pb": {"gt": "0", "lte": "3.0"}, "not_pass": True},
+                "fail": {
+                    "any_of": [
+                        {"pb": {"lte": "0", "policy": "non_positive_not_meaningful"}},
+                        {"pb": {"gt": "3.0"}},
+                    ]
+                },
+            },
         },
-        "lender_nbfc": {
-            "pass": {"pb_gt": "0", "pb_max": "1.5"},
-            "concern": {"pb_gt": "0", "pb_max": "3.0"},
-        },
-        "non_positive_multiple_policy": "fail",
+        "insufficient": ["missing_calculated_pe_or_pb"],
     },
-    "GRH_MARGIN_OF_SAFETY": {"pass_min": "0.30", "concern_gt": "0"},
-    "LYN_REVENUE_AND_EARNINGS_GROWTH": {"pass_min_pct": "15", "concern_min_pct": "5"},
-    "LYN_GROWTH_CONSISTENCY": {"min_eligible_annual_comparisons": 2},
-    "LYN_DEBT_VS_PERFORMANCE": {"pass_max": "0.8", "concern_max": "1.5"},
+    "GRH_MARGIN_OF_SAFETY": {
+        "sector_variants": {
+            "non_financial_operating_company": {"valuation_method": "fcff_dcf"},
+            "lender_nbfc": {"valuation_method": "residual_income"},
+        },
+        "formula": "(intrinsic_value_per_share - aligned_close) / intrinsic_value_per_share",
+        "price_alignment": "exact_price_date_or_lte_valuation_date_for_resolved_security",
+        "pass": {"mos": {"op": "gte", "value": "0.30"}},
+        "concern": {"mos": {"gt": "0", "lt": "0.30"}},
+        "fail": {
+            "any_of": [
+                {"intrinsic_value_per_share": {"lte": "0"}},
+                {"mos": {"lte": "0"}},
+            ]
+        },
+        "insufficient": [
+            "ambiguous_or_missing_security_id",
+            "missing_calculated_intrinsic_value",
+            "valuation_security_mismatch",
+            "missing_aligned_unadjusted_market_observation",
+        ],
+    },
+    "LYN_REVENUE_AND_EARNINGS_GROWTH": {
+        "metrics": ["growth.revenue_growth", "growth.eps_growth_or_net_profit_growth"],
+        "earnings_fallback_order": ["eps_growth", "net_profit_growth"],
+        "combination": "all",
+        "pass": {"all_metrics_pct": {"op": "gte", "value": "15"}},
+        "concern": {"all_metrics_pct": {"op": "gte", "value": "5"}, "not_pass": True},
+        "fail": {"any_metric_pct": {"op": "lt", "value": "5", "includes_zero_and_negative": True}},
+        "insufficient": [
+            "missing_period",
+            "t10_income_statement_gate",
+            "missing_revenue_or_earnings_growth",
+        ],
+    },
+    "LYN_GROWTH_CONSISTENCY": {
+        "metric": "growth.net_profit_growth",
+        "growth_type": "annual_yoy",
+        "required_observations": {"min": 2, "max_evaluated": 3, "order": "newest_first"},
+        "pass": {"all_recent": {"op": "gt", "value": "0"}},
+        "concern": {
+            "any_recent": {"op": "gt", "value": "0"},
+            "latest": {"op": "gte", "value": "0"},
+            "not_pass": True,
+        },
+        "fail": {
+            "any_of": [
+                {"latest": {"lt": "0"}},
+                {"all_recent": {"lte": "0"}},
+            ]
+        },
+        "insufficient": [
+            "missing_period",
+            "t10_income_statement_gate",
+            "fewer_than_2_eligible_annual_yoy_growths",
+        ],
+    },
+    "LYN_DEBT_VS_PERFORMANCE": {
+        "sector_variants": {
+            "non_financial_operating_company": {"metric": "ratio.debt_to_equity"},
+            "lender_nbfc": {"applicable": False},
+        },
+        "combination": "single",
+        "pass": {"debt_to_equity": {"min_inclusive": "0", "max_inclusive": "0.8"}},
+        "concern": {
+            "debt_to_equity": {"min_inclusive": "0", "max_inclusive": "1.5"},
+            "not_pass": True,
+        },
+        "fail": {
+            "any_of": [
+                {"debt_to_equity": {"lt": "0"}},
+                {"debt_to_equity": {"gt": "1.5"}},
+            ]
+        },
+        "insufficient": ["missing_period", "t10_balance_sheet_gate", "missing_debt_to_equity"],
+    },
     "LYN_PEG_DISCIPLINE": {
-        "pass_max": "1.0",
-        "concern_max": "1.5",
-        "non_positive_pe_or_growth_policy": "fail",
+        "metrics": ["valuation.pe", "growth.eps_growth"],
+        "formula": "pe / eps_growth_pct",
+        "pass": {"pe": {"gt": "0"}, "eps_growth": {"gt": "0"}, "peg": {"lte": "1.0"}},
+        "concern": {
+            "pe": {"gt": "0"},
+            "eps_growth": {"gt": "0"},
+            "peg": {"gt": "1.0", "lte": "1.5"},
+        },
+        "fail": {
+            "any_of": [
+                {"pe": {"lte": "0", "policy": "non_positive_not_meaningful"}},
+                {"eps_growth": {"lte": "0", "policy": "non_positive_growth_unfavorable"}},
+                {"peg": {"gt": "1.5"}},
+            ]
+        },
+        "insufficient": ["missing_calculated_pe_or_eps_growth"],
     },
-    "DIM_LIQUIDITY_AND_FUNDING": {"pass": "low", "concern": "medium", "fail": "high"},
-    "DIM_CREDIT_AND_CAPITAL_FORTRESS": {"pass": "low", "concern": "medium", "fail": "high"},
-    "DIM_LEVERAGE_AND_COVERAGE": {"pass": "low", "concern": "medium", "fail": "high"},
-    "DIM_GOVERNANCE_AND_DISCLOSURE": {"pass": "low", "concern": "medium", "fail": "high"},
+    "DIM_LIQUIDITY_AND_FUNDING": {
+        "sector_variants": {
+            "non_financial_operating_company": {
+                "risk_rules": ["RISK_LIQ_WORKING_CAPITAL_PRESSURE"]
+            },
+            "lender_nbfc": {"risk_rules": ["RISK_LIQ_LENDER_FUNDING_AND_ROA"]},
+        },
+        "combination": "worst_of",
+        "pass": {"worst_risk_level": "low"},
+        "concern": {"worst_risk_level": "medium"},
+        "fail": {"worst_risk_level": "high"},
+        "insufficient": [
+            "missing_risk_assessment_run",
+            "missing_or_unable_to_assess_risk_entry",
+        ],
+    },
+    "DIM_CREDIT_AND_CAPITAL_FORTRESS": {
+        "sector_variants": {
+            "lender_nbfc": {
+                "risk_rules": ["RISK_CRD_ASSET_QUALITY_NPA", "RISK_CRD_CAPITAL_ADEQUACY"]
+            },
+            "non_financial_operating_company": {"applicable": False},
+        },
+        "combination": "worst_of",
+        "pass": {"worst_risk_level": "low"},
+        "concern": {"worst_risk_level": "medium"},
+        "fail": {"worst_risk_level": "high"},
+        "insufficient": [
+            "missing_risk_assessment_run",
+            "missing_or_unable_to_assess_risk_entry",
+        ],
+    },
+    "DIM_LEVERAGE_AND_COVERAGE": {
+        "sector_variants": {
+            "non_financial_operating_company": {
+                "risk_rules": ["RISK_FIN_HIGH_LEVERAGE", "RISK_FIN_LOW_INTEREST_COVERAGE"]
+            },
+            "lender_nbfc": {"applicable": False},
+        },
+        "combination": "worst_of",
+        "pass": {"worst_risk_level": "low"},
+        "concern": {"worst_risk_level": "medium"},
+        "fail": {"worst_risk_level": "high"},
+        "insufficient": [
+            "missing_risk_assessment_run",
+            "missing_or_unable_to_assess_risk_entry",
+        ],
+    },
+    "DIM_GOVERNANCE_AND_DISCLOSURE": {
+        "risk_rules": [
+            "RISK_GOV_DISCLOSURE_AND_QUALITY",
+            "RISK_GOV_CONCENTRATION_AND_RELATED_PARTY",
+        ],
+        "combination": "worst_of",
+        "pass": {"worst_risk_level": "low"},
+        "concern": {"worst_risk_level": "medium"},
+        "fail": {"worst_risk_level": "high"},
+        "insufficient": [
+            "missing_risk_assessment_run",
+            "missing_or_unable_to_assess_risk_entry",
+        ],
+    },
     "DIM_MACRO_AND_STRESS_RESILIENCE": {
-        "pass": "low_with_calculated_stress",
-        "concern": "medium",
-        "fail": "high",
+        "risk_rules": ["RISK_MAC_RATE_FX_COMMODITY"],
+        "requires_calculated_stress_results": {"min": 1},
+        "combination": "all",
+        "pass": {"macro_risk_level": "low", "calculated_stress_count": {"gte": 1}},
+        "concern": {"macro_risk_level": "medium", "calculated_stress_count": {"gte": 1}},
+        "fail": {"macro_risk_level": "high", "calculated_stress_count": {"gte": 1}},
+        "insufficient": [
+            "missing_risk_assessment_run",
+            "missing_or_unable_to_assess_macro_entry",
+            "no_calculated_stress_results",
+        ],
     },
 }

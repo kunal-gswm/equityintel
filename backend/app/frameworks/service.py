@@ -667,6 +667,17 @@ def _evaluate_criterion(
         )
 
     if cid == "GRH_MARGIN_OF_SAFETY":
+        if security is None:
+            return (
+                "insufficient",
+                "Ambiguous or missing security selection; specify security_id for "
+                "margin-of-safety comparison.",
+                [],
+                {},
+                None,
+                {},
+                ["security_id"],
+            )
         m_id = "fcff_dcf" if template_id == "non_financial_operating_company" else "residual_income"
         v_run = valuations.get(m_id)
         if v_run is None or v_run.intrinsic_value_per_share is None:
