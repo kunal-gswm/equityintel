@@ -302,8 +302,11 @@ def generate_research_report(
                 ).all()
             )
 
-    # 3. Valuations (security-scoped when security is resolved)
+    # 3. Valuations (security-scoped and publication-time gated)
     valuations: dict[str, ValuationRun] = {}
+    val_unknown_pub = False
+    val_future_pub = False
+    val_period_mismatch = False
     if security is not None:
         for v in db.scalars(
             select(ValuationRun)
@@ -314,30 +317,116 @@ def generate_research_report(
             )
             .order_by(ValuationRun.valuation_date.desc(), ValuationRun.calculated_at.desc())
         ).all():
+            if (
+                payload.financial_period_id is not None
+                and v.financial_period_id is not None
+                and v.financial_period_id != payload.financial_period_id
+            ):
+                val_period_mismatch = True
+                continue
+            if v.published_at is None:
+                val_unknown_pub = True
+                continue
+            if v.published_at.date() > payload.as_of_date:
+                val_future_pub = True
+                continue
             valuations.setdefault(v.method_id, v)
+    if val_period_mismatch:
+        limitations.append("Excluded valuation run(s) linked to a different financial_period_id.")
+    if val_unknown_pub:
+        limitations.append(
+            "Excluded valuation run(s) with unknown published_at from verified historical "
+            "selection."
+        )
+    if val_future_pub:
+        limitations.append("Excluded valuation run(s) whose published_at is after as_of_date.")
 
-    # 4. Risks & Frameworks
-    risk_run = db.scalars(
-        select(RiskAssessmentRun)
-        .options(joinedload(RiskAssessmentRun.entries))
-        .where(
-            RiskAssessmentRun.company_id == company_id,
-            RiskAssessmentRun.assessment_date <= payload.as_of_date,
+    # 4. Risks (security-compatible and creation/assessment-time gated)
+    risk_candidates = list(
+        db.scalars(
+            select(RiskAssessmentRun)
+            .options(joinedload(RiskAssessmentRun.entries))
+            .where(
+                RiskAssessmentRun.company_id == company_id,
+                RiskAssessmentRun.assessment_date <= payload.as_of_date,
+            )
+            .order_by(
+                RiskAssessmentRun.assessment_date.desc(), RiskAssessmentRun.assessed_at.desc()
+            )
         )
-        .order_by(RiskAssessmentRun.assessment_date.desc(), RiskAssessmentRun.assessed_at.desc())
-    ).first()
-    framework_run = db.scalars(
-        select(FrameworkAssessmentRun)
-        .options(joinedload(FrameworkAssessmentRun.results))
-        .where(
-            FrameworkAssessmentRun.company_id == company_id,
-            FrameworkAssessmentRun.assessment_date <= payload.as_of_date,
+        .unique()
+        .all()
+    )
+    risk_future_excluded = False
+    risk_security_excluded = False
+    eligible_risks: list[RiskAssessmentRun] = []
+    for r in risk_candidates:
+        if r.assessed_at.date() > payload.as_of_date or r.created_at.date() > payload.as_of_date:
+            risk_future_excluded = True
+            continue
+        if security is not None:
+            if r.security_id is not None and r.security_id != security.id:
+                risk_security_excluded = True
+                continue
+        elif r.security_id is not None:
+            risk_security_excluded = True
+            continue
+        eligible_risks.append(r)
+
+    if risk_future_excluded:
+        limitations.append("Excluded risk assessment run(s) assessed or created after as_of_date.")
+    if risk_security_excluded:
+        limitations.append(
+            "Excluded risk assessment run(s) belonging to a different or incompatible security."
         )
-        .order_by(
-            FrameworkAssessmentRun.assessment_date.desc(),
-            FrameworkAssessmentRun.created_at.desc(),
+
+    risk_run: RiskAssessmentRun | None = None
+    if eligible_risks:
+        eligible_risks.sort(
+            key=lambda r: (
+                0 if (security is not None and r.security_id == security.id) else 1,
+                -r.assessment_date.toordinal(),
+                -r.assessed_at.timestamp(),
+                -r.created_at.timestamp(),
+            )
         )
-    ).first()
+        risk_run = eligible_risks[0]
+        if security is not None and risk_run.security_id is None:
+            limitations.append(
+                "Selected company-wide risk assessment run (security_id=None) because no "
+                "matching security-specific run was eligible."
+            )
+
+    # 5. Frameworks (company-level and creation/evaluation-time gated)
+    fw_candidates = list(
+        db.scalars(
+            select(FrameworkAssessmentRun)
+            .options(joinedload(FrameworkAssessmentRun.results))
+            .where(
+                FrameworkAssessmentRun.company_id == company_id,
+                FrameworkAssessmentRun.assessment_date <= payload.as_of_date,
+            )
+            .order_by(
+                FrameworkAssessmentRun.assessment_date.desc(),
+                FrameworkAssessmentRun.evaluated_at.desc(),
+                FrameworkAssessmentRun.created_at.desc(),
+            )
+        )
+        .unique()
+        .all()
+    )
+    fw_future_excluded = False
+    framework_run: FrameworkAssessmentRun | None = None
+    for f in fw_candidates:
+        if f.evaluated_at.date() > payload.as_of_date or f.created_at.date() > payload.as_of_date:
+            fw_future_excluded = True
+            continue
+        framework_run = f
+        break
+    if fw_future_excluded:
+        limitations.append(
+            "Excluded framework assessment run(s) evaluated or created after as_of_date."
+        )
 
     # Build 8 deterministic sections
     sections_spec: list[dict[str, Any]] = []
@@ -648,6 +737,10 @@ def generate_research_report(
         val_missing.append("security_id")
     elif not valuations:
         val_missing.append("valuation_runs")
+        if val_unknown_pub:
+            val_missing.append("valuation_published_at_unknown")
+        if val_future_pub:
+            val_missing.append("valuation_published_after_as_of_date")
 
     for method_id, vrun in sorted(valuations.items()):
         v_ref = {
@@ -1013,8 +1106,42 @@ def generate_research_report(
         "latest_market_observation_id": str(latest_obs.id) if latest_obs else None,
         "technical_indicator_ids": [str(t.id) for t in technicals],
         "valuation_run_ids": {k: str(v.id) for k, v in sorted(valuations.items())},
+        "valuation_runs": {
+            k: {
+                "id": str(v.id),
+                "valuation_date": v.valuation_date.isoformat(),
+                "published_at": v.published_at.isoformat() if v.published_at else None,
+                "calculated_at": v.calculated_at.isoformat(),
+                "security_id": str(v.security_id) if v.security_id else None,
+                "financial_period_id": str(v.financial_period_id)
+                if v.financial_period_id
+                else None,
+            }
+            for k, v in sorted(valuations.items())
+        },
         "risk_assessment_run_id": str(risk_run.id) if risk_run else None,
+        "risk_assessment_run": (
+            {
+                "id": str(risk_run.id),
+                "assessment_date": risk_run.assessment_date.isoformat(),
+                "assessed_at": risk_run.assessed_at.isoformat(),
+                "created_at": risk_run.created_at.isoformat(),
+                "security_id": str(risk_run.security_id) if risk_run.security_id else None,
+            }
+            if risk_run
+            else None
+        ),
         "framework_assessment_run_id": str(framework_run.id) if framework_run else None,
+        "framework_assessment_run": (
+            {
+                "id": str(framework_run.id),
+                "assessment_date": framework_run.assessment_date.isoformat(),
+                "evaluated_at": framework_run.evaluated_at.isoformat(),
+                "created_at": framework_run.created_at.isoformat(),
+            }
+            if framework_run
+            else None
+        ),
     }
     canonical_payload = {
         "input_snapshot": input_snapshot,

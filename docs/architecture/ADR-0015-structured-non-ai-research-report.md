@@ -28,7 +28,12 @@ Every report section (`cover`, `executive_summary`, `financial_analysis`, `techn
 
 ## 3. Temporal, Security, and Quality Integrity
 
-- **Temporal boundary (`as_of_date`)**: Only financial periods with `published_at <= as_of_date` (or `period_end <= as_of_date` when `published_at` is unknown, recorded as a limitation), market/technical observations with `trading_date <= as_of_date`, valuation runs with `valuation_date <= as_of_date`, risk runs with `assessment_date <= as_of_date`, and framework runs with `assessment_date <= as_of_date` are eligible.
+- **Temporal boundary (`as_of_date`)**:
+  - Financial periods: `published_at <= as_of_date` (or `period_end <= as_of_date` when `published_at` is unknown, recorded as a limitation).
+  - Market & technical observations: `trading_date <= as_of_date`.
+  - Valuation runs: `valuation_date <= as_of_date`, matching `security_id` (and `financial_period_id` when explicitly requested), AND `published_at` must be known and `<= as_of_date`. Runs with `published_at IS NULL` or `published_at > as_of_date` are excluded and recorded in `limitations_json` / `missing_data_json`.
+  - Risk assessment runs: `assessment_date <= as_of_date` AND `assessed_at <= as_of_date` AND `created_at <= as_of_date`. Security-specific runs must match the report's selected `security_id`; company-wide runs (`security_id IS NULL`) are eligible as secondary fallback when no matching security-specific run exists (or when no security is selected). Runs for another security are never selected.
+  - Framework assessment runs: `assessment_date <= as_of_date` AND `evaluated_at <= as_of_date` AND `created_at <= as_of_date` (company-level model; `FrameworkAssessmentRun` has no `security_id`).
 - **Security disambiguation**: If `security_id` is omitted and `_resolve_security()` cannot resolve a single active `EQUITY` listing, market, technical, and security-scoped valuation sections record `missing_data` (`security_id`) rather than falling back across multiple securities.
 - **T10 Quality Visibility**: Scoped `fin_quality.v1` results for the selected `financial_period_id` are surfaced in `data_coverage_json` and `financial_analysis` (including failed error rules and warnings).
 - **Missing Data**: Missing upstream runs or metrics remain explicitly listed in `missing_data_json` and `data_coverage_json`; missing values are never converted to zero.

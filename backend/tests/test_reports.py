@@ -16,9 +16,12 @@ from sqlalchemy.orm import Session
 from app.config import Settings, get_settings
 from app.db import Base, create_db_engine, create_session_factory, get_db
 from app.financials.models import FinancialPeriod
+from app.frameworks.models import FrameworkAssessmentRun
 from app.main import create_app
 from app.market_data.models import MarketObservation
+from app.risks.models import RiskAssessmentRun
 from app.technicals.models import TechnicalIndicatorResult
+from app.valuations.models import ValuationRun
 
 
 @pytest.fixture()
@@ -414,8 +417,10 @@ def test_valid_full_report_claim_separation_and_reproducibility(
             },
         ],
     )
+    today = date.today()
+    today_str = today.isoformat()
     _seed_market_and_technical(
-        db_session, sid, src, ret, norm, trading_date=date(2026, 6, 1), close_price="90.00"
+        db_session, sid, src, ret, norm, trading_date=today, close_price="90.00"
     )
     for m_id, assump in [
         ("pe", {}),
@@ -441,7 +446,7 @@ def test_valid_full_report_claim_separation_and_reproducibility(
             f"/api/v1/valuations/companies/{cid}/calculate",
             json={
                 "method_id": m_id,
-                "valuation_date": "2026-06-01",
+                "valuation_date": today_str,
                 "security_id": sid,
                 "assumptions": assump,
             },
@@ -450,18 +455,18 @@ def test_valid_full_report_claim_separation_and_reproducibility(
 
     rk = client.post(
         f"/api/v1/risks/companies/{cid}/assess",
-        json={"assessment_date": "2026-06-01", "security_id": sid},
+        json={"assessment_date": today_str, "security_id": sid},
     )
     assert rk.status_code == 201, rk.text
 
     fw = client.post(
         f"/api/v1/frameworks/companies/{cid}/assess",
-        json={"assessment_date": "2026-06-01", "security_id": sid},
+        json={"assessment_date": today_str, "security_id": sid},
     )
     assert fw.status_code == 201, fw.text
 
     payload = {
-        "as_of_date": "2026-06-01",
+        "as_of_date": today_str,
         "security_id": sid,
         "analyst_notes": {
             "executive_summary": "Analyst note: steady margin expansion observed.",
@@ -698,3 +703,299 @@ def test_alembic_0016_upgrade_and_downgrade_sqlite(
         engine.dispose()
     finally:
         get_settings.cache_clear()
+
+
+def _make_val_run(
+    cid: str,
+    sid: str,
+    *,
+    method_id: str,
+    val_date: date,
+    published_at: datetime | None,
+    val: Decimal,
+    h: str,
+) -> ValuationRun:
+    return ValuationRun(
+        company_id=UUID(cid),
+        security_id=UUID(sid),
+        template_id="non_financial_operating_company",
+        template_revision="1.0.0",
+        suitability_tier="eligible",
+        method_id=method_id,
+        formula_version=f"{method_id}.v1",
+        valuation_date=val_date,
+        published_at=published_at,
+        currency="INR",
+        status="calculated",
+        multiple_value=val if method_id in {"pe", "pb"} else None,
+        intrinsic_value_per_share=val if method_id in {"fcff_dcf", "residual_income"} else None,
+        reported_inputs_json={},
+        derived_metrics_json={},
+        assumptions_json={},
+        assumption_hash=h,
+        outputs_json={},
+        missing_inputs_json=[],
+        warnings_json=[],
+        limitations_json=[],
+        validation_refs_json={},
+        created_by="test",
+    )
+
+
+def test_valuation_publication_time_gating(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    cid, sid, _, _, _ = _seed_company_security_provenance(
+        client, "Val Pub Gate Co", sector="Manufacturing", symbol="VPGC", isin="INE004A01006"
+    )
+    # 1. Valuation dated <= as_of_date (2026-06-01) but published after (2026-06-15) -> excluded
+    v_future_pub = _make_val_run(
+        cid,
+        sid,
+        method_id="pe",
+        val_date=date(2026, 6, 1),
+        published_at=datetime(2026, 6, 15, 10, 0, tzinfo=UTC),
+        val=Decimal("20.0"),
+        h="a" * 64,
+    )
+    # 2. Valuation with unknown published_at -> excluded
+    v_null_pub = _make_val_run(
+        cid,
+        sid,
+        method_id="pb",
+        val_date=date(2026, 6, 1),
+        published_at=None,
+        val=Decimal("2.0"),
+        h="b" * 64,
+    )
+    db_session.add_all([v_future_pub, v_null_pub])
+    db_session.commit()
+
+    r1 = client.post(
+        f"/api/v1/reports/companies/{cid}/generate",
+        json={"as_of_date": "2026-06-01", "security_id": sid},
+    ).json()
+    assert r1["data_coverage_json"]["valuation"] == "missing"
+    assert "valuation_published_after_as_of_date" in r1["missing_data_json"]
+    assert "valuation_published_at_unknown" in r1["missing_data_json"]
+
+    # 3. Older eligible PE run (val_date=2026-05-20, published_at=2026-05-15) -> selected
+    v_eligible = _make_val_run(
+        cid,
+        sid,
+        method_id="pe",
+        val_date=date(2026, 5, 20),
+        published_at=datetime(2026, 5, 15, 10, 0, tzinfo=UTC),
+        val=Decimal("14.0"),
+        h="c" * 64,
+    )
+    db_session.add(v_eligible)
+    db_session.commit()
+
+    r2 = client.post(
+        f"/api/v1/reports/companies/{cid}/generate",
+        json={"as_of_date": "2026-06-01", "security_id": sid},
+    ).json()
+    assert r2["data_coverage_json"]["valuation"] == "complete"
+    assert r2["input_snapshot_json"]["valuation_run_ids"] == {"pe": str(v_eligible.id)}
+    assert r2["input_snapshot_json"]["valuation_runs"]["pe"]["published_at"] is not None
+
+
+def test_risk_assessment_temporal_and_security_scope(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    cid, sid1, _, _, _ = _seed_company_security_provenance(
+        client, "Risk Scope Co", sector="Manufacturing", symbol="RSKC1", isin="INE004A01007"
+    )
+    sid2 = client.post(
+        "/api/v1/securities",
+        json={
+            "company_id": cid,
+            "exchange": "BSE",
+            "symbol": "RSKC2",
+            "bse_security_code": "500407",
+            "series": "A",
+            "isin": "INE004A01007",
+            "security_type": "EQUITY",
+            "listing_status": "ACTIVE",
+        },
+    ).json()["id"]
+
+    # Future-created risk run (assessment_date=2026-06-01, created_at=2026-06-20) -> excluded
+    r_future = RiskAssessmentRun(
+        company_id=UUID(cid),
+        security_id=UUID(sid1),
+        template_id="non_financial_operating_company",
+        template_revision="1.0.0",
+        assessment_date=date(2026, 6, 1),
+        rule_set_id="risk_register.v1",
+        assumptions_json={},
+        assumption_hash="1" * 64,
+        stress_results_json=[],
+        validation_refs_json={},
+        summary_json={},
+        limitations_json=[],
+        created_by="test",
+        assessed_at=datetime(2026, 6, 1, 10, 0, tzinfo=UTC),
+        created_at=datetime(2026, 6, 20, 10, 0, tzinfo=UTC),
+    )
+    # Mismatched security risk run (sid2) -> excluded for sid1
+    r_other_sec = RiskAssessmentRun(
+        company_id=UUID(cid),
+        security_id=UUID(sid2),
+        template_id="non_financial_operating_company",
+        template_revision="1.0.0",
+        assessment_date=date(2026, 6, 1),
+        rule_set_id="risk_register.v1",
+        assumptions_json={},
+        assumption_hash="2" * 64,
+        stress_results_json=[],
+        validation_refs_json={},
+        summary_json={},
+        limitations_json=[],
+        created_by="test",
+        assessed_at=datetime(2026, 6, 1, 10, 0, tzinfo=UTC),
+        created_at=datetime(2026, 6, 1, 10, 0, tzinfo=UTC),
+    )
+    db_session.add_all([r_future, r_other_sec])
+    db_session.commit()
+
+    rep_none = client.post(
+        f"/api/v1/reports/companies/{cid}/generate",
+        json={"as_of_date": "2026-06-01", "security_id": sid1},
+    ).json()
+    assert rep_none["data_coverage_json"]["risk_register"] == "missing"
+    assert rep_none["input_snapshot_json"]["risk_assessment_run_id"] is None
+
+    # Company-wide run (security_id=None) -> eligible fallback
+    r_company_wide = RiskAssessmentRun(
+        company_id=UUID(cid),
+        security_id=None,
+        template_id="non_financial_operating_company",
+        template_revision="1.0.0",
+        assessment_date=date(2026, 6, 1),
+        rule_set_id="risk_register.v1",
+        assumptions_json={},
+        assumption_hash="3" * 64,
+        stress_results_json=[],
+        validation_refs_json={},
+        summary_json={},
+        limitations_json=[],
+        created_by="test",
+        assessed_at=datetime(2026, 6, 1, 10, 0, tzinfo=UTC),
+        created_at=datetime(2026, 6, 1, 10, 0, tzinfo=UTC),
+    )
+    db_session.add(r_company_wide)
+    db_session.commit()
+
+    rep_cw = client.post(
+        f"/api/v1/reports/companies/{cid}/generate",
+        json={"as_of_date": "2026-06-01", "security_id": sid1},
+    ).json()
+    assert rep_cw["data_coverage_json"]["risk_register"] == "complete"
+    assert rep_cw["input_snapshot_json"]["risk_assessment_run_id"] == str(r_company_wide.id)
+
+    # Matching security-specific run (sid1) takes priority over company-wide run
+    r_match = RiskAssessmentRun(
+        company_id=UUID(cid),
+        security_id=UUID(sid1),
+        template_id="non_financial_operating_company",
+        template_revision="1.0.0",
+        assessment_date=date(2026, 5, 25),
+        rule_set_id="risk_register.v1",
+        assumptions_json={},
+        assumption_hash="4" * 64,
+        stress_results_json=[],
+        validation_refs_json={},
+        summary_json={},
+        limitations_json=[],
+        created_by="test",
+        assessed_at=datetime(2026, 5, 25, 10, 0, tzinfo=UTC),
+        created_at=datetime(2026, 5, 25, 10, 0, tzinfo=UTC),
+    )
+    db_session.add(r_match)
+    db_session.commit()
+
+    rep_sec = client.post(
+        f"/api/v1/reports/companies/{cid}/generate",
+        json={"as_of_date": "2026-06-01", "security_id": sid1},
+    ).json()
+    assert rep_sec["input_snapshot_json"]["risk_assessment_run_id"] == str(r_match.id)
+
+
+def test_framework_assessment_temporal_gating(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    cid, sid, _, _, _ = _seed_company_security_provenance(
+        client, "FW Temp Co", sector="Manufacturing", symbol="FWTC", isin="INE004A01008"
+    )
+    # Future-created and future-evaluated framework runs -> excluded
+    fw_future_created = FrameworkAssessmentRun(
+        company_id=UUID(cid),
+        template_id="non_financial_operating_company",
+        template_revision="1.0.0",
+        assessment_date=date(2026, 6, 1),
+        catalogue_version="frameworks.v1",
+        catalogue_revision="1.0.0",
+        catalogue_snapshot_json={},
+        not_applicable_criteria_json=[],
+        summary_json={"total_evaluated": 0, "by_status": {}, "by_framework": {}},
+        limitations_json=[],
+        created_by="test",
+        evaluated_at=datetime(2026, 6, 1, 10, 0, tzinfo=UTC),
+        created_at=datetime(2026, 6, 20, 10, 0, tzinfo=UTC),
+    )
+    fw_future_eval = FrameworkAssessmentRun(
+        company_id=UUID(cid),
+        template_id="non_financial_operating_company",
+        template_revision="1.0.0",
+        assessment_date=date(2026, 6, 1),
+        catalogue_version="frameworks.v1",
+        catalogue_revision="1.0.0",
+        catalogue_snapshot_json={},
+        not_applicable_criteria_json=[],
+        summary_json={"total_evaluated": 0, "by_status": {}, "by_framework": {}},
+        limitations_json=[],
+        created_by="test",
+        evaluated_at=datetime(2026, 6, 20, 10, 0, tzinfo=UTC),
+        created_at=datetime(2026, 6, 1, 10, 0, tzinfo=UTC),
+    )
+    db_session.add_all([fw_future_created, fw_future_eval])
+    db_session.commit()
+
+    r1 = client.post(
+        f"/api/v1/reports/companies/{cid}/generate",
+        json={"as_of_date": "2026-06-01", "security_id": sid},
+    ).json()
+    assert r1["data_coverage_json"]["investor_frameworks"] == "missing"
+    assert r1["input_snapshot_json"]["framework_assessment_run_id"] is None
+
+    # Eligible historical framework run -> selected
+    fw_ok = FrameworkAssessmentRun(
+        company_id=UUID(cid),
+        template_id="non_financial_operating_company",
+        template_revision="1.0.0",
+        assessment_date=date(2026, 6, 1),
+        catalogue_version="frameworks.v1",
+        catalogue_revision="1.0.0",
+        catalogue_snapshot_json={},
+        not_applicable_criteria_json=[],
+        summary_json={"total_evaluated": 0, "by_status": {}, "by_framework": {}},
+        limitations_json=[],
+        created_by="test",
+        evaluated_at=datetime(2026, 6, 1, 10, 0, tzinfo=UTC),
+        created_at=datetime(2026, 6, 1, 10, 0, tzinfo=UTC),
+    )
+    db_session.add(fw_ok)
+    db_session.commit()
+
+    r2 = client.post(
+        f"/api/v1/reports/companies/{cid}/generate",
+        json={"as_of_date": "2026-06-01", "security_id": sid},
+    ).json()
+    assert r2["data_coverage_json"]["investor_frameworks"] == "complete"
+    assert r2["input_snapshot_json"]["framework_assessment_run_id"] == str(fw_ok.id)
+    assert r2["input_snapshot_json"]["framework_assessment_run"]["evaluated_at"] is not None
