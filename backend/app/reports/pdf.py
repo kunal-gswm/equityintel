@@ -239,36 +239,39 @@ def _claim_badge(ctype: Any) -> str:
     return f"[{raw.upper()}]"
 
 
-def _consume_claim(
-    claims: list[dict[str, Any]],
-    consumed: set[int],
-    label: str,
-    default_type: str,
-) -> str:
-    """Find a persisted claim by label, mark it consumed, and return its badge."""
-    for idx, c in enumerate(claims):
-        if idx not in consumed and c.get("label") == label:
-            consumed.add(idx)
+def _match_claim_badge(claims: list[dict[str, Any]], label: str) -> str:
+    """Return the persisted claim badge for a table row, or neutral [UNCLASSIFIED] if absent."""
+    for c in claims:
+        if c.get("label") == label:
             return _claim_badge(c.get("claim_type"))
-    return _claim_badge(default_type)
+    return "[UNCLASSIFIED]"
 
 
 def _render_claims_list(
     claims: list[dict[str, Any]],
     styles: dict[str, ParagraphStyle],
+    *,
+    heading: str | None = None,
 ) -> list[Any]:
     flow: list[Any] = []
+    if not claims:
+        return flow
+    if heading:
+        flow.append(Paragraph(heading, styles["sub_h"]))
     for c in claims:
-        ctype = str(c.get("claim_type") or "interpretation")
+        ctype = str(c.get("claim_type") or "unclassified")
         badge = _claim_badge(ctype)
         stmt = _safe_text(c.get("statement"), fallback="")
         label = c.get("label")
+        val = c.get("value")
         period = c.get("period_or_date")
         unit = c.get("unit")
         ref_txt = _format_ref(c.get("source_ref"))
         meta_parts = []
         if label:
             meta_parts.append(f"Label: {_safe_text(label)}")
+        if val is not None:
+            meta_parts.append(f"Value: {_safe_text(val)}")
         if period:
             meta_parts.append(f"Period/Date: {_safe_text(period)}")
         if unit:
@@ -294,10 +297,6 @@ def _render_section_body(
     key = sec.section_key
     sc = sec.structured_content_json or {}
     claims = sec.claims_json or []
-    consumed: set[int] = set()
-
-    def _remaining_claims() -> list[dict[str, Any]]:
-        return [c for idx, c in enumerate(claims) if idx not in consumed]
 
     if key == "cover":
         sec_info = sc.get("security") or {}
@@ -380,12 +379,7 @@ def _render_section_body(
                     str(f.get("value")) if f.get("value") is not None else "Unavailable",
                     str(f.get("unit") or "Unavailable"),
                     str(f.get("period_end") or "Unavailable"),
-                    _consume_claim(
-                        claims,
-                        consumed,
-                        f"{f.get('statement_type')}.{f.get('metric_key')}",
-                        "reported_fact",
-                    ),
+                    _match_claim_badge(claims, f"{f.get('statement_type')}.{f.get('metric_key')}"),
                     _format_ref(f.get("source_ref")),
                 ]
                 for f in facts
@@ -415,12 +409,7 @@ def _render_section_body(
                     str(c.get("unit") or "Unavailable"),
                     str(c.get("status") or "Unavailable"),
                     str(c.get("period_end") or "Unavailable"),
-                    _consume_claim(
-                        claims,
-                        consumed,
-                        f"{c.get('kind')}.{c.get('id')}",
-                        "calculated_result",
-                    ),
+                    _match_claim_badge(claims, f"{c.get('kind')}.{c.get('id')}"),
                     _format_ref(c.get("source_ref")),
                 ]
                 for c in calcs
@@ -441,16 +430,13 @@ def _render_section_body(
                     styles,
                 )
             )
-        rem = _remaining_claims()
-        if rem:
-            flow.append(Spacer(1, 3))
-            flow.extend(_render_claims_list(rem, styles))
+        flow.extend(_render_claims_list(claims, styles, heading="Persisted Claims & Traceability"))
         return flow
 
     if key == "technical_analysis":
         obs = sc.get("latest_market_observation")
         if obs:
-            obs_badge = _consume_claim(claims, consumed, "market.latest_close", "reported_fact")
+            obs_badge = _match_claim_badge(claims, "market.latest_close")
             flow.append(
                 _styled_table(
                     ["Trading Date", "Close", "Unit", "Policy", "Claim", "Provenance"],
@@ -485,11 +471,8 @@ def _render_section_body(
                     str(i.get("unit") or "Unavailable"),
                     str(i.get("status") or "Unavailable"),
                     str(i.get("trading_date") or "Unavailable"),
-                    _consume_claim(
-                        claims,
-                        consumed,
-                        f"technical.{i.get('indicator_id')}.{i.get('parameter_key')}",
-                        "calculated_result",
+                    _match_claim_badge(
+                        claims, f"technical.{i.get('indicator_id')}.{i.get('parameter_key')}"
                     ),
                     _format_ref(i.get("source_ref")),
                 ]
@@ -513,10 +496,7 @@ def _render_section_body(
             )
         if not obs and not inds:
             flow.append(Paragraph("No market or technical data available.", styles["muted"]))
-        rem = _remaining_claims()
-        if rem:
-            flow.append(Spacer(1, 3))
-            flow.extend(_render_claims_list(rem, styles))
+        flow.extend(_render_claims_list(claims, styles, heading="Persisted Claims & Traceability"))
         return flow
 
     if key == "valuation":
@@ -538,12 +518,7 @@ def _render_section_body(
                         else "Unavailable"
                     ),
                     str(v.get("currency") or "Unavailable"),
-                    _consume_claim(
-                        claims,
-                        consumed,
-                        f"valuation.{v.get('method_id')}",
-                        "calculated_result",
-                    ),
+                    _match_claim_badge(claims, f"valuation.{v.get('method_id')}"),
                     _format_ref(v.get("source_ref")),
                 ]
                 for v in vals
@@ -576,11 +551,8 @@ def _render_section_body(
             )
             for v in vals:
                 if v.get("assumptions"):
-                    a_badge = _consume_claim(
-                        claims,
-                        consumed,
-                        f"valuation.{v.get('method_id')}.assumptions",
-                        "analyst_assumption",
+                    a_badge = _match_claim_badge(
+                        claims, f"valuation.{v.get('method_id')}.assumptions"
                     )
                     flow.append(
                         Paragraph(
@@ -591,10 +563,7 @@ def _render_section_body(
                     )
         else:
             flow.append(Paragraph("No eligible valuation runs available.", styles["muted"]))
-        rem = _remaining_claims()
-        if rem:
-            flow.append(Spacer(1, 3))
-            flow.extend(_render_claims_list(rem, styles))
+        flow.extend(_render_claims_list(claims, styles, heading="Persisted Claims & Traceability"))
         return flow
 
     if key == "investor_frameworks":
@@ -607,11 +576,8 @@ def _render_section_body(
                     str(r.get("status")),
                     str(r.get("explanation") or ""),
                     str(r.get("period_end") or "Unavailable"),
-                    _consume_claim(
-                        claims,
-                        consumed,
-                        f"framework.{r.get('framework_id')}.{r.get('criterion_id')}",
-                        "calculated_result",
+                    _match_claim_badge(
+                        claims, f"framework.{r.get('framework_id')}.{r.get('criterion_id')}"
                     ),
                 ]
                 for r in fw_res
@@ -641,10 +607,7 @@ def _render_section_body(
                     styles["muted"],
                 )
             )
-        rem = _remaining_claims()
-        if rem:
-            flow.append(Spacer(1, 3))
-            flow.extend(_render_claims_list(rem, styles))
+        flow.extend(_render_claims_list(claims, styles, heading="Persisted Claims & Traceability"))
         return flow
 
     if key == "risk_register":
@@ -657,12 +620,7 @@ def _render_section_body(
                     str(e.get("assessment_status")),
                     str(e.get("likelihood")),
                     str(e.get("impact")),
-                    _consume_claim(
-                        claims,
-                        consumed,
-                        f"risk.{e.get('rule_id')}",
-                        "calculated_result",
-                    ),
+                    _match_claim_badge(claims, f"risk.{e.get('rule_id')}"),
                     _format_ref(e.get("source_ref")),
                 ]
                 for e in entries
@@ -688,10 +646,7 @@ def _render_section_body(
         stresses = sc.get("stress_results") or []
         if stresses:
             flow.append(Paragraph(f"Stress test results: {_safe_text(stresses)}", styles["body"]))
-        rem = _remaining_claims()
-        if rem:
-            flow.append(Spacer(1, 3))
-            flow.extend(_render_claims_list(rem, styles))
+        flow.extend(_render_claims_list(claims, styles, heading="Persisted Claims & Traceability"))
         return flow
 
     # Section 8: limitations_and_methodology

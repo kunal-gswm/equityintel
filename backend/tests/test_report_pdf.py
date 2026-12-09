@@ -670,6 +670,21 @@ def test_pdf_preserves_every_section_claim_and_unknown_claim_type(
         "Limitations section interpretation statement.",
         "Custom neutral claim preserved.",
         "note_id=cust-99",
+        # Full content of claims matched to structured table rows must also be preserved:
+        "Reported revenue=1000.00 crores.",
+        "financial_period_id=fp-1",
+        "T11 roe=0.25 (calculated).",
+        "ratio_result_id=rat-1",
+        "Latest close is 90.00.",
+        "market_observation_id=mo-1",
+        "T13 sma=88.5.",
+        "technical_indicator_result_id=ti-1",
+        "T15 pe multiple=12.0.",
+        "valuation_run_id=vr-1",
+        "BUF_PROFITABILITY_CONSISTENCY=pass",
+        "framework_assessment_run_id=fw-1",
+        "T16 RISK_FIN_HIGH_LEVERAGE low/low.",
+        "risk_assessment_run_id=rk-1",
     ]:
         assert expected in text
 
