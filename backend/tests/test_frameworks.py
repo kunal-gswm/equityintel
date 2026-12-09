@@ -15,8 +15,11 @@ from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
 from app.db import Base, create_db_engine, create_session_factory, get_db
+from app.financials.models import FinancialPeriod
+from app.growth.models import GrowthResult
 from app.main import create_app
 from app.market_data.models import MarketObservation
+from app.valuations.models import ValuationRun
 
 
 @pytest.fixture()
@@ -817,3 +820,660 @@ def test_alembic_0015_upgrade_and_downgrade_sqlite(
         engine.dispose()
     finally:
         get_settings.cache_clear()
+
+
+def test_historical_growth_temporal_and_basis_isolation(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    cid, sid, src, ret, norm = _seed_company_security_provenance(
+        client, "Growth Isolation Co", sector="Manufacturing", symbol="GRWISO", isin="INE003A01005"
+    )
+    # Consolidated FY24, FY25, FY26 (eligible <= 2026-06-01), plus FY27 published after 2026-06-01
+    p24 = _add_period(
+        client,
+        cid,
+        src,
+        ret,
+        norm,
+        period_start="2023-04-01",
+        period_end="2024-03-31",
+        fiscal_year="FY2024",
+        published_at="2024-05-15T10:00:00Z",
+        calculate_ratios=False,
+        items=[
+            {
+                "statement_type": "income_statement",
+                "metric_key": "revenue_from_operations",
+                "original_label": "Rev",
+                "reported_value": "600.00",
+                "unit": "crores",
+            },
+            {
+                "statement_type": "income_statement",
+                "metric_key": "profit_after_tax",
+                "original_label": "PAT",
+                "reported_value": "50.00",
+                "unit": "crores",
+            },
+        ],
+    )
+    p25 = _add_period(
+        client,
+        cid,
+        src,
+        ret,
+        norm,
+        period_start="2024-04-01",
+        period_end="2025-03-31",
+        fiscal_year="FY2025",
+        published_at="2025-05-15T10:00:00Z",
+        calculate_ratios=True,
+        calculate_growth=True,
+        items=[
+            {
+                "statement_type": "income_statement",
+                "metric_key": "revenue_from_operations",
+                "original_label": "Rev",
+                "reported_value": "700.00",
+                "unit": "crores",
+            },
+            {
+                "statement_type": "income_statement",
+                "metric_key": "profit_after_tax",
+                "original_label": "PAT",
+                "reported_value": "70.00",
+                "unit": "crores",
+            },
+        ],
+    )
+    p26 = _add_period(
+        client,
+        cid,
+        src,
+        ret,
+        norm,
+        period_start="2025-04-01",
+        period_end="2026-03-31",
+        fiscal_year="FY2026",
+        published_at="2026-05-15T10:00:00Z",
+        calculate_ratios=True,
+        calculate_growth=True,
+        items=[
+            {
+                "statement_type": "income_statement",
+                "metric_key": "revenue_from_operations",
+                "original_label": "Rev",
+                "reported_value": "900.00",
+                "unit": "crores",
+            },
+            {
+                "statement_type": "income_statement",
+                "metric_key": "profit_after_tax",
+                "original_label": "PAT",
+                "reported_value": "100.00",
+                "unit": "crores",
+            },
+        ],
+    )
+
+    # Future-published FY27 period (period_end <= 2026-06-01? No, even if period_end=2026-05-01,
+    # published_at is 2026-07-01 > assessment_date 2026-06-01)
+    p_future = FinancialPeriod(
+        company_id=UUID(cid),
+        period_start=date(2025, 5, 1),
+        period_end=date(2026, 4, 30),
+        fiscal_year="FY2026_LATE",
+        reporting_frequency="annual",
+        reporting_basis="consolidated",
+        published_at=datetime(2026, 7, 1, 10, 0, tzinfo=UTC),
+        currency="INR",
+        data_source_id=UUID(src),
+        retrieval_id=UUID(ret),
+        normalized_record_id=UUID(norm),
+    )
+    db_session.add(p_future)
+    # Standalone period for mixing check
+    p_sa_prev = FinancialPeriod(
+        company_id=UUID(cid),
+        period_start=date(2023, 4, 1),
+        period_end=date(2024, 3, 31),
+        fiscal_year="FY2024_SA",
+        reporting_frequency="annual",
+        reporting_basis="standalone",
+        published_at=datetime(2024, 5, 15, 10, 0, tzinfo=UTC),
+        currency="INR",
+        data_source_id=UUID(src),
+        retrieval_id=UUID(ret),
+        normalized_record_id=UUID(norm),
+    )
+    p_sa_curr = FinancialPeriod(
+        company_id=UUID(cid),
+        period_start=date(2024, 4, 1),
+        period_end=date(2025, 3, 31),
+        fiscal_year="FY2025_SA",
+        reporting_frequency="annual",
+        reporting_basis="standalone",
+        published_at=datetime(2025, 5, 15, 10, 0, tzinfo=UTC),
+        currency="INR",
+        data_source_id=UUID(src),
+        retrieval_id=UUID(ret),
+        normalized_record_id=UUID(norm),
+    )
+    db_session.add_all([p_sa_prev, p_sa_curr])
+    db_session.flush()
+
+    # Negative growth from future-published current period (must be excluded)
+    db_session.add(
+        GrowthResult(
+            company_id=UUID(cid),
+            current_period_id=p_future.id,
+            comparison_period_id=UUID(p25),
+            metric_id="net_profit_growth",
+            growth_type="annual_yoy",
+            reporting_basis="consolidated",
+            currency="INR",
+            unit="percentage",
+            current_value=Decimal("10"),
+            previous_value=Decimal("70"),
+            growth_pct=Decimal("-85.7143"),
+            status="calculated",
+            inputs_json={},
+            validation_refs_json={},
+            catalogue_version="growth.v1",
+        )
+    )
+    # Negative growth from standalone basis (must be excluded when consolidated is selected)
+    db_session.add(
+        GrowthResult(
+            company_id=UUID(cid),
+            current_period_id=p_sa_curr.id,
+            comparison_period_id=p_sa_prev.id,
+            metric_id="net_profit_growth",
+            growth_type="annual_yoy",
+            reporting_basis="standalone",
+            currency="INR",
+            unit="percentage",
+            current_value=Decimal("10"),
+            previous_value=Decimal("50"),
+            growth_pct=Decimal("-80.00"),
+            status="calculated",
+            inputs_json={},
+            validation_refs_json={},
+            catalogue_version="growth.v1",
+        )
+    )
+    # Growth whose comparison period is published after assessment_date (must be excluded)
+    db_session.add(
+        GrowthResult(
+            company_id=UUID(cid),
+            current_period_id=UUID(p26),
+            comparison_period_id=p_future.id,
+            metric_id="net_profit_growth",
+            growth_type="annual_yoy",
+            reporting_basis="consolidated",
+            currency="INR",
+            unit="percentage",
+            current_value=Decimal("100"),
+            previous_value=Decimal("120"),
+            growth_pct=Decimal("-16.67"),
+            status="calculated",
+            inputs_json={},
+            validation_refs_json={},
+            catalogue_version="growth.v1",
+        )
+    )
+    db_session.commit()
+
+    resp = client.post(
+        f"/api/v1/frameworks/companies/{cid}/assess",
+        json={
+            "assessment_date": "2026-06-01",
+            "security_id": sid,
+            "framework_ids": ["lynch_inspired"],
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    run = resp.json()
+    res = {r["criterion_id"]: r for r in run["results"]}
+    # Only the 2 eligible consolidated growths (p26/p25 = +42.8571% and p25/p24 = +40%) remain
+    # Ordered newest first -> [42.8571, 40.0] -> pass!
+    assert res["LYN_GROWTH_CONSISTENCY"]["status"] == "pass"
+    series = res["LYN_GROWTH_CONSISTENCY"]["evidence_json"][0]["net_profit_growth_history"]
+    assert len(series) == 2
+    assert Decimal(series[0]) > Decimal(series[1])
+    assert p24 is not None
+
+
+def test_margin_of_safety_date_and_security_alignment(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    cid, sid1, src, ret, norm = _seed_company_security_provenance(
+        client, "MOS Align Co", sector="Manufacturing", symbol="MOSAL1", isin="INE003A01006"
+    )
+    sid2 = client.post(
+        "/api/v1/securities",
+        json={
+            "company_id": cid,
+            "exchange": "BSE",
+            "symbol": "MOSAL2",
+            "bse_security_code": "500106",
+            "series": "A",
+            "isin": "INE003A01006",
+            "security_type": "EQUITY",
+            "listing_status": "ACTIVE",
+        },
+    ).json()["id"]
+
+    # Seed price on 2026-06-01 (90 -> MOS >= 30% pass) and newer price on 2026-06-10 (200 -> fail)
+    _seed_market_price(
+        db_session, sid1, src, ret, norm, trading_date=date(2026, 6, 1), close_price="90.00"
+    )
+    _seed_market_price(
+        db_session, sid1, src, ret, norm, trading_date=date(2026, 6, 10), close_price="200.00"
+    )
+
+    # Seed ValuationRun on 2026-06-01 for sid1 (intrinsic = 150.00)
+    v_sid1 = ValuationRun(
+        company_id=UUID(cid),
+        security_id=UUID(sid1),
+        template_id="non_financial_operating_company",
+        template_revision="1.0.0",
+        suitability_tier="eligible",
+        method_id="fcff_dcf",
+        formula_version="fcff_dcf.v1",
+        valuation_date=date(2026, 6, 1),
+        price_date=date(2026, 6, 1),
+        currency="INR",
+        status="calculated",
+        intrinsic_value_per_share=Decimal("150.00"),
+        reported_inputs_json={},
+        derived_metrics_json={},
+        assumptions_json={},
+        assumption_hash="a" * 64,
+        outputs_json={},
+        missing_inputs_json=[],
+        warnings_json=[],
+        limitations_json=[],
+        validation_refs_json={},
+        created_by="test",
+    )
+    db_session.add(v_sid1)
+    db_session.commit()
+
+    # 1 & 2: assessment_date (2026-06-15) != valuation_date (2026-06-01), newer close exists (200)
+    r1 = client.post(
+        f"/api/v1/frameworks/companies/{cid}/assess",
+        json={
+            "assessment_date": "2026-06-15",
+            "security_id": sid1,
+            "framework_ids": ["graham_inspired"],
+        },
+    ).json()
+    mos1 = {r["criterion_id"]: r for r in r1["results"]}["GRH_MARGIN_OF_SAFETY"]
+    assert mos1["status"] == "pass"
+    assert mos1["provenance_refs_json"]["trading_date"] == "2026-06-01"
+    assert mos1["provenance_refs_json"]["valuation_price_date"] == "2026-06-01"
+    assert mos1["provenance_refs_json"]["security_id"] == sid1
+
+    # 3: Assessment for sid2 must NOT pick sid1's ValuationRun
+    r2 = client.post(
+        f"/api/v1/frameworks/companies/{cid}/assess",
+        json={
+            "assessment_date": "2026-06-15",
+            "security_id": sid2,
+            "framework_ids": ["graham_inspired"],
+        },
+    ).json()
+    mos2 = {r["criterion_id"]: r for r in r2["results"]}["GRH_MARGIN_OF_SAFETY"]
+    assert mos2["status"] == "insufficient"
+
+    # 4: Valuation with price_date lacking a matching MarketObservation -> insufficient
+    v_missing_px = ValuationRun(
+        company_id=UUID(cid),
+        security_id=UUID(sid2),
+        template_id="non_financial_operating_company",
+        template_revision="1.0.0",
+        suitability_tier="eligible",
+        method_id="fcff_dcf",
+        formula_version="fcff_dcf.v1",
+        valuation_date=date(2026, 6, 5),
+        price_date=date(2026, 6, 5),
+        currency="INR",
+        status="calculated",
+        intrinsic_value_per_share=Decimal("150.00"),
+        reported_inputs_json={},
+        derived_metrics_json={},
+        assumptions_json={},
+        assumption_hash="b" * 64,
+        outputs_json={},
+        missing_inputs_json=[],
+        warnings_json=[],
+        limitations_json=[],
+        validation_refs_json={},
+        created_by="test",
+    )
+    db_session.add(v_missing_px)
+    db_session.commit()
+
+    r3 = client.post(
+        f"/api/v1/frameworks/companies/{cid}/assess",
+        json={
+            "assessment_date": "2026-06-15",
+            "security_id": sid2,
+            "framework_ids": ["graham_inspired"],
+        },
+    ).json()
+    mos3 = {r["criterion_id"]: r for r in r3["results"]}["GRH_MARGIN_OF_SAFETY"]
+    assert mos3["status"] == "insufficient"
+    assert "market.close_aligned" in mos3["missing_evidence_json"]
+
+
+def test_non_positive_pe_and_pb_rejected_in_graham_and_lynch(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    cid, sid, src, ret, norm = _seed_company_security_provenance(
+        client, "Neg Multiple Co", sector="Manufacturing", symbol="NEGM", isin="INE003A01007"
+    )
+    p1 = _add_period(
+        client,
+        cid,
+        src,
+        ret,
+        norm,
+        period_start="2024-04-01",
+        period_end="2025-03-31",
+        fiscal_year="FY2025",
+        published_at="2025-05-15T10:00:00Z",
+        calculate_ratios=True,
+        items=[
+            {
+                "statement_type": "income_statement",
+                "metric_key": "revenue_from_operations",
+                "original_label": "Rev",
+                "reported_value": "500.00",
+                "unit": "crores",
+            },
+            {
+                "statement_type": "income_statement",
+                "metric_key": "profit_after_tax",
+                "original_label": "PAT",
+                "reported_value": "50.00",
+                "unit": "crores",
+            },
+            {
+                "statement_type": "income_statement",
+                "metric_key": "weighted_average_diluted_shares",
+                "original_label": "Shares",
+                "reported_value": "10.00",
+                "unit": "crores",
+            },
+        ],
+    )
+    _add_period(
+        client,
+        cid,
+        src,
+        ret,
+        norm,
+        period_start="2025-04-01",
+        period_end="2026-03-31",
+        fiscal_year="FY2026",
+        published_at="2026-05-15T10:00:00Z",
+        calculate_ratios=True,
+        calculate_growth=True,
+        items=[
+            {
+                "statement_type": "income_statement",
+                "metric_key": "revenue_from_operations",
+                "original_label": "Rev",
+                "reported_value": "600.00",
+                "unit": "crores",
+            },
+            {
+                "statement_type": "income_statement",
+                "metric_key": "profit_after_tax",
+                "original_label": "PAT",
+                "reported_value": "60.00",
+                "unit": "crores",
+            },
+            {
+                "statement_type": "income_statement",
+                "metric_key": "weighted_average_diluted_shares",
+                "original_label": "Shares",
+                "reported_value": "10.00",
+                "unit": "crores",
+            },
+        ],
+    )
+    assert p1 is not None
+
+    for pe_val, pb_val in [(Decimal("-5.0"), Decimal("1.2")), (Decimal("0"), Decimal("0"))]:
+        db_session.add(
+            ValuationRun(
+                company_id=UUID(cid),
+                security_id=UUID(sid),
+                template_id="non_financial_operating_company",
+                template_revision="1.0.0",
+                suitability_tier="eligible",
+                method_id="pe",
+                formula_version="pe.v1",
+                valuation_date=date(2026, 6, 1),
+                price_date=date(2026, 6, 1),
+                currency="INR",
+                status="calculated",
+                multiple_value=pe_val,
+                reported_inputs_json={},
+                derived_metrics_json={},
+                assumptions_json={},
+                assumption_hash=f"pe{pe_val}".ljust(64, "0")[:64],
+                outputs_json={},
+                missing_inputs_json=[],
+                warnings_json=[],
+                limitations_json=[],
+                validation_refs_json={},
+                created_by="test",
+            )
+        )
+        db_session.add(
+            ValuationRun(
+                company_id=UUID(cid),
+                security_id=UUID(sid),
+                template_id="non_financial_operating_company",
+                template_revision="1.0.0",
+                suitability_tier="eligible",
+                method_id="pb",
+                formula_version="pb.v1",
+                valuation_date=date(2026, 6, 1),
+                price_date=date(2026, 6, 1),
+                currency="INR",
+                status="calculated",
+                multiple_value=pb_val,
+                reported_inputs_json={},
+                derived_metrics_json={},
+                assumptions_json={},
+                assumption_hash=f"pb{pb_val}".ljust(64, "0")[:64],
+                outputs_json={},
+                missing_inputs_json=[],
+                warnings_json=[],
+                limitations_json=[],
+                validation_refs_json={},
+                created_by="test",
+            )
+        )
+        db_session.commit()
+
+        resp = client.post(
+            f"/api/v1/frameworks/companies/{cid}/assess",
+            json={
+                "assessment_date": "2026-06-01",
+                "security_id": sid,
+                "framework_ids": ["graham_inspired", "lynch_inspired"],
+            },
+        )
+        assert resp.status_code == 201, resp.text
+        res = {r["criterion_id"]: r for r in resp.json()["results"]}
+        assert res["GRH_VALUATION_MULTIPLES"]["status"] == "fail"
+        assert "not meaningful" in res["GRH_VALUATION_MULTIPLES"]["explanation"].lower()
+        assert res["LYN_PEG_DISCIPLINE"]["status"] == "fail"
+        assert "not meaningful" in res["LYN_PEG_DISCIPLINE"]["explanation"].lower()
+
+
+def test_graham_earnings_consistency_requires_t10_validated_history(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    cid, sid, src, ret, norm = _seed_company_security_provenance(
+        client, "Hist T10 Co", sector="Manufacturing", symbol="HT10", isin="INE003A01008"
+    )
+    # Historical FY2025 unvalidated
+    _add_period(
+        client,
+        cid,
+        src,
+        ret,
+        norm,
+        period_start="2024-04-01",
+        period_end="2025-03-31",
+        fiscal_year="FY2025",
+        published_at="2025-05-15T10:00:00Z",
+        validate=False,
+        calculate_ratios=False,
+        items=[
+            {
+                "statement_type": "income_statement",
+                "metric_key": "profit_after_tax",
+                "original_label": "PAT",
+                "reported_value": "80.00",
+                "unit": "crores",
+            },
+        ],
+    )
+    # Current FY2026 validated
+    _add_period(
+        client,
+        cid,
+        src,
+        ret,
+        norm,
+        period_start="2025-04-01",
+        period_end="2026-03-31",
+        fiscal_year="FY2026",
+        published_at="2026-05-15T10:00:00Z",
+        validate=True,
+        calculate_ratios=False,
+        items=[
+            {
+                "statement_type": "income_statement",
+                "metric_key": "revenue_from_operations",
+                "original_label": "Rev",
+                "reported_value": "500.00",
+                "unit": "crores",
+            },
+            {
+                "statement_type": "income_statement",
+                "metric_key": "profit_after_tax",
+                "original_label": "PAT",
+                "reported_value": "100.00",
+                "unit": "crores",
+            },
+        ],
+    )
+    r_unval = client.post(
+        f"/api/v1/frameworks/companies/{cid}/assess",
+        json={
+            "assessment_date": "2026-06-01",
+            "security_id": sid,
+            "framework_ids": ["graham_inspired"],
+        },
+    ).json()
+    ec_unval = {r["criterion_id"]: r for r in r_unval["results"]}["GRH_EARNINGS_CONSISTENCY"]
+    assert ec_unval["status"] == "insufficient"
+    assert "annual_periods_t10_validated(>=2)" in ec_unval["missing_evidence_json"]
+
+    # Historical FY2024 with failed T10 income_statement rule -> also excluded
+    _add_period(
+        client,
+        cid,
+        src,
+        ret,
+        norm,
+        period_start="2023-04-01",
+        period_end="2024-03-31",
+        fiscal_year="FY2024",
+        published_at="2024-05-15T10:00:00Z",
+        validate=True,
+        calculate_ratios=False,
+        items=[
+            {
+                "statement_type": "income_statement",
+                "metric_key": "revenue_from_operations",
+                "original_label": "Rev",
+                "reported_value": "400.00",
+                "unit": "crores",
+            },
+            {
+                "statement_type": "income_statement",
+                "metric_key": "other_income",
+                "original_label": "Other Income",
+                "reported_value": "10.00",
+                "unit": "crores",
+            },
+            {
+                "statement_type": "income_statement",
+                "metric_key": "total_income",
+                "original_label": "Total Income",
+                "reported_value": "999.00",
+                "unit": "crores",
+            },
+            {
+                "statement_type": "income_statement",
+                "metric_key": "profit_after_tax",
+                "original_label": "PAT",
+                "reported_value": "60.00",
+                "unit": "crores",
+            },
+        ],
+    )
+    r_fail = client.post(
+        f"/api/v1/frameworks/companies/{cid}/assess",
+        json={
+            "assessment_date": "2026-06-01",
+            "security_id": sid,
+            "framework_ids": ["graham_inspired"],
+        },
+    ).json()
+    ec_fail = {r["criterion_id"]: r for r in r_fail["results"]}["GRH_EARNINGS_CONSISTENCY"]
+    assert ec_fail["status"] == "insufficient"
+
+
+def test_immutable_catalogue_snapshot_contains_definitions_and_thresholds(
+    client: TestClient,
+) -> None:
+    cid, sid, _, _, _ = _seed_company_security_provenance(
+        client, "Snapshot Co", sector="Manufacturing", symbol="SNAP", isin="INE003A01009"
+    )
+    resp = client.post(
+        f"/api/v1/frameworks/companies/{cid}/assess",
+        json={
+            "assessment_date": "2026-06-01",
+            "security_id": sid,
+            "framework_ids": ["buffett_inspired"],
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    snap = resp.json()["catalogue_snapshot_json"]
+    assert snap["catalogue_version"] == "frameworks.v1"
+    assert snap["catalogue_revision"] == "1.0.0"
+    assert snap["template_id"] == "non_financial_operating_company"
+    assert len(snap["frameworks"]) == 1
+    assert snap["frameworks"][0]["framework_id"] == "buffett_inspired"
+    assert len(snap["criteria"]) == 5
+    for crit in snap["criteria"]:
+        assert crit["framework_id"] == "buffett_inspired"
+        assert crit["definition"]
+        assert crit["evaluation_logic"]
+        assert "thresholds" in crit
+        assert crit["thresholds"]

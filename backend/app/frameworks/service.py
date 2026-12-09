@@ -14,6 +14,7 @@ from app.frameworks.catalogue import (
     CATALOGUE_REVISION,
     CATALOGUE_VERSION,
     CRITERION_CATALOGUE,
+    CRITERION_THRESHOLDS,
     DOMAIN_REQUIRED_RULES,
     FRAMEWORK_CATALOGUE,
     CriterionDefinition,
@@ -130,7 +131,14 @@ def _select_eligible_periods(
             if cons:
                 eligible = cons
         period = eligible[0]
-    annuals = [p for p in eligible if p.reporting_frequency == "annual"]
+    if period is not None:
+        annuals = [
+            p
+            for p in eligible
+            if p.reporting_frequency == "annual" and p.reporting_basis == period.reporting_basis
+        ]
+    else:
+        annuals = [p for p in eligible if p.reporting_frequency == "annual"]
     return period, annuals
 
 
@@ -211,15 +219,17 @@ def _risk_status_to_level(entry: RiskRegisterEntry | None) -> str | None:
 def _evaluate_criterion(
     c: CriterionDefinition,
     *,
+    db: Session,
     template_id: str,
+    security: Security | None,
     period: FinancialPeriod | None,
     annuals: list[FinancialPeriod],
+    annual_t10_by_id: dict[UUID, tuple[set[str], set[str], dict[str, Any]]],
     items: dict[tuple[str, str], FinancialLineItem],
     ratios: dict[str, RatioResult],
     growths: dict[str, GrowthResult],
     all_annual_growths: list[GrowthResult],
     valuations: dict[str, ValuationRun],
-    latest_close: MarketObservation | None,
     risk_run: RiskAssessmentRun | None,
     risk_entries: dict[str, RiskRegisterEntry],
     evaluated_t10: set[str],
@@ -510,9 +520,15 @@ def _evaluate_criterion(
         )
 
     if cid == "GRH_EARNINGS_CONSISTENCY":
+        req_is = DOMAIN_REQUIRED_RULES["income_statement"]
         pats: list[Decimal] = []
         ev = []
+        checked_periods: list[dict[str, Any]] = []
         for p in annuals[:3]:
+            p_eval, p_fail, p_refs = annual_t10_by_id.get(p.id, (set(), set(), {}))
+            missing_is = [r for r in req_is if r not in p_eval]
+            failed_is = [r for r in req_is if r in p_fail]
+            t10_valid = not missing_is and not failed_is
             p_item = next(
                 (
                     i
@@ -523,33 +539,52 @@ def _evaluate_criterion(
                 ),
                 None,
             )
+            checked_periods.append(
+                {
+                    "financial_period_id": str(p.id),
+                    "period_end": p.period_end.isoformat(),
+                    "published_at": p.published_at.isoformat() if p.published_at else None,
+                    "data_source_id": str(p.data_source_id),
+                    "retrieval_id": str(p.retrieval_id),
+                    "normalized_record_id": str(p.normalized_record_id),
+                    "t10_valid": t10_valid,
+                    "missing_t10_rules": missing_is,
+                    "failed_t10_rules": failed_is,
+                    "validation_refs": p_refs,
+                }
+            )
+            if not t10_valid:
+                continue
             if p_item is not None and p_item.reported_value is not None:
                 pats.append(p_item.reported_value)
                 ev.append(
                     {
+                        "financial_period_id": str(p.id),
                         "period_end": p.period_end.isoformat(),
                         "profit_after_tax": str(p_item.reported_value),
+                        "t10_valid": True,
                     }
                 )
+        hist_prov = {"selected_period": prov_period, "periods_checked": checked_periods}
         if len(pats) < 2:
             return (
                 "insufficient",
-                "Need >= 2 annual periods with profit_after_tax.",
+                "Need >= 2 T10-validated annual periods with profit_after_tax.",
                 ev,
-                {},
+                {"validated_annual_periods": len(pats)},
                 None,
-                prov_period,
-                ["annual_periods(>=2)"],
+                hist_prov,
+                ["annual_periods_t10_validated(>=2)"],
             )
         losses = sum(1 for x in pats if x <= _ZERO)
         st = "pass" if losses == 0 else ("concern" if losses == 1 else "fail")
         return (
             st,
-            f"Checked {len(pats)} annual periods; {losses} non-positive.",
+            f"Checked {len(pats)} T10-validated annual periods; {losses} non-positive.",
             ev,
             {"annual_periods_checked": len(pats), "losses": losses},
             None,
-            prov_period,
+            hist_prov,
             [],
         )
 
@@ -568,6 +603,16 @@ def _evaluate_criterion(
                     ["valuation.pb"],
                 )
             pb_v = pb_run.multiple_value
+            if pb_v <= _ZERO:
+                return (
+                    "fail",
+                    f"Non-positive lender P/B ({pb_v}) is not meaningful.",
+                    [{"source": "t15", "method": "pb", "value": str(pb_v)}],
+                    {"pb": str(pb_v)},
+                    "multiple",
+                    {"valuation_run_id": str(pb_run.id)},
+                    [],
+                )
             st = (
                 "pass"
                 if pb_v <= Decimal("1.5")
@@ -595,6 +640,16 @@ def _evaluate_criterion(
             ]
             return "insufficient", "Missing calculated T15 P/E or P/B.", [], {}, None, {}, miss
         pe_v, pb_v = pe_run.multiple_value, pb_run.multiple_value
+        if pe_v <= _ZERO or pb_v <= _ZERO:
+            return (
+                "fail",
+                f"Non-positive multiple (P/E={pe_v}, P/B={pb_v}) is not meaningful.",
+                [{"source": "t15", "pe": str(pe_v), "pb": str(pb_v)}],
+                {"pe": str(pe_v), "pb": str(pb_v)},
+                "multiple",
+                {"pe_run_id": str(pe_run.id), "pb_run_id": str(pb_run.id)},
+                [],
+            )
         if pe_v <= Decimal("15") and pb_v <= Decimal("1.5"):
             st = "pass"
         elif pe_v <= Decimal("25") and pb_v <= Decimal("3.0"):
@@ -614,41 +669,105 @@ def _evaluate_criterion(
     if cid == "GRH_MARGIN_OF_SAFETY":
         m_id = "fcff_dcf" if template_id == "non_financial_operating_company" else "residual_income"
         v_run = valuations.get(m_id)
-        if v_run is None or v_run.intrinsic_value_per_share is None or latest_close is None:
-            miss = []
-            if v_run is None or v_run.intrinsic_value_per_share is None:
-                miss.append(f"valuation.{m_id}.intrinsic_value_per_share")
-            if latest_close is None:
-                miss.append("market.close")
+        if v_run is None or v_run.intrinsic_value_per_share is None:
             return (
                 "insufficient",
-                "Missing T15 intrinsic value per share or market close.",
+                "Missing T15 intrinsic value per share.",
                 [],
                 {},
                 None,
                 {},
-                miss,
+                [f"valuation.{m_id}.intrinsic_value_per_share"],
+            )
+        target_sec_id = v_run.security_id
+        if target_sec_id is None or (security is not None and target_sec_id != security.id):
+            return (
+                "insufficient",
+                "Valuation run lacks matching security_id for margin-of-safety comparison.",
+                [],
+                {},
+                None,
+                {"valuation_run_id": str(v_run.id)},
+                ["valuation.security_id"],
+            )
+        if v_run.price_date is not None:
+            aligned_obs = db.scalars(
+                select(MarketObservation).where(
+                    MarketObservation.security_id == target_sec_id,
+                    MarketObservation.adjustment_policy == "unadjusted",
+                    MarketObservation.trading_date == v_run.price_date,
+                )
+            ).first()
+        else:
+            aligned_obs = db.scalars(
+                select(MarketObservation)
+                .where(
+                    MarketObservation.security_id == target_sec_id,
+                    MarketObservation.adjustment_policy == "unadjusted",
+                    MarketObservation.trading_date <= v_run.valuation_date,
+                )
+                .order_by(MarketObservation.trading_date.desc())
+            ).first()
+        if aligned_obs is None:
+            return (
+                "insufficient",
+                "No temporally aligned unadjusted market observation found for valuation.",
+                [],
+                {},
+                None,
+                {
+                    "valuation_run_id": str(v_run.id),
+                    "security_id": str(target_sec_id),
+                    "valuation_date": v_run.valuation_date.isoformat(),
+                    "valuation_price_date": (
+                        v_run.price_date.isoformat() if v_run.price_date else None
+                    ),
+                },
+                ["market.close_aligned"],
             )
         intr = v_run.intrinsic_value_per_share
+        aligned_prov = {
+            "valuation_run_id": str(v_run.id),
+            "valuation_date": v_run.valuation_date.isoformat(),
+            "valuation_price_date": (v_run.price_date.isoformat() if v_run.price_date else None),
+            "security_id": str(target_sec_id),
+            "market_observation_id": str(aligned_obs.id),
+            "trading_date": aligned_obs.trading_date.isoformat(),
+        }
         if intr <= _ZERO:
             return (
                 "fail",
                 "Non-positive intrinsic value per share.",
-                [{"intrinsic": str(intr), "close": str(latest_close.close)}],
-                {"intrinsic": str(intr), "close": str(latest_close.close)},
+                [
+                    {
+                        "intrinsic": str(intr),
+                        "close": str(aligned_obs.close),
+                        "trading_date": aligned_obs.trading_date.isoformat(),
+                    }
+                ],
+                {"intrinsic": str(intr), "close": str(aligned_obs.close)},
                 v_run.currency,
-                {"valuation_run_id": str(v_run.id)},
+                aligned_prov,
                 [],
             )
-        mos = (intr - latest_close.close) / intr
+        mos = (intr - aligned_obs.close) / intr
         st = "pass" if mos >= Decimal("0.30") else ("concern" if mos > _ZERO else "fail")
         return (
             st,
             f"Margin of safety={(mos * _HUNDRED):.2f}%.",
-            [{"intrinsic": str(intr), "close": str(latest_close.close), "mos": str(mos)}],
+            [
+                {
+                    "intrinsic": str(intr),
+                    "close": str(aligned_obs.close),
+                    "mos": str(mos),
+                    "trading_date": aligned_obs.trading_date.isoformat(),
+                    "valuation_run_id": str(v_run.id),
+                    "market_observation_id": str(aligned_obs.id),
+                }
+            ],
             {"margin_of_safety": str(mos)},
             "ratio",
-            {"valuation_run_id": str(v_run.id)},
+            aligned_prov,
             [],
         )
 
@@ -758,6 +877,16 @@ def _evaluate_criterion(
             if eg is None or eg.growth_pct is None:
                 miss.append("growth.eps_growth")
             return "insufficient", "Missing T15 P/E or T12 eps_growth.", [], {}, None, {}, miss
+        if pe_run.multiple_value <= _ZERO:
+            return (
+                "fail",
+                f"Non-positive P/E ({pe_run.multiple_value}) is not meaningful for PEG.",
+                [{"pe": str(pe_run.multiple_value), "eps_growth": str(eg.growth_pct)}],
+                {"pe": str(pe_run.multiple_value), "eps_growth": str(eg.growth_pct)},
+                "ratio",
+                {"valuation_run_id": str(pe_run.id)},
+                [],
+            )
         if eg.growth_pct <= _ZERO:
             return (
                 "fail",
@@ -928,42 +1057,45 @@ def assess_company_frameworks(
             "normalized_record_id": str(period.normalized_record_id),
         }
 
-    all_annual_growths = list(
-        db.scalars(
-            select(GrowthResult)
-            .join(FinancialPeriod, GrowthResult.current_period_id == FinancialPeriod.id)
-            .where(
-                GrowthResult.company_id == company_id,
-                GrowthResult.growth_type == "annual_yoy",
-                FinancialPeriod.period_end <= payload.assessment_date,
-            )
-            .order_by(FinancialPeriod.period_end.desc())
-        ).all()
+    annual_by_id = {p.id: p for p in annuals}
+    annual_t10_by_id = {p.id: _get_t10_scope(db, p) for p in annuals[:3]}
+    selected_basis = (
+        period.reporting_basis
+        if period is not None
+        else (payload.reporting_basis or (annuals[0].reporting_basis if annuals else None))
     )
 
-    valuations: dict[str, ValuationRun] = {}
-    for v in db.scalars(
-        select(ValuationRun)
-        .where(
-            ValuationRun.company_id == company_id,
-            ValuationRun.valuation_date <= payload.assessment_date,
-            ValuationRun.status == "calculated",
+    all_annual_growths: list[GrowthResult] = []
+    if annual_by_id:
+        g_stmt = select(GrowthResult).where(
+            GrowthResult.company_id == company_id,
+            GrowthResult.growth_type == "annual_yoy",
+            GrowthResult.current_period_id.in_(annual_by_id.keys()),
+            GrowthResult.comparison_period_id.in_(annual_by_id.keys()),
         )
-        .order_by(ValuationRun.valuation_date.desc(), ValuationRun.calculated_at.desc())
+        if selected_basis is not None:
+            g_stmt = g_stmt.where(GrowthResult.reporting_basis == selected_basis)
+        all_annual_growths = sorted(
+            db.scalars(g_stmt).all(),
+            key=lambda g: (
+                annual_by_id[g.current_period_id].period_end,
+                annual_by_id[g.comparison_period_id].period_end,
+            ),
+            reverse=True,
+        )
+
+    valuations: dict[str, ValuationRun] = {}
+    v_stmt = select(ValuationRun).where(
+        ValuationRun.company_id == company_id,
+        ValuationRun.valuation_date <= payload.assessment_date,
+        ValuationRun.status == "calculated",
+    )
+    if security is not None:
+        v_stmt = v_stmt.where(ValuationRun.security_id == security.id)
+    for v in db.scalars(
+        v_stmt.order_by(ValuationRun.valuation_date.desc(), ValuationRun.calculated_at.desc())
     ).all():
         valuations.setdefault(v.method_id, v)
-
-    latest_close = None
-    if security is not None:
-        latest_close = db.scalars(
-            select(MarketObservation)
-            .where(
-                MarketObservation.security_id == security.id,
-                MarketObservation.adjustment_policy == "unadjusted",
-                MarketObservation.trading_date <= payload.assessment_date,
-            )
-            .order_by(MarketObservation.trading_date.desc())
-        ).first()
 
     risk_run = db.scalars(
         select(RiskAssessmentRun)
@@ -1000,15 +1132,17 @@ def assess_company_frameworks(
 
         st, exp, ev, mv, unit_val, p_refs, miss = _evaluate_criterion(
             crit,
+            db=db,
             template_id=defn.template_id,
+            security=security,
             period=period,
             annuals=annuals,
+            annual_t10_by_id=annual_t10_by_id,
             items=items,
             ratios=ratios,
             growths=growths,
             all_annual_growths=all_annual_growths,
             valuations=valuations,
-            latest_close=latest_close,
             risk_run=risk_run,
             risk_entries=risk_entries,
             evaluated_t10=evaluated_t10,
@@ -1039,10 +1173,48 @@ def assess_company_frameworks(
     snapshot = {
         "catalogue_version": CATALOGUE_VERSION,
         "catalogue_revision": CATALOGUE_REVISION,
+        "template_id": defn.template_id,
+        "template_revision": defn.revision,
         "frameworks": [
-            fw.framework_id for fw in FRAMEWORK_CATALOGUE if fw.framework_id in selected_fws
+            {
+                "framework_id": fw.framework_id,
+                "name": fw.name,
+                "disclaimer": fw.disclaimer,
+                "description": fw.description,
+                "catalogue_version": fw.catalogue_version,
+                "revision": fw.revision,
+            }
+            for fw in FRAMEWORK_CATALOGUE
+            if fw.framework_id in selected_fws
+        ],
+        "criteria": [
+            {
+                "criterion_id": crit.criterion_id,
+                "framework_id": crit.framework_id,
+                "name": crit.name,
+                "definition": crit.definition,
+                "evaluation_logic": crit.evaluation_logic,
+                "required_evidence": list(crit.required_evidence),
+                "metric_ids": list(crit.metric_ids),
+                "applicable_templates": list(crit.applicable_templates),
+                "quality_domain": crit.quality_domain,
+                "status_interpretation": crit.status_interpretation,
+                "limitations": list(crit.limitations),
+                "thresholds": CRITERION_THRESHOLDS.get(crit.criterion_id, {}),
+            }
+            for crit in CRITERION_CATALOGUE
+            if crit.framework_id in selected_fws
         ],
     }
+    limitations = [
+        "Principle-inspired analytical checklists only; no composite investor score or "
+        "buy/sell recommendation."
+    ]
+    if any(p.published_at is None for p in annuals):
+        limitations.append(
+            "One or more eligible financial periods have unknown published_at and fell back "
+            "to period_end <= assessment_date."
+        )
     by_fw_counts: dict[str, dict[str, int]] = {}
     for res in results:
         counts = by_fw_counts.setdefault(res.framework_id, {})
@@ -1064,10 +1236,7 @@ def assess_company_frameworks(
             "by_status": dict(Counter(r.status for r in results)),
             "by_framework": by_fw_counts,
         },
-        limitations_json=[
-            "Principle-inspired analytical checklists only; no composite investor score or "
-            "buy/sell recommendation."
-        ],
+        limitations_json=limitations,
         created_by=payload.created_by,
         evaluated_at=now,
         results=results,

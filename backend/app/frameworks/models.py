@@ -29,9 +29,7 @@ class FrameworkAssessmentRun(Base):
     """Append-only investor-principle assessment run with catalogue/template snapshots."""
 
     __tablename__ = "framework_assessment_runs"
-    __table_args__ = (
-        Index("ix_framework_runs_company_date", "company_id", "assessment_date"),
-    )
+    __table_args__ = (Index("ix_framework_runs_company_date", "company_id", "assessment_date"),)
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
     company_id: Mapped[UUID] = mapped_column(
@@ -55,9 +53,7 @@ class FrameworkAssessmentRun(Base):
     catalogue_version: Mapped[str] = mapped_column(String(32), nullable=False)
     catalogue_revision: Mapped[str] = mapped_column(String(32), nullable=False)
     catalogue_snapshot_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
-    not_applicable_criteria_json: Mapped[list[dict[str, Any]]] = mapped_column(
-        JSON, nullable=False
-    )
+    not_applicable_criteria_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False)
     summary_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
     limitations_json: Mapped[list[str]] = mapped_column(JSON, nullable=False)
     created_by: Mapped[str] = mapped_column(String(120), nullable=False, default="system")

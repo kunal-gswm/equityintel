@@ -245,8 +245,9 @@ CRITERION_CATALOGUE: tuple[CriterionDefinition, ...] = (
         name="Valuation Multiple Discipline",
         definition="Checks T15 P/E and P/B against conservative multiple ceilings.",
         evaluation_logic=(
-            "Operating: P/E <= 15 and P/B <= 1.5 pass; <= 25 and <= 3.0 concern; else fail. "
-            "Lender: P/B <= 1.5 pass, <= 3.0 concern, > 3.0 fail."
+            "Operating: P/E <= 15 and P/B <= 1.5 pass; <= 25 and <= 3.0 concern; "
+            "<= 0 or above ceiling fail. "
+            "Lender: P/B <= 1.5 pass, <= 3.0 concern, <= 0 or > 3.0 fail."
         ),
         required_evidence=("valuation.pe (operating)", "valuation.pb"),
         metric_ids=("pe", "pb"),
@@ -325,7 +326,7 @@ CRITERION_CATALOGUE: tuple[CriterionDefinition, ...] = (
         definition="Checks PEG = T15 P/E divided by T12 EPS growth percentage.",
         evaluation_logic=(
             "If P/E > 0 and eps_growth > 0: PEG <= 1.0 pass, <= 1.5 concern, > 1.5 fail; "
-            "eps_growth <= 0 with P/E > 0 fail."
+            "P/E <= 0 or eps_growth <= 0 fail."
         ),
         required_evidence=("valuation.pe", "growth.eps_growth"),
         metric_ids=("pe", "eps_growth"),
@@ -420,3 +421,53 @@ CRITERION_CATALOGUE: tuple[CriterionDefinition, ...] = (
         limitations=("Macro risk requires explicit analyst-supplied exposure input.",),
     ),
 )
+
+CRITERION_THRESHOLDS: dict[str, dict[str, object]] = {
+    "BUF_PROFITABILITY_CONSISTENCY": {"pass_min": "0.15", "concern_min": "0.08"},
+    "BUF_ROE_AND_CAPITAL_EFFICIENCY": {"pass_min": "0.15", "concern_min": "0.10"},
+    "BUF_DEBT_AND_INTEREST_COVERAGE": {
+        "pass": {"debt_to_equity_max": "0.5", "interest_coverage_min": "5.0"},
+        "concern": {"debt_to_equity_max": "1.0", "interest_coverage_min": "2.5"},
+    },
+    "BUF_OCF_AND_EARNINGS_QUALITY": {"pass": "ocf > 0 and ocf >= pat", "concern": "0 < ocf < pat"},
+    "BUF_RESILIENCE_AND_GROWTH": {"pass_min_pct": "5", "concern_min_pct": "0"},
+    "GRH_FINANCIAL_STRENGTH_LIQUIDITY": {
+        "pass": {"current_ratio_min": "2.0", "debt_to_equity_max": "1.0"},
+        "concern": {"current_ratio_min": "1.25", "debt_to_equity_max": "1.5"},
+    },
+    "GRH_EARNINGS_CONSISTENCY": {
+        "min_validated_annual_periods": 2,
+        "max_periods": 3,
+        "pass_losses": 0,
+        "concern_losses": 1,
+    },
+    "GRH_VALUATION_MULTIPLES": {
+        "operating": {
+            "pass": {"pe_gt": "0", "pe_max": "15", "pb_gt": "0", "pb_max": "1.5"},
+            "concern": {"pe_gt": "0", "pe_max": "25", "pb_gt": "0", "pb_max": "3.0"},
+        },
+        "lender_nbfc": {
+            "pass": {"pb_gt": "0", "pb_max": "1.5"},
+            "concern": {"pb_gt": "0", "pb_max": "3.0"},
+        },
+        "non_positive_multiple_policy": "fail",
+    },
+    "GRH_MARGIN_OF_SAFETY": {"pass_min": "0.30", "concern_gt": "0"},
+    "LYN_REVENUE_AND_EARNINGS_GROWTH": {"pass_min_pct": "15", "concern_min_pct": "5"},
+    "LYN_GROWTH_CONSISTENCY": {"min_eligible_annual_comparisons": 2},
+    "LYN_DEBT_VS_PERFORMANCE": {"pass_max": "0.8", "concern_max": "1.5"},
+    "LYN_PEG_DISCIPLINE": {
+        "pass_max": "1.0",
+        "concern_max": "1.5",
+        "non_positive_pe_or_growth_policy": "fail",
+    },
+    "DIM_LIQUIDITY_AND_FUNDING": {"pass": "low", "concern": "medium", "fail": "high"},
+    "DIM_CREDIT_AND_CAPITAL_FORTRESS": {"pass": "low", "concern": "medium", "fail": "high"},
+    "DIM_LEVERAGE_AND_COVERAGE": {"pass": "low", "concern": "medium", "fail": "high"},
+    "DIM_GOVERNANCE_AND_DISCLOSURE": {"pass": "low", "concern": "medium", "fail": "high"},
+    "DIM_MACRO_AND_STRESS_RESILIENCE": {
+        "pass": "low_with_calculated_stress",
+        "concern": "medium",
+        "fail": "high",
+    },
+}
