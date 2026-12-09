@@ -231,6 +231,28 @@ def _styled_table(
     return tbl
 
 
+def _claim_badge(ctype: Any) -> str:
+    """Return a visible classification badge without discarding unknown claim types."""
+    raw = str(ctype or "interpretation").strip()
+    if raw in _CLAIM_LABELS:
+        return _CLAIM_LABELS[raw]
+    return f"[{raw.upper()}]"
+
+
+def _consume_claim(
+    claims: list[dict[str, Any]],
+    consumed: set[int],
+    label: str,
+    default_type: str,
+) -> str:
+    """Find a persisted claim by label, mark it consumed, and return its badge."""
+    for idx, c in enumerate(claims):
+        if idx not in consumed and c.get("label") == label:
+            consumed.add(idx)
+            return _claim_badge(c.get("claim_type"))
+    return _claim_badge(default_type)
+
+
 def _render_claims_list(
     claims: list[dict[str, Any]],
     styles: dict[str, ParagraphStyle],
@@ -238,12 +260,15 @@ def _render_claims_list(
     flow: list[Any] = []
     for c in claims:
         ctype = str(c.get("claim_type") or "interpretation")
-        badge = _CLAIM_LABELS.get(ctype, f"[{ctype.upper()}]")
+        badge = _claim_badge(ctype)
         stmt = _safe_text(c.get("statement"), fallback="")
+        label = c.get("label")
         period = c.get("period_or_date")
         unit = c.get("unit")
         ref_txt = _format_ref(c.get("source_ref"))
         meta_parts = []
+        if label:
+            meta_parts.append(f"Label: {_safe_text(label)}")
         if period:
             meta_parts.append(f"Period/Date: {_safe_text(period)}")
         if unit:
@@ -269,6 +294,10 @@ def _render_section_body(
     key = sec.section_key
     sc = sec.structured_content_json or {}
     claims = sec.claims_json or []
+    consumed: set[int] = set()
+
+    def _remaining_claims() -> list[dict[str, Any]]:
+        return [c for idx, c in enumerate(claims) if idx not in consumed]
 
     if key == "cover":
         sec_info = sc.get("security") or {}
@@ -309,13 +338,9 @@ def _render_section_body(
                 styles["muted"],
             )
         )
-        if sc.get("analyst_note"):
-            flow.append(
-                Paragraph(
-                    f"<b>[ANALYST ASSUMPTION]</b> {_safe_text(sc['analyst_note'])}",
-                    styles["claim_assumption"],
-                )
-            )
+        if claims:
+            flow.append(Spacer(1, 3))
+            flow.extend(_render_claims_list(claims, styles))
         return flow
 
     if key == "executive_summary":
@@ -355,7 +380,12 @@ def _render_section_body(
                     str(f.get("value")) if f.get("value") is not None else "Unavailable",
                     str(f.get("unit") or "Unavailable"),
                     str(f.get("period_end") or "Unavailable"),
-                    "reported_fact",
+                    _consume_claim(
+                        claims,
+                        consumed,
+                        f"{f.get('statement_type')}.{f.get('metric_key')}",
+                        "reported_fact",
+                    ),
                     _format_ref(f.get("source_ref")),
                 ]
                 for f in facts
@@ -365,11 +395,11 @@ def _render_section_body(
                     ["Metric", "Value", "Unit", "Period", "Claim", "Provenance"],
                     f_rows,
                     [
-                        avail_width * 0.25,
-                        avail_width * 0.12,
+                        avail_width * 0.24,
                         avail_width * 0.11,
+                        avail_width * 0.10,
                         avail_width * 0.12,
-                        avail_width * 0.13,
+                        avail_width * 0.16,
                         avail_width * 0.27,
                     ],
                     styles,
@@ -385,55 +415,62 @@ def _render_section_body(
                     str(c.get("unit") or "Unavailable"),
                     str(c.get("status") or "Unavailable"),
                     str(c.get("period_end") or "Unavailable"),
+                    _consume_claim(
+                        claims,
+                        consumed,
+                        f"{c.get('kind')}.{c.get('id')}",
+                        "calculated_result",
+                    ),
                     _format_ref(c.get("source_ref")),
                 ]
                 for c in calcs
             ]
             flow.append(
                 _styled_table(
-                    ["Metric", "Value", "Unit", "Status", "Period", "Formula / Ref"],
+                    ["Metric", "Value", "Unit", "Status", "Period", "Claim", "Formula / Ref"],
                     c_rows,
                     [
-                        avail_width * 0.24,
-                        avail_width * 0.12,
-                        avail_width * 0.12,
-                        avail_width * 0.13,
-                        avail_width * 0.12,
-                        avail_width * 0.27,
+                        avail_width * 0.21,
+                        avail_width * 0.10,
+                        avail_width * 0.10,
+                        avail_width * 0.11,
+                        avail_width * 0.11,
+                        avail_width * 0.16,
+                        avail_width * 0.21,
                     ],
                     styles,
                 )
             )
-        if sc.get("analyst_note"):
-            flow.append(
-                Paragraph(
-                    f"<b>[ANALYST ASSUMPTION]</b> {_safe_text(sc['analyst_note'])}",
-                    styles["claim_assumption"],
-                )
-            )
+        rem = _remaining_claims()
+        if rem:
+            flow.append(Spacer(1, 3))
+            flow.extend(_render_claims_list(rem, styles))
         return flow
 
     if key == "technical_analysis":
         obs = sc.get("latest_market_observation")
         if obs:
+            obs_badge = _consume_claim(claims, consumed, "market.latest_close", "reported_fact")
             flow.append(
                 _styled_table(
-                    ["Trading Date", "Close", "Unit", "Policy", "Provenance"],
+                    ["Trading Date", "Close", "Unit", "Policy", "Claim", "Provenance"],
                     [
                         [
                             str(obs.get("trading_date")),
                             str(obs.get("close")),
                             str(obs.get("unit")),
                             str(obs.get("adjustment_policy")),
+                            obs_badge,
                             _format_ref(obs.get("source_ref")),
                         ]
                     ],
                     [
-                        avail_width * 0.15,
                         avail_width * 0.13,
-                        avail_width * 0.15,
-                        avail_width * 0.17,
-                        avail_width * 0.40,
+                        avail_width * 0.11,
+                        avail_width * 0.13,
+                        avail_width * 0.14,
+                        avail_width * 0.16,
+                        avail_width * 0.33,
                     ],
                     styles,
                 )
@@ -448,34 +485,38 @@ def _render_section_body(
                     str(i.get("unit") or "Unavailable"),
                     str(i.get("status") or "Unavailable"),
                     str(i.get("trading_date") or "Unavailable"),
+                    _consume_claim(
+                        claims,
+                        consumed,
+                        f"technical.{i.get('indicator_id')}.{i.get('parameter_key')}",
+                        "calculated_result",
+                    ),
                     _format_ref(i.get("source_ref")),
                 ]
                 for i in inds
             ]
             flow.append(
                 _styled_table(
-                    ["Indicator", "Value", "Unit", "Status", "Date", "Source Ref"],
+                    ["Indicator", "Value", "Unit", "Status", "Date", "Claim", "Source Ref"],
                     i_rows,
                     [
-                        avail_width * 0.24,
-                        avail_width * 0.13,
-                        avail_width * 0.13,
-                        avail_width * 0.12,
-                        avail_width * 0.12,
-                        avail_width * 0.26,
+                        avail_width * 0.21,
+                        avail_width * 0.11,
+                        avail_width * 0.11,
+                        avail_width * 0.11,
+                        avail_width * 0.11,
+                        avail_width * 0.16,
+                        avail_width * 0.19,
                     ],
                     styles,
                 )
             )
         if not obs and not inds:
             flow.append(Paragraph("No market or technical data available.", styles["muted"]))
-        if sc.get("analyst_note"):
-            flow.append(
-                Paragraph(
-                    f"<b>[ANALYST ASSUMPTION]</b> {_safe_text(sc['analyst_note'])}",
-                    styles["claim_assumption"],
-                )
-            )
+        rem = _remaining_claims()
+        if rem:
+            flow.append(Spacer(1, 3))
+            flow.extend(_render_claims_list(rem, styles))
         return flow
 
     if key == "valuation":
@@ -497,44 +538,63 @@ def _render_section_body(
                         else "Unavailable"
                     ),
                     str(v.get("currency") or "Unavailable"),
+                    _consume_claim(
+                        claims,
+                        consumed,
+                        f"valuation.{v.get('method_id')}",
+                        "calculated_result",
+                    ),
                     _format_ref(v.get("source_ref")),
                 ]
                 for v in vals
             ]
             flow.append(
                 _styled_table(
-                    ["Method", "Suitability", "Status", "Intrinsic/Sh", "Multiple", "CCY", "Ref"],
+                    [
+                        "Method",
+                        "Suitability",
+                        "Status",
+                        "Intrinsic/Sh",
+                        "Multiple",
+                        "CCY",
+                        "Claim",
+                        "Ref",
+                    ],
                     v_rows,
                     [
-                        avail_width * 0.13,
-                        avail_width * 0.12,
-                        avail_width * 0.12,
-                        avail_width * 0.13,
                         avail_width * 0.11,
-                        avail_width * 0.08,
-                        avail_width * 0.31,
+                        avail_width * 0.11,
+                        avail_width * 0.11,
+                        avail_width * 0.12,
+                        avail_width * 0.09,
+                        avail_width * 0.07,
+                        avail_width * 0.16,
+                        avail_width * 0.23,
                     ],
                     styles,
                 )
             )
             for v in vals:
                 if v.get("assumptions"):
+                    a_badge = _consume_claim(
+                        claims,
+                        consumed,
+                        f"valuation.{v.get('method_id')}.assumptions",
+                        "analyst_assumption",
+                    )
                     flow.append(
                         Paragraph(
-                            f"<b>[ANALYST ASSUMPTION]</b> {escape(str(v.get('method_id')))} "
+                            f"<b>{escape(a_badge)}</b> {escape(str(v.get('method_id')))} "
                             f"assumptions: {_safe_text(v.get('assumptions'))}",
                             styles["claim_assumption"],
                         )
                     )
         else:
             flow.append(Paragraph("No eligible valuation runs available.", styles["muted"]))
-        if sc.get("analyst_note"):
-            flow.append(
-                Paragraph(
-                    f"<b>[ANALYST ASSUMPTION]</b> {_safe_text(sc['analyst_note'])}",
-                    styles["claim_assumption"],
-                )
-            )
+        rem = _remaining_claims()
+        if rem:
+            flow.append(Spacer(1, 3))
+            flow.extend(_render_claims_list(rem, styles))
         return flow
 
     if key == "investor_frameworks":
@@ -547,19 +607,26 @@ def _render_section_body(
                     str(r.get("status")),
                     str(r.get("explanation") or ""),
                     str(r.get("period_end") or "Unavailable"),
+                    _consume_claim(
+                        claims,
+                        consumed,
+                        f"framework.{r.get('framework_id')}.{r.get('criterion_id')}",
+                        "calculated_result",
+                    ),
                 ]
                 for r in fw_res
             ]
             flow.append(
                 _styled_table(
-                    ["Framework", "Criterion", "Status", "Explanation", "Period"],
+                    ["Framework", "Criterion", "Status", "Explanation", "Period", "Claim"],
                     r_rows,
                     [
-                        avail_width * 0.18,
-                        avail_width * 0.24,
-                        avail_width * 0.11,
-                        avail_width * 0.35,
-                        avail_width * 0.12,
+                        avail_width * 0.16,
+                        avail_width * 0.21,
+                        avail_width * 0.10,
+                        avail_width * 0.27,
+                        avail_width * 0.10,
+                        avail_width * 0.16,
                     ],
                     styles,
                 )
@@ -574,13 +641,10 @@ def _render_section_body(
                     styles["muted"],
                 )
             )
-        if sc.get("analyst_note"):
-            flow.append(
-                Paragraph(
-                    f"<b>[ANALYST ASSUMPTION]</b> {_safe_text(sc['analyst_note'])}",
-                    styles["claim_assumption"],
-                )
-            )
+        rem = _remaining_claims()
+        if rem:
+            flow.append(Spacer(1, 3))
+            flow.extend(_render_claims_list(rem, styles))
         return flow
 
     if key == "risk_register":
@@ -593,21 +657,28 @@ def _render_section_body(
                     str(e.get("assessment_status")),
                     str(e.get("likelihood")),
                     str(e.get("impact")),
+                    _consume_claim(
+                        claims,
+                        consumed,
+                        f"risk.{e.get('rule_id')}",
+                        "calculated_result",
+                    ),
                     _format_ref(e.get("source_ref")),
                 ]
                 for e in entries
             ]
             flow.append(
                 _styled_table(
-                    ["Rule ID", "Category", "Status", "Likelihood", "Impact", "Source Ref"],
+                    ["Rule ID", "Category", "Status", "Likelihood", "Impact", "Claim", "Ref"],
                     rk_rows,
                     [
-                        avail_width * 0.26,
-                        avail_width * 0.12,
-                        avail_width * 0.15,
+                        avail_width * 0.22,
                         avail_width * 0.11,
-                        avail_width * 0.11,
-                        avail_width * 0.25,
+                        avail_width * 0.13,
+                        avail_width * 0.09,
+                        avail_width * 0.09,
+                        avail_width * 0.16,
+                        avail_width * 0.20,
                     ],
                     styles,
                 )
@@ -617,13 +688,10 @@ def _render_section_body(
         stresses = sc.get("stress_results") or []
         if stresses:
             flow.append(Paragraph(f"Stress test results: {_safe_text(stresses)}", styles["body"]))
-        if sc.get("analyst_note"):
-            flow.append(
-                Paragraph(
-                    f"<b>[ANALYST ASSUMPTION]</b> {_safe_text(sc['analyst_note'])}",
-                    styles["claim_assumption"],
-                )
-            )
+        rem = _remaining_claims()
+        if rem:
+            flow.append(Spacer(1, 3))
+            flow.extend(_render_claims_list(rem, styles))
         return flow
 
     # Section 8: limitations_and_methodology
@@ -642,13 +710,9 @@ def _render_section_body(
             styles,
         )
     )
-    if sc.get("analyst_note"):
-        flow.append(
-            Paragraph(
-                f"<b>[ANALYST ASSUMPTION]</b> {_safe_text(sc['analyst_note'])}",
-                styles["claim_assumption"],
-            )
-        )
+    if claims:
+        flow.append(Spacer(1, 3))
+        flow.extend(_render_claims_list(claims, styles))
     return flow
 
 

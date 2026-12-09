@@ -4,7 +4,7 @@ from collections.abc import Generator
 from datetime import date
 from io import BytesIO
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -296,6 +296,8 @@ def test_pdf_export_valid_full_report_structure_and_non_mutation(
     assert positions == sorted(positions)
 
     # Claim classifications, provenance, checksum, and long wrapped note present
+    assert "[REPORTED FACT]" in text
+    assert "[CALCULATED RESULT]" in text
     assert "[ANALYST ASSUMPTION]" in text
     assert "[INTERPRETATION]" in text
     assert report_id in text
@@ -349,3 +351,328 @@ def test_pdf_export_missing_and_partial_data_and_404(client: TestClient) -> None
     assert "FIN_BS_ACCOUNTING_IDENTITY" in text
     assert "No eligible valuation runs available." in text
     assert "No eligible risk assessment available." in text
+
+
+def test_pdf_preserves_every_section_claim_and_unknown_claim_type(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    from app.reports.models import ResearchReportRun, ResearchReportSection
+
+    cid, _, _, _, _ = _seed_company_security_provenance(
+        client, "Claim Full Co", sector="Manufacturing", symbol="CLMF", isin="INE005A01003"
+    )
+    run = ResearchReportRun(
+        company_id=UUID(cid),
+        template_id="non_financial_operating_company",
+        template_revision="1.0.0",
+        as_of_date=date(2026, 6, 1),
+        reporting_basis="consolidated",
+        report_catalogue_version="research_report.v1",
+        report_catalogue_revision="1.0.0",
+        input_snapshot_json={"company_id": cid},
+        data_coverage_json={"financial_analysis": "complete"},
+        missing_data_json=[],
+        limitations_json=["Deterministic test limitation"],
+        methodology_json={"report_catalogue_version": "research_report.v1"},
+        disclaimer="Informational research only.",
+        content_checksum="c" * 64,
+        created_by="test",
+    )
+    sections_data = [
+        (
+            1,
+            "cover",
+            "Cover & Scope",
+            {"company_name": "Claim Full Co Ltd", "template_id": "non_financial_operating_company"},
+            [
+                {
+                    "claim_type": "reported_fact",
+                    "label": "company_identity",
+                    "statement": "Claim Full Co Ltd (Manufacturing)",
+                    "source_ref": {"company_id": cid},
+                },
+                {
+                    "claim_type": "calculated_result",
+                    "label": "sector_template",
+                    "statement": "Resolved sector template non_financial_operating_company.",
+                    "source_ref": {"template_id": "non_financial_operating_company"},
+                },
+            ],
+        ),
+        (
+            2,
+            "executive_summary",
+            "Executive Summary",
+            {"coverage": {"financial_analysis": "complete"}},
+            [
+                {
+                    "claim_type": "interpretation",
+                    "label": "executive_summary.overview",
+                    "statement": "Executive summary overview statement.",
+                    "source_ref": {"template_id": "non_financial_operating_company"},
+                },
+            ],
+        ),
+        (
+            3,
+            "financial_analysis",
+            "Financial Analysis & Quality",
+            {
+                "period_end": "2026-03-31",
+                "reporting_basis": "consolidated",
+                "currency": "INR",
+                "t10_quality": {"evaluated_count": 4, "failed_error_rules": []},
+                "reported_facts": [
+                    {
+                        "statement_type": "income_statement",
+                        "metric_key": "revenue_from_operations",
+                        "value": "1000.00",
+                        "unit": "crores",
+                        "period_end": "2026-03-31",
+                        "source_ref": {"financial_period_id": "fp-1"},
+                    }
+                ],
+                "calculated_results": [
+                    {
+                        "kind": "ratio",
+                        "id": "roe",
+                        "value": "0.25",
+                        "unit": "ratio",
+                        "status": "calculated",
+                        "period_end": "2026-03-31",
+                        "source_ref": {"ratio_result_id": "rat-1"},
+                    }
+                ],
+            },
+            [
+                {
+                    "claim_type": "reported_fact",
+                    "label": "income_statement.revenue_from_operations",
+                    "statement": "Reported revenue=1000.00 crores.",
+                    "source_ref": {"financial_period_id": "fp-1"},
+                },
+                {
+                    "claim_type": "calculated_result",
+                    "label": "ratio.roe",
+                    "statement": "T11 roe=0.25 (calculated).",
+                    "source_ref": {"ratio_result_id": "rat-1"},
+                },
+                {
+                    "claim_type": "analyst_assumption",
+                    "label": "financial_analysis.analyst_note",
+                    "statement": "Financial section analyst note.",
+                    "source_ref": {"attribution": "analyst_request_note"},
+                },
+                {
+                    "claim_type": "interpretation",
+                    "label": "financial_analysis.summary",
+                    "statement": "Financial section interpretation statement.",
+                    "source_ref": {"financial_period_id": "fp-1"},
+                },
+            ],
+        ),
+        (
+            4,
+            "technical_analysis",
+            "Market & Technical Analysis",
+            {
+                "latest_market_observation": {
+                    "trading_date": "2026-06-01",
+                    "close": "90.00",
+                    "unit": "INR_PER_SHARE",
+                    "adjustment_policy": "unadjusted",
+                    "source_ref": {"market_observation_id": "mo-1"},
+                },
+                "indicators": [
+                    {
+                        "indicator_id": "sma",
+                        "parameter_key": "period=20",
+                        "value": "88.5",
+                        "unit": "INR_PER_SHARE",
+                        "status": "calculated",
+                        "trading_date": "2026-06-01",
+                        "source_ref": {"technical_indicator_result_id": "ti-1"},
+                    }
+                ],
+            },
+            [
+                {
+                    "claim_type": "reported_fact",
+                    "label": "market.latest_close",
+                    "statement": "Latest close is 90.00.",
+                    "source_ref": {"market_observation_id": "mo-1"},
+                },
+                {
+                    "claim_type": "calculated_result",
+                    "label": "technical.sma.period=20",
+                    "statement": "T13 sma=88.5.",
+                    "source_ref": {"technical_indicator_result_id": "ti-1"},
+                },
+            ],
+        ),
+        (
+            5,
+            "valuation",
+            "Valuation & Assumptions",
+            {
+                "valuations": [
+                    {
+                        "method_id": "pe",
+                        "suitability_tier": "eligible",
+                        "status": "calculated",
+                        "intrinsic_value_per_share": None,
+                        "multiple_value": "12.0",
+                        "currency": "INR",
+                        "assumptions": {"note": "trailing"},
+                        "source_ref": {"valuation_run_id": "vr-1"},
+                    }
+                ]
+            },
+            [
+                {
+                    "claim_type": "calculated_result",
+                    "label": "valuation.pe",
+                    "statement": "T15 pe multiple=12.0.",
+                    "source_ref": {"valuation_run_id": "vr-1"},
+                },
+                {
+                    "claim_type": "analyst_assumption",
+                    "label": "valuation.pe.assumptions",
+                    "statement": "Valuation assumption statement.",
+                    "source_ref": {"valuation_run_id": "vr-1"},
+                },
+                {
+                    "claim_type": "interpretation",
+                    "label": "valuation.summary",
+                    "statement": "Valuation section interpretation statement.",
+                    "source_ref": {"valuation_run_id": "vr-1"},
+                },
+            ],
+        ),
+        (
+            6,
+            "investor_frameworks",
+            "Investor-Principle Checklists",
+            {
+                "results": [
+                    {
+                        "framework_id": "buffett_inspired",
+                        "criterion_id": "BUF_PROFITABILITY_CONSISTENCY",
+                        "status": "pass",
+                        "explanation": "Margin >= 15%",
+                        "period_end": "2026-03-31",
+                        "source_ref": {"framework_assessment_run_id": "fw-1"},
+                    }
+                ]
+            },
+            [
+                {
+                    "claim_type": "calculated_result",
+                    "label": "framework.buffett_inspired.BUF_PROFITABILITY_CONSISTENCY",
+                    "statement": "BUF_PROFITABILITY_CONSISTENCY=pass",
+                    "source_ref": {"framework_assessment_run_id": "fw-1"},
+                },
+                {
+                    "claim_type": "interpretation",
+                    "label": "investor_frameworks.summary",
+                    "statement": "Frameworks interpretation statement.",
+                    "source_ref": {"framework_assessment_run_id": "fw-1"},
+                },
+            ],
+        ),
+        (
+            7,
+            "risk_register",
+            "Risk Register & Stress Tests",
+            {
+                "entries": [
+                    {
+                        "rule_id": "RISK_FIN_HIGH_LEVERAGE",
+                        "risk_category": "financial",
+                        "assessment_status": "assessed",
+                        "likelihood": "low",
+                        "impact": "low",
+                        "source_ref": {"risk_assessment_run_id": "rk-1"},
+                    }
+                ]
+            },
+            [
+                {
+                    "claim_type": "calculated_result",
+                    "label": "risk.RISK_FIN_HIGH_LEVERAGE",
+                    "statement": "T16 RISK_FIN_HIGH_LEVERAGE low/low.",
+                    "source_ref": {"risk_assessment_run_id": "rk-1"},
+                },
+                {
+                    "claim_type": "interpretation",
+                    "label": "risk_register.summary",
+                    "statement": "Risk section interpretation statement.",
+                    "source_ref": {"risk_assessment_run_id": "rk-1"},
+                },
+            ],
+        ),
+        (
+            8,
+            "limitations_and_methodology",
+            "Limitations, Missing Data & Methodology",
+            {"missing_data": [], "limitations": ["Deterministic test limitation"]},
+            [
+                {
+                    "claim_type": "interpretation",
+                    "label": "limitations_and_methodology.summary",
+                    "statement": "Limitations section interpretation statement.",
+                    "source_ref": {"methodology": "research_report.v1"},
+                },
+                {
+                    "claim_type": "custom_observation",
+                    "label": "limitations.custom",
+                    "statement": "Custom neutral claim preserved.",
+                    "source_ref": {"note_id": "cust-99"},
+                },
+            ],
+        ),
+    ]
+    for order, skey, stitle, sjson, sclaims in sections_data:
+        run.sections.append(
+            ResearchReportSection(
+                section_key=skey,
+                section_title=stitle,
+                section_order=order,
+                coverage_status="complete",
+                summary_text=f"Summary for {skey}.",
+                structured_content_json=sjson,
+                claims_json=sclaims,
+                missing_data_json=[],
+                limitations_json=[],
+            )
+        )
+    db_session.add(run)
+    db_session.commit()
+
+    p1 = client.get(f"/api/v1/reports/{run.id}/pdf")
+    p2 = client.get(f"/api/v1/reports/{run.id}/pdf")
+    assert p1.status_code == 200
+    assert p1.content == p2.content
+
+    _, text = _extract_pdf_text(p1.content)
+    for expected in [
+        "[REPORTED FACT]",
+        "[CALCULATED RESULT]",
+        "[ANALYST ASSUMPTION]",
+        "[INTERPRETATION]",
+        "[CUSTOM_OBSERVATION]",
+        "Financial section analyst note.",
+        "Financial section interpretation statement.",
+        "Valuation section interpretation statement.",
+        "Frameworks interpretation statement.",
+        "Risk section interpretation statement.",
+        "Limitations section interpretation statement.",
+        "Custom neutral claim preserved.",
+        "note_id=cust-99",
+    ]:
+        assert expected in text
+
+    # Persisted checksum and record untouched
+    db_session.refresh(run)
+    assert run.content_checksum == "c" * 64
