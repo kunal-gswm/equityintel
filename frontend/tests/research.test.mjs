@@ -26,6 +26,9 @@ const { ReportHistoryList } = await import("@/features/reports/ReportHistoryList
 const { ReportViewer } = await import("@/features/reports/ReportViewer");
 const { ReportGenerationForm } = await import("@/features/research/ReportGenerationForm");
 const { SecuritySearchPanel } = await import("@/features/research/SecuritySearchPanel");
+const { createReportCoordinator } = await import(
+  "@/features/research/selectionCoordinator"
+);
 
 function makeSampleReport() {
   return {
@@ -629,4 +632,85 @@ test("getReportDetail propagates AbortError when selection changes mid-flight", 
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test("synchronous security-selection invalidation discards deferred stale historical report response", async () => {
+  const coord = createReportCoordinator();
+  let activeSecurityId = null;
+  let displayedReport = null;
+  let reportLoadingId = null;
+
+  function selectSecurity(nextSecurityId) {
+    const changed = coord.selectSecurity(activeSecurityId, nextSecurityId);
+    if (changed) {
+      activeSecurityId = nextSecurityId;
+      displayedReport = null;
+      reportLoadingId = null;
+    }
+    return changed;
+  }
+
+  // 1. Select security A
+  assert.equal(selectSecurity("sec-A"), true);
+  assert.equal(coord.getSelectionSeq(), 1);
+  // Selecting same security A again does NOT increment sequence
+  assert.equal(selectSecurity("sec-A"), false);
+  assert.equal(coord.getSelectionSeq(), 1);
+
+  // 2. Start opening a historical report under security A with a deferred promise
+  let resolveOld;
+  let oldSignal;
+  const oldPromise = new Promise((resolve) => {
+    resolveOld = resolve;
+  });
+  const oldPending = coord.openHistoricalReport(
+    "rep-A",
+    async (_id, signal) => {
+      oldSignal = signal;
+      return oldPromise;
+    },
+    {
+      onLoading: (id) => {
+        reportLoadingId = id;
+      },
+      onSuccess: (report) => {
+        displayedReport = report;
+      },
+      onError: () => {},
+    },
+  );
+  assert.equal(reportLoadingId, "rep-A");
+
+  // 3. Synchronously select security B BEFORE the old request resolves
+  assert.equal(selectSecurity("sec-B"), true);
+  assert.equal(activeSecurityId, "sec-B");
+  assert.equal(oldSignal.aborted, true);
+  assert.equal(displayedReport, null);
+
+  // 4. Resolve the old deferred request (even if fetch ignored abort and returned data)
+  const reportA = { ...makeSampleReport(), id: "rep-A", security_id: "sec-A" };
+  resolveOld(reportA);
+  await oldPending;
+
+  // Old report must NOT be displayed under security B
+  assert.equal(displayedReport, null);
+  assert.equal(activeSecurityId, "sec-B");
+
+  // 5. A new report request under security B completes normally
+  const reportB = { ...makeSampleReport(), id: "rep-B", security_id: "sec-B" };
+  await coord.openHistoricalReport(
+    "rep-B",
+    async () => reportB,
+    {
+      onLoading: (id) => {
+        reportLoadingId = id;
+      },
+      onSuccess: (report) => {
+        displayedReport = report;
+      },
+      onError: () => {},
+    },
+  );
+  assert.equal(displayedReport?.id, "rep-B");
+  assert.equal(displayedReport?.security_id, "sec-B");
 });

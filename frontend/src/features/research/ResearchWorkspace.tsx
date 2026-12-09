@@ -5,6 +5,7 @@ import { ReportHistoryList } from "@/features/reports/ReportHistoryList";
 import { ReportViewer } from "@/features/reports/ReportViewer";
 import { ReportGenerationForm } from "@/features/research/ReportGenerationForm";
 import { SecuritySearchPanel } from "@/features/research/SecuritySearchPanel";
+import { createReportCoordinator } from "@/features/research/selectionCoordinator";
 import { ApiClientError } from "@/lib/api/client";
 import {
   getReportDetail,
@@ -36,33 +37,32 @@ export function ResearchWorkspace() {
   const [historyState, setHistoryState] = useState<HistoryState>({ kind: "idle" });
   const [reportState, setReportState] = useState<ReportDetailState>({ kind: "idle" });
 
-  const selectionSeqRef = useRef(0);
-  const reportSeqRef = useRef(0);
-  const detailAbortRef = useRef<AbortController | null>(null);
+  const coordinatorRef = useRef(createReportCoordinator());
 
   const loadCompanyHistory = useCallback(
     async (companyId: string, seq: number, signal?: AbortSignal) => {
+      const coord = coordinatorRef.current;
       setHistoryState({ kind: "loading" });
       try {
         const items = await listReportHistory(companyId, signal);
-        if (seq !== selectionSeqRef.current) {
+        if (seq !== coord.getSelectionSeq()) {
           return;
         }
         setHistoryState({ kind: "ok", items });
         if (items.length > 0) {
           const latestId = items[0].id;
-          const rSeq = ++reportSeqRef.current;
+          const { selectionSeq: selSeq, reportSeq: rSeq } = coord.beginLatestReport();
           setReportState({ kind: "loading", reportId: latestId });
           try {
             const detail = await getReportDetail(latestId, signal);
-            if (seq === selectionSeqRef.current && rSeq === reportSeqRef.current) {
+            if (coord.isReportRequestCurrent(selSeq, rSeq)) {
               setReportState({ kind: "ok", report: detail });
             }
           } catch (err) {
             if (err instanceof DOMException && err.name === "AbortError") {
               return;
             }
-            if (seq === selectionSeqRef.current && rSeq === reportSeqRef.current) {
+            if (coord.isReportRequestCurrent(selSeq, rSeq)) {
               setReportState({
                 kind: "error",
                 message:
@@ -75,7 +75,7 @@ export function ResearchWorkspace() {
         if (err instanceof DOMException && err.name === "AbortError") {
           return;
         }
-        if (seq === selectionSeqRef.current) {
+        if (seq === coord.getSelectionSeq()) {
           setHistoryState({
             kind: "error",
             message:
@@ -87,21 +87,31 @@ export function ResearchWorkspace() {
     [],
   );
 
+  function handleSelectSecurity(match: SecuritySearchMatch) {
+    const changed = coordinatorRef.current.selectSecurity(
+      selectedMatch?.security_id ?? null,
+      match.security_id,
+    );
+    if (!changed) {
+      return;
+    }
+    setSecurityDetail(null);
+    setReportState({ kind: "idle" });
+    setSelectedMatch(match);
+  }
+
   useEffect(() => {
     if (!selectedMatch) {
       return;
     }
-    const seq = ++selectionSeqRef.current;
-    reportSeqRef.current += 1;
-    detailAbortRef.current?.abort();
+    const coord = coordinatorRef.current;
+    const seq = coord.getSelectionSeq();
     const controller = new AbortController();
-    setSecurityDetail(null);
-    setReportState({ kind: "idle" });
 
     void (async () => {
       try {
         const detail = await getSecurityDetail(selectedMatch.security_id, controller.signal);
-        if (seq === selectionSeqRef.current) {
+        if (seq === coord.getSelectionSeq()) {
           setSecurityDetail(detail);
         }
       } catch {
@@ -114,33 +124,20 @@ export function ResearchWorkspace() {
   }, [selectedMatch, loadCompanyHistory]);
 
   async function handleSelectHistoricalReport(reportId: string) {
-    const selSeq = selectionSeqRef.current;
-    const seq = ++reportSeqRef.current;
-    detailAbortRef.current?.abort();
-    const controller = new AbortController();
-    detailAbortRef.current = controller;
-    setReportState({ kind: "loading", reportId });
-    try {
-      const detail = await getReportDetail(reportId, controller.signal);
-      if (selSeq === selectionSeqRef.current && seq === reportSeqRef.current) {
-        setReportState({ kind: "ok", report: detail });
-      }
-    } catch (err) {
-      if (err instanceof DOMException && err.name === "AbortError") {
-        return;
-      }
-      if (selSeq === selectionSeqRef.current && seq === reportSeqRef.current) {
+    await coordinatorRef.current.openHistoricalReport(reportId, getReportDetail, {
+      onLoading: (id) => setReportState({ kind: "loading", reportId: id }),
+      onSuccess: (detail) => setReportState({ kind: "ok", report: detail }),
+      onError: (err) =>
         setReportState({
           kind: "error",
           message:
             err instanceof ApiClientError ? err.detail : "Failed to load historical report.",
-        });
-      }
-    }
+        }),
+    });
   }
 
   function handleReportGenerated(report: ResearchReportDetailRead) {
-    reportSeqRef.current += 1;
+    coordinatorRef.current.markManualReportDisplayed();
     setReportState({ kind: "ok", report });
     if (selectedMatch && report.company_id === selectedMatch.company_id) {
       setHistoryState((prev) => {
@@ -166,7 +163,7 @@ export function ResearchWorkspace() {
         <div className="spacer-md" />
         <SecuritySearchPanel
           selectedSecurityId={selectedMatch?.security_id ?? null}
-          onSelectSecurity={(match) => setSelectedMatch(match)}
+          onSelectSecurity={handleSelectSecurity}
         />
       </section>
 
@@ -224,7 +221,10 @@ export function ResearchWorkspace() {
             errorMessage={historyState.kind === "error" ? historyState.message : undefined}
             onSelectReport={(id) => void handleSelectHistoricalReport(id)}
             onRetry={() =>
-              void loadCompanyHistory(selectedMatch.company_id, selectionSeqRef.current)
+              void loadCompanyHistory(
+                selectedMatch.company_id,
+                coordinatorRef.current.getSelectionSeq(),
+              )
             }
           />
         </section>
