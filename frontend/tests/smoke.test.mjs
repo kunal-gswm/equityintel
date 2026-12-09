@@ -18,7 +18,16 @@ test("design tokens file defines grey and violet palette variables", () => {
 test("home page and layout do not contain disallowed placeholder markers", () => {
   const pagePath = path.join(frontendRoot, "src", "app", "page.tsx");
   const pageSource = fs.readFileSync(pagePath, "utf8");
+  const wsPath = path.join(
+    frontendRoot,
+    "src",
+    "features",
+    "research",
+    "ResearchWorkspace.tsx",
+  );
+  const wsSource = fs.readFileSync(wsPath, "utf8");
 
-  assert.match(pageSource, /Research Workspace/);
+  assert.match(pageSource, /ResearchWorkspace/);
+  assert.match(wsSource, /Research Workspace/);
   assert.match(pageSource, /System Status/);
 });

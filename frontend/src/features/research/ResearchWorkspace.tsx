@@ -1,0 +1,251 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ReportHistoryList } from "@/features/reports/ReportHistoryList";
+import { ReportViewer } from "@/features/reports/ReportViewer";
+import { ReportGenerationForm } from "@/features/research/ReportGenerationForm";
+import { SecuritySearchPanel } from "@/features/research/SecuritySearchPanel";
+import { ApiClientError } from "@/lib/api/client";
+import {
+  getReportDetail,
+  getSecurityDetail,
+  listReportHistory,
+} from "@/lib/api/research";
+import type {
+  ResearchReportDetailRead,
+  ResearchReportSummaryRead,
+  SecurityDetailRead,
+  SecuritySearchMatch,
+} from "@/types/research";
+
+type HistoryState =
+  | { kind: "idle" }
+  | { kind: "loading" }
+  | { kind: "ok"; items: ResearchReportSummaryRead[] }
+  | { kind: "error"; message: string };
+
+type ReportDetailState =
+  | { kind: "idle" }
+  | { kind: "loading"; reportId: string }
+  | { kind: "ok"; report: ResearchReportDetailRead }
+  | { kind: "error"; message: string };
+
+export function ResearchWorkspace() {
+  const [selectedMatch, setSelectedMatch] = useState<SecuritySearchMatch | null>(null);
+  const [securityDetail, setSecurityDetail] = useState<SecurityDetailRead | null>(null);
+  const [historyState, setHistoryState] = useState<HistoryState>({ kind: "idle" });
+  const [reportState, setReportState] = useState<ReportDetailState>({ kind: "idle" });
+
+  const selectionSeqRef = useRef(0);
+  const reportSeqRef = useRef(0);
+
+  const loadCompanyHistory = useCallback(
+    async (companyId: string, seq: number, signal?: AbortSignal) => {
+      setHistoryState({ kind: "loading" });
+      try {
+        const items = await listReportHistory(companyId, signal);
+        if (seq !== selectionSeqRef.current) {
+          return;
+        }
+        setHistoryState({ kind: "ok", items });
+        if (items.length > 0) {
+          const latestId = items[0].id;
+          const rSeq = ++reportSeqRef.current;
+          setReportState({ kind: "loading", reportId: latestId });
+          try {
+            const detail = await getReportDetail(latestId, signal);
+            if (seq === selectionSeqRef.current && rSeq === reportSeqRef.current) {
+              setReportState({ kind: "ok", report: detail });
+            }
+          } catch (err) {
+            if (err instanceof DOMException && err.name === "AbortError") {
+              return;
+            }
+            if (seq === selectionSeqRef.current && rSeq === reportSeqRef.current) {
+              setReportState({
+                kind: "error",
+                message:
+                  err instanceof ApiClientError ? err.detail : "Failed to load latest report.",
+              });
+            }
+          }
+        }
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          return;
+        }
+        if (seq === selectionSeqRef.current) {
+          setHistoryState({
+            kind: "error",
+            message:
+              err instanceof ApiClientError ? err.detail : "Failed to load report history.",
+          });
+        }
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!selectedMatch) {
+      return;
+    }
+    const seq = ++selectionSeqRef.current;
+    const controller = new AbortController();
+    setSecurityDetail(null);
+    setReportState({ kind: "idle" });
+
+    void (async () => {
+      try {
+        const detail = await getSecurityDetail(selectedMatch.security_id, controller.signal);
+        if (seq === selectionSeqRef.current) {
+          setSecurityDetail(detail);
+        }
+      } catch {
+        // Keep search match summary if detail lookup fails or aborts.
+      }
+    })();
+
+    void loadCompanyHistory(selectedMatch.company_id, seq, controller.signal);
+    return () => controller.abort();
+  }, [selectedMatch, loadCompanyHistory]);
+
+  async function handleSelectHistoricalReport(reportId: string) {
+    const seq = ++reportSeqRef.current;
+    setReportState({ kind: "loading", reportId });
+    try {
+      const detail = await getReportDetail(reportId);
+      if (seq === reportSeqRef.current) {
+        setReportState({ kind: "ok", report: detail });
+      }
+    } catch (err) {
+      if (seq === reportSeqRef.current) {
+        setReportState({
+          kind: "error",
+          message:
+            err instanceof ApiClientError ? err.detail : "Failed to load historical report.",
+        });
+      }
+    }
+  }
+
+  function handleReportGenerated(report: ResearchReportDetailRead) {
+    reportSeqRef.current += 1;
+    setReportState({ kind: "ok", report });
+    if (selectedMatch && report.company_id === selectedMatch.company_id) {
+      setHistoryState((prev) => {
+        const { sections: _ignored, ...summary } = report;
+        void _ignored;
+        const existing = prev.kind === "ok" ? prev.items.filter((i) => i.id !== report.id) : [];
+        return { kind: "ok", items: [summary, ...existing] };
+      });
+    }
+  }
+
+  return (
+    <>
+      <section className="surface-card" aria-labelledby="workspace-overview-heading">
+        <h2 id="workspace-overview-heading" className="section-heading">
+          Research Workspace
+        </h2>
+        <p className="body-text">
+          Search NSE/BSE securities, generate deterministic non-AI research reports, inspect
+          persisted sections and claim provenance, browse company report history, and export
+          PDFs.
+        </p>
+        <div className="spacer-md" />
+        <SecuritySearchPanel
+          selectedSecurityId={selectedMatch?.security_id ?? null}
+          onSelectSecurity={(match) => setSelectedMatch(match)}
+        />
+      </section>
+
+      {selectedMatch && (
+        <section className="surface-card" aria-labelledby="selected-issuer-heading">
+          <h2 id="selected-issuer-heading" className="section-heading">
+            Selected Security &amp; Report Generation
+          </h2>
+          <div className="surface-inset selected-summary-box">
+            <div className="meta-grid">
+              <span>
+                <strong>Company:</strong>{" "}
+                {securityDetail?.company.legal_name ?? selectedMatch.company_legal_name}
+              </span>
+              <span>
+                <strong>Listing:</strong>{" "}
+                <span className="mono">
+                  {selectedMatch.exchange}:{selectedMatch.symbol}
+                </span>
+              </span>
+              <span>
+                <strong>ISIN:</strong> <span className="mono">{selectedMatch.isin}</span>
+              </span>
+              <span>
+                <strong>Sector:</strong>{" "}
+                {securityDetail?.company.sector ?? "Pending detail"}
+              </span>
+            </div>
+          </div>
+          <div className="spacer-md" />
+          <ReportGenerationForm
+            companyId={selectedMatch.company_id}
+            securityId={selectedMatch.security_id}
+            onReportGenerated={handleReportGenerated}
+          />
+        </section>
+      )}
+
+      {selectedMatch && (
+        <section className="surface-card" aria-labelledby="report-history-heading">
+          <h2 id="report-history-heading" className="section-heading">
+            Research Report History
+          </h2>
+          <ReportHistoryList
+            status={historyState.kind === "idle" ? "loading" : historyState.kind}
+            reports={historyState.kind === "ok" ? historyState.items : []}
+            selectedReportId={
+              reportState.kind === "ok"
+                ? reportState.report.id
+                : reportState.kind === "loading"
+                  ? reportState.reportId
+                  : null
+            }
+            errorMessage={historyState.kind === "error" ? historyState.message : undefined}
+            onSelectReport={(id) => void handleSelectHistoricalReport(id)}
+            onRetry={() =>
+              void loadCompanyHistory(selectedMatch.company_id, selectionSeqRef.current)
+            }
+          />
+        </section>
+      )}
+
+      {reportState.kind === "loading" && (
+        <section className="surface-card" aria-label="Loading report">
+          <p className="muted-text" role="status">
+            Loading report {reportState.reportId.slice(0, 8)}...
+          </p>
+        </section>
+      )}
+
+      {reportState.kind === "error" && (
+        <section className="surface-card" aria-label="Report error">
+          <div className="alert-box alert-error" role="alert">
+            {reportState.message}
+          </div>
+        </section>
+      )}
+
+      {reportState.kind === "ok" && (
+        <section className="surface-card" aria-labelledby="report-viewer-heading">
+          <h2 id="report-viewer-heading" className="section-heading">
+            Structured Research Report
+          </h2>
+          <ReportViewer
+            report={reportState.report}
+            securitySymbol={selectedMatch?.symbol}
+          />
+        </section>
+      )}
+    </>
+  );
+}

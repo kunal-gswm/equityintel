@@ -1,19 +1,10 @@
 import { BackendHealthStatus } from "@/components/BackendHealthStatus";
+import { ResearchWorkspace } from "@/features/research/ResearchWorkspace";
 
 export default function HomePage() {
   return (
     <>
-      <section className="surface-card" aria-labelledby="workspace-overview-heading">
-        <h2 id="workspace-overview-heading" className="section-heading">
-          Research Workspace
-        </h2>
-        <p className="body-text">
-          This is the initial application shell for EQUITYINTEL. Security
-          search, market-data ingestion, financial normalization, deterministic
-          analytics, valuation, and report export are scheduled in subsequent
-          tasks.
-        </p>
-      </section>
+      <ResearchWorkspace />
 
       <section className="surface-card" aria-labelledby="system-status-heading">
         <h2 id="system-status-heading" className="section-heading">

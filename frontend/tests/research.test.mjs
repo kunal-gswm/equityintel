@@ -1,0 +1,526 @@
+import "./ts-loader.mjs";
+import assert from "node:assert/strict";
+import test from "node:test";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+
+const { ApiClientError, extractFilenameFromContentDisposition } = await import(
+  "@/lib/api/client"
+);
+const {
+  fetchReportPdfBlob,
+  generateResearchReport,
+  getReportDetail,
+  listReportHistory,
+  searchSecurities,
+  triggerBrowserBlobDownload,
+} = await import("@/lib/api/research");
+const {
+  buildDefaultPdfFilename,
+  formatClaimLabel,
+  formatDisplayValue,
+  sortSectionsInOrder,
+} = await import("@/features/reports/formatters");
+const { ReportHistoryList } = await import("@/features/reports/ReportHistoryList");
+const { ReportViewer } = await import("@/features/reports/ReportViewer");
+const { ReportGenerationForm } = await import("@/features/research/ReportGenerationForm");
+const { SecuritySearchPanel } = await import("@/features/research/SecuritySearchPanel");
+
+function makeSampleReport() {
+  return {
+    id: "11111111-1111-1111-1111-111111111111",
+    company_id: "22222222-2222-2222-2222-222222222222",
+    security_id: "33333333-3333-3333-3333-333333333333",
+    financial_period_id: "44444444-4444-4444-4444-444444444444",
+    template_assignment_id: null,
+    template_id: "non_financial_operating_company",
+    template_revision: "1.0.0",
+    as_of_date: "2026-06-01",
+    reporting_basis: "consolidated",
+    report_catalogue_version: "research_report.v1",
+    report_catalogue_revision: "1.0.0",
+    input_snapshot_json: { company_id: "22222222-2222-2222-2222-222222222222" },
+    data_coverage_json: { financial_analysis: "complete" },
+    missing_data_json: ["valuation_runs"],
+    limitations_json: ["Non-AI deterministic report"],
+    methodology_json: { report_catalogue_version: "research_report.v1" },
+    disclaimer: "Informational research only.",
+    content_checksum: "abcdef0123456789".repeat(4),
+    created_by: "system",
+    generated_at: "2026-06-01T10:00:00Z",
+    sections: [
+      {
+        id: "s8",
+        report_run_id: "11111111-1111-1111-1111-111111111111",
+        section_key: "limitations_and_methodology",
+        section_title: "Limitations, Missing Data & Methodology",
+        section_order: 8,
+        coverage_status: "complete",
+        summary_text: "Methodology summary",
+        structured_content_json: {},
+        claims_json: [
+          {
+            claim_type: "custom_observation",
+            label: "limitations.custom",
+            statement: "Custom unknown claim preserved",
+            source_ref: { very_long_provenance_id: "prov-" + "x".repeat(48) },
+          },
+        ],
+        missing_data_json: [],
+        limitations_json: [],
+        generated_at: "2026-06-01T10:00:00Z",
+      },
+      {
+        id: "s1",
+        report_run_id: "11111111-1111-1111-1111-111111111111",
+        section_key: "cover",
+        section_title: "Cover & Scope",
+        section_order: 1,
+        coverage_status: "complete",
+        summary_text: "Cover summary",
+        structured_content_json: {},
+        claims_json: [
+          {
+            claim_type: "reported_fact",
+            label: "company_identity",
+            statement: "Sample Co Ltd",
+          },
+        ],
+        missing_data_json: [],
+        limitations_json: [],
+        generated_at: "2026-06-01T10:00:00Z",
+      },
+      {
+        id: "s2",
+        report_run_id: "11111111-1111-1111-1111-111111111111",
+        section_key: "executive_summary",
+        section_title: "Executive Summary",
+        section_order: 2,
+        coverage_status: "partial",
+        summary_text: "Exec summary",
+        structured_content_json: {},
+        claims_json: [
+          {
+            claim_type: "interpretation",
+            label: "executive_summary.overview",
+            statement: "Coverage is partial",
+          },
+        ],
+        missing_data_json: ["valuation_runs"],
+        limitations_json: [],
+        generated_at: "2026-06-01T10:00:00Z",
+      },
+      {
+        id: "s3",
+        report_run_id: "11111111-1111-1111-1111-111111111111",
+        section_key: "financial_analysis",
+        section_title: "Financial Analysis & Quality",
+        section_order: 3,
+        coverage_status: "complete",
+        summary_text: "Financial summary",
+        structured_content_json: {
+          reported_facts: [
+            {
+              statement_type: "income_statement",
+              metric_key: "revenue_from_operations",
+              value: null,
+              unit: "crores",
+              period_end: "2026-03-31",
+              source_ref: { financial_period_id: "44444444-4444-4444-4444-444444444444" },
+            },
+          ],
+          calculated_results: [
+            {
+              kind: "ratio",
+              id: "roe",
+              value: "0.22",
+              unit: "ratio",
+              status: "calculated",
+              period_end: "2026-03-31",
+              source_ref: { ratio_result_id: "rat-1" },
+            },
+          ],
+        },
+        claims_json: [
+          {
+            claim_type: "calculated_result",
+            label: "ratio.roe",
+            statement: "ROE is 0.22",
+          },
+          {
+            claim_type: "analyst_assumption",
+            label: "financial_analysis.analyst_note",
+            statement: "Analyst note on margin",
+          },
+        ],
+        missing_data_json: [],
+        limitations_json: [],
+        generated_at: "2026-06-01T10:00:00Z",
+      },
+      {
+        id: "s4",
+        report_run_id: "11111111-1111-1111-1111-111111111111",
+        section_key: "technical_analysis",
+        section_title: "Market & Technical Analysis",
+        section_order: 4,
+        coverage_status: "missing",
+        summary_text: "No market data",
+        structured_content_json: {},
+        claims_json: [],
+        missing_data_json: ["market_observation"],
+        limitations_json: [],
+        generated_at: "2026-06-01T10:00:00Z",
+      },
+      {
+        id: "s5",
+        report_run_id: "11111111-1111-1111-1111-111111111111",
+        section_key: "valuation",
+        section_title: "Valuation & Assumptions",
+        section_order: 5,
+        coverage_status: "missing",
+        summary_text: "No valuation",
+        structured_content_json: {},
+        claims_json: [],
+        missing_data_json: ["valuation_runs"],
+        limitations_json: [],
+        generated_at: "2026-06-01T10:00:00Z",
+      },
+      {
+        id: "s6",
+        report_run_id: "11111111-1111-1111-1111-111111111111",
+        section_key: "investor_frameworks",
+        section_title: "Investor-Principle Checklists",
+        section_order: 6,
+        coverage_status: "missing",
+        summary_text: "No frameworks",
+        structured_content_json: {},
+        claims_json: [],
+        missing_data_json: ["framework_assessment_run"],
+        limitations_json: [],
+        generated_at: "2026-06-01T10:00:00Z",
+      },
+      {
+        id: "s7",
+        report_run_id: "11111111-1111-1111-1111-111111111111",
+        section_key: "risk_register",
+        section_title: "Risk Register & Stress Tests",
+        section_order: 7,
+        coverage_status: "blocked_by_quality",
+        summary_text: "Risk blocked",
+        structured_content_json: {},
+        claims_json: [],
+        missing_data_json: ["risk_assessment_run"],
+        limitations_json: [],
+        generated_at: "2026-06-01T10:00:00Z",
+      },
+    ],
+  };
+}
+
+test("formatters distinguish unavailable from zero and preserve unknown claim types", () => {
+  assert.equal(formatDisplayValue(null), "Unavailable");
+  assert.equal(formatDisplayValue(undefined), "Unavailable");
+  assert.equal(formatDisplayValue(""), "Unavailable");
+  assert.equal(formatDisplayValue(0), "0");
+  assert.equal(formatDisplayValue("0.00"), "0.00");
+
+  assert.equal(formatClaimLabel("reported_fact"), "Reported Fact");
+  assert.equal(formatClaimLabel("calculated_result"), "Calculated Result");
+  assert.equal(formatClaimLabel("analyst_assumption"), "Analyst Assumption");
+  assert.equal(formatClaimLabel("interpretation"), "Interpretation");
+  assert.equal(formatClaimLabel("custom_observation"), "custom_observation");
+});
+
+test("security search handles matches, empty, multiple listings, network error, and abort", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    // 1. Multiple listings (ambiguous)
+    globalThis.fetch = async (url) => {
+      assert.match(String(url), /\/api\/v1\/securities\/search\?q=RELIANCE/);
+      return new Response(
+        JSON.stringify({
+          query: "RELIANCE",
+          resolution_status: "ambiguous",
+          matches: [
+            {
+              security_id: "sec-nse",
+              company_id: "comp-1",
+              company_common_name: "Reliance",
+              company_legal_name: "Reliance Industries Ltd",
+              exchange: "NSE",
+              symbol: "RELIANCE",
+              bse_security_code: null,
+              isin: "INE002A01018",
+              series: "EQ",
+              security_type: "EQUITY",
+              listing_status: "ACTIVE",
+              match_reason: "symbol",
+            },
+            {
+              security_id: "sec-bse",
+              company_id: "comp-1",
+              company_common_name: "Reliance",
+              company_legal_name: "Reliance Industries Ltd",
+              exchange: "BSE",
+              symbol: "RELIANCE",
+              bse_security_code: "500325",
+              isin: "INE002A01018",
+              series: "A",
+              security_type: "EQUITY",
+              listing_status: "ACTIVE",
+              match_reason: "symbol",
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    };
+    const res = await searchSecurities("RELIANCE");
+    assert.equal(res.resolution_status, "ambiguous");
+    assert.equal(res.matches.length, 2);
+
+    // 2. Empty results
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({ query: "NONE", resolution_status: "not_found", matches: [] }),
+        { status: 200 },
+      );
+    const empty = await searchSecurities("NONE");
+    assert.equal(empty.matches.length, 0);
+
+    // 3. Network failure
+    globalThis.fetch = async () => {
+      throw new TypeError("fetch failed");
+    };
+    await assert.rejects(() => searchSecurities("RELIANCE"), (err) => {
+      assert.ok(err instanceof ApiClientError);
+      assert.equal(err.isNetworkError, true);
+      return true;
+    });
+
+    // 4. Stale request abort propagation
+    const ac = new AbortController();
+    globalThis.fetch = async (_url, init) => {
+      assert.equal(init.signal.aborted, true);
+      throw new DOMException("Aborted", "AbortError");
+    };
+    ac.abort();
+    await assert.rejects(() => searchSecurities("OLD", ac.signal), {
+      name: "AbortError",
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("report generation, history, detail, and 422/404 handling", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    const sample = makeSampleReport();
+
+    // 1. Valid generation payload
+    globalThis.fetch = async (url, init) => {
+      assert.match(String(url), /\/api\/v1\/reports\/companies\/comp-1\/generate$/);
+      assert.equal(init.method, "POST");
+      const parsed = JSON.parse(String(init.body));
+      assert.equal(parsed.as_of_date, "2026-06-01");
+      assert.equal(parsed.security_id, "sec-1");
+      return new Response(JSON.stringify(sample), { status: 201 });
+    };
+    const generated = await generateResearchReport("comp-1", {
+      as_of_date: "2026-06-01",
+      security_id: "sec-1",
+    });
+    assert.equal(generated.id, sample.id);
+
+    // 2. HTTP 422 validation error
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({ detail: "Company comp-1 has an unresolved sector classification." }),
+        { status: 422 },
+      );
+    await assert.rejects(
+      () => generateResearchReport("comp-1", { as_of_date: "2026-06-01" }),
+      (err) => {
+        assert.ok(err instanceof ApiClientError);
+        assert.equal(err.isValidationError, true);
+        assert.match(err.detail, /unresolved sector classification/);
+        return true;
+      },
+    );
+
+    // 3. History and exact report detail fetch + 404
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify([sample]), { status: 200 });
+    const history = await listReportHistory("comp-1");
+    assert.equal(history.length, 1);
+    assert.equal(history[0].id, sample.id);
+
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ detail: "Research report not found." }), { status: 404 });
+    await assert.rejects(() => getReportDetail("missing-id"), (err) => {
+      assert.ok(err instanceof ApiClientError);
+      assert.equal(err.isNotFound, true);
+      return true;
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("PDF export uses report ID endpoint, extracts filename, revokes URL, and handles errors", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (url) => {
+      assert.match(String(url), /\/api\/v1\/reports\/rep-123\/pdf$/);
+      return new Response(new Blob(["%PDF-1.4\n"], { type: "application/pdf" }), {
+        status: 200,
+        headers: {
+          "Content-Disposition": 'attachment; filename="PDFEX_2026-06-01_rep-123.pdf"',
+        },
+      });
+    };
+    const res = await fetchReportPdfBlob("rep-123", "fallback.pdf");
+    assert.equal(res.filename, "PDFEX_2026-06-01_rep-123.pdf");
+    assert.equal(await res.blob.text(), "%PDF-1.4\n");
+
+    assert.equal(
+      extractFilenameFromContentDisposition(null, "default_name.pdf"),
+      "default_name.pdf",
+    );
+    assert.equal(
+      buildDefaultPdfFilename(makeSampleReport(), "RPTOP"),
+      "RPTOP_2026-06-01_11111111.pdf",
+    );
+
+    // Verify triggerBrowserBlobDownload revokes URL even after click
+    let revokedUrl = null;
+    let clicked = false;
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    const origDoc = globalThis.document;
+    try {
+      URL.createObjectURL = () => "blob:mock-url";
+      URL.revokeObjectURL = (u) => {
+        revokedUrl = u;
+      };
+      globalThis.document = {
+        createElement: () => ({
+          style: {},
+          click: () => {
+            clicked = true;
+          },
+        }),
+        body: {
+          appendChild: () => {},
+          removeChild: () => {},
+        },
+      };
+      triggerBrowserBlobDownload(res.blob, res.filename);
+      assert.equal(clicked, true);
+      assert.equal(revokedUrl, "blob:mock-url");
+    } finally {
+      URL.createObjectURL = origCreate;
+      URL.revokeObjectURL = origRevoke;
+      globalThis.document = origDoc;
+    }
+
+    // 404 PDF error
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ detail: "Research report missing." }), { status: 404 });
+    await assert.rejects(() => fetchReportPdfBlob("missing", "fallback.pdf"), (err) => {
+      assert.ok(err instanceof ApiClientError);
+      assert.equal(err.isNotFound, true);
+      return true;
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("ReportViewer renders 8 ordered sections, 4 claim types, unknown type, Unavailable, and long provenance", () => {
+  const report = makeSampleReport();
+  const sorted = sortSectionsInOrder(report.sections);
+  assert.deepEqual(
+    sorted.map((s) => s.section_order),
+    [1, 2, 3, 4, 5, 6, 7, 8],
+  );
+
+  const html = renderToStaticMarkup(
+    React.createElement(ReportViewer, { report, securitySymbol: "SAMPLE" }),
+  );
+  for (const title of [
+    "1. Cover &amp; Scope",
+    "2. Executive Summary",
+    "3. Financial Analysis &amp; Quality",
+    "4. Market &amp; Technical Analysis",
+    "5. Valuation &amp; Assumptions",
+    "6. Investor-Principle Checklists",
+    "7. Risk Register &amp; Stress Tests",
+    "8. Limitations, Missing Data &amp; Methodology",
+  ]) {
+    assert.match(html, new RegExp(title));
+  }
+  assert.match(html, /Reported Fact/);
+  assert.match(html, /Calculated Result/);
+  assert.match(html, /Analyst Assumption/);
+  assert.match(html, /Interpretation/);
+  assert.match(html, /custom_observation/);
+  assert.match(html, /Unavailable/);
+  assert.match(html, /prov-xxxxxxxxxxxxxxxx/);
+  assert.match(html, /Download PDF/);
+});
+
+test("ReportHistoryList, SecuritySearchPanel, and ReportGenerationForm render expected states", () => {
+  const emptyHistoryHtml = renderToStaticMarkup(
+    React.createElement(ReportHistoryList, {
+      status: "ok",
+      reports: [],
+      selectedReportId: null,
+      onSelectReport: () => {},
+    }),
+  );
+  assert.match(emptyHistoryHtml, /No persisted research reports found/);
+
+  const errHistoryHtml = renderToStaticMarkup(
+    React.createElement(ReportHistoryList, {
+      status: "error",
+      reports: [],
+      selectedReportId: null,
+      errorMessage: "History service down",
+      onSelectReport: () => {},
+      onRetry: () => {},
+    }),
+  );
+  assert.match(errHistoryHtml, /History service down/);
+  assert.match(errHistoryHtml, /Retry/);
+
+  const populatedHistoryHtml = renderToStaticMarkup(
+    React.createElement(ReportHistoryList, {
+      status: "ok",
+      reports: [makeSampleReport()],
+      selectedReportId: makeSampleReport().id,
+      onSelectReport: () => {},
+    }),
+  );
+  assert.match(populatedHistoryHtml, /2026-06-01/);
+  assert.match(populatedHistoryHtml, /Viewing/);
+
+  const searchHtml = renderToStaticMarkup(
+    React.createElement(SecuritySearchPanel, {
+      selectedSecurityId: null,
+      onSelectSecurity: () => {},
+    }),
+  );
+  assert.match(searchHtml, /Search NSE \/ BSE Security/);
+
+  const formHtml = renderToStaticMarkup(
+    React.createElement(ReportGenerationForm, {
+      companyId: "22222222-2222-2222-2222-222222222222",
+      securityId: "33333333-3333-3333-3333-333333333333",
+      onReportGenerated: () => {},
+    }),
+  );
+  assert.match(formHtml, /As-Of Date \(Required\)/);
+  assert.match(formHtml, /Generate Research Report/);
+});

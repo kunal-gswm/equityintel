@@ -20,5 +20,5 @@ The authoritative task list and acceptance criteria live in [`EQUITYINTEL_Projec
 | Investor frameworks | T17 | Principles-based framework checklists (`frameworks.v1`) | Verified |
 | Research report | T18 | Structured non-AI research report (`research_report.v1`) | Verified |
 | Research report | T19 | Deterministic PDF export (`GET /api/v1/reports/{report_id}/pdf`) | Verified |
-| Research report | T20 | Connected research dashboard | Not started |
+| Research report | T20 | Connected research dashboard | Verified |
 | Hardening | T21–T24 | Reproducibility, pilot validation, operational hardening, final docs | Not started |
