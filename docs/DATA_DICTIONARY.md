@@ -1,6 +1,6 @@
 # EQUITYINTEL Data Dictionary
 
-All entity, table, column, and foreign-key definitions below are derived directly from the SQLAlchemy models and calculation code in `backend/app/`.
+All `25` persisted SQLAlchemy entity definitions (`Base.registry.mappers`), table names, columns, and foreign-key relationships below are derived directly from the models and calculation code in `backend/app/`.
 
 ---
 
@@ -8,8 +8,9 @@ All entity, table, column, and foreign-key definitions below are derived directl
 
 | Model (`table`) | Key Persisted Fields | Foreign Keys & Audit Behavior |
 | :--- | :--- | :--- |
-| `Company` (`companies`) | `id` (UUID), `legal_name`, `common_name`, `cin`, `sector`, `industry`, `website`, `created_at`, `updated_at` | Root issuer record; referenced by `Security`, `FinancialPeriod`, `SectorTemplateAssignment`, and downstream runs. |
-| `Security` (`securities`) | `id` (UUID), `company_id`, `isin`, `exchange` (`NSE`/`BSE`), `symbol`, `bse_security_code`, `series`, `security_type`, `listing_status`, `listing_date`, `delisting_date`, `currency`, `created_at`, `updated_at` | `company_id -> isin_issuers.company_id`, `isin -> isin_issuers.isin`; unique listing identity per exchange/symbol/series or BSE code. |
+| `Company` (`companies`) | `id` (UUID), `legal_name`, `common_name`, `cin`, `sector`, `industry`, `website`, `created_at`, `updated_at` | Root issuer record; referenced by `IsinIssuer`, `Security`, `FinancialPeriod`, `SectorTemplateAssignment`, and downstream runs. |
+| `IsinIssuer` (`isin_issuers`) | `isin` (primary key), `company_id` | `company_id -> companies.id`; composite `(isin, company_id)` issuer mapping ensuring an ISIN maps to a single `Company`. |
+| `Security` (`securities`) | `id` (UUID), `company_id`, `isin`, `exchange` (`NSE`/`BSE`), `symbol`, `bse_security_code`, `series`, `security_type`, `listing_status`, `listing_date`, `delisting_date`, `currency`, `created_at`, `updated_at` | Composite foreign key `(isin, company_id) -> (isin_issuers.isin, isin_issuers.company_id)` plus `company_id -> companies.id`; unique listing identity per exchange/symbol/series or BSE code. |
 | `SecuritySymbolHistory` (`security_symbol_history`) | `id` (UUID), `security_id`, `old_symbol`, `new_symbol`, `effective_date`, `reason`, `created_at` | `security_id -> securities.id`; append-only symbol change audit log. |
 
 ---
@@ -30,8 +31,8 @@ All entity, table, column, and foreign-key definitions below are derived directl
 | Model (`table`) | Key Persisted Fields | Foreign Keys & Audit Behavior |
 | :--- | :--- | :--- |
 | `MarketObservation` (`market_observations`) | `id` (UUID), `security_id`, `data_source_id`, `retrieval_id`, `normalized_record_id`, `trading_date`, `open`, `high`, `low`, `close`, `volume`, `currency`, `price_unit`, `adjustment_policy`, `retrieved_at`, `created_at` | `security_id -> securities.id`, `data_source_id -> data_sources.id`, `retrieval_id -> source_retrievals.id`, `normalized_record_id -> normalized_records.id`. Stores unadjusted bars (`adjustment_policy="unadjusted"`) and separately derived adjusted bars (`split_bonus_adjusted`, `total_return_adjusted`) without overwriting source bars. |
-| `CorporateAction` (`corporate_actions`) | `id` (UUID), `security_id`, `exchange`, `action_type` (`split`, `bonus`, `rights`, `dividend`), `announcement_date`, `ex_date`, `record_date`, `ratio_numerator`, `ratio_denominator`, `cash_amount`, `offer_price`, `currency`, `unit`, `verification_status`, `data_source_id`, `retrieval_id`, `normalized_record_id`, `notes`, `created_at` | `security_id -> securities.id`, `data_source_id -> data_sources.id`, `retrieval_id -> source_retrievals.id`, `normalized_record_id -> normalized_records.id`. Unique on `(security_id, ex_date, action_type)`. |
-| `MarketObservationAdjustment` (`market_observation_adjustments`) | `id` (UUID), `adjusted_observation_id`, `source_observation_id`, `corporate_action_id`, `price_factor`, `volume_factor`, `created_at` | `adjusted_observation_id -> market_observations.id`, `source_observation_id -> market_observations.id`, `corporate_action_id -> corporate_actions.id`. Auditable factor lineage linking each derived adjusted bar to its unadjusted source bar and corporate action. |
+| `CorporateAction` (`corporate_actions`) | `id` (UUID), `security_id`, `exchange`, `action_type` (`SPLIT`, `BONUS`, `DIVIDEND`, `RIGHTS`, `OTHER`), `announcement_date`, `ex_date`, `record_date`, `ratio_numerator`, `ratio_denominator`, `cash_amount`, `offer_price`, `currency`, `unit`, `verification_status`, `data_source_id`, `retrieval_id`, `normalized_record_id`, `notes`, `created_at` | `security_id -> securities.id`, `data_source_id -> data_sources.id`, `retrieval_id -> source_retrievals.id`, `normalized_record_id -> normalized_records.id`. Unique on `(security_id, ex_date, action_type)`. |
+| `MarketObservationAdjustment` (`market_observation_adjustments`) | `id` (UUID), `adjusted_observation_id`, `source_observation_id`, `corporate_action_id` (nullable), `price_factor`, `volume_factor`, `created_at` | `adjusted_observation_id -> market_observations.id`, `source_observation_id -> market_observations.id`, `corporate_action_id -> corporate_actions.id` (nullable: adjustment lineage can reference a corporate action when one applies, without requiring one for every adjustment record). |
 
 ---
 
