@@ -821,9 +821,9 @@ def parse_subject_dividend_components(raw_subject: str) -> list[tuple[str, Decim
 
 def parse_exchange_dividend_evidence(
     rows: list[dict[str, Any]], *, expected_symbol: str = "INFY"
-) -> dict[date, dict[str, Any]]:
-    """Extract NSE corporate-action dividend records from validated TejHQ actions rows."""
-    by_ex_date: dict[date, dict[str, Any]] = {}
+) -> dict[date, list[dict[str, Any]]]:
+    """Extract all NSE corporate-action dividend records per ex_date without overwriting."""
+    by_ex_date: dict[date, list[dict[str, Any]]] = {}
     for row in rows:
         if (
             row.get("symbol") == expected_symbol
@@ -834,42 +834,69 @@ def parse_exchange_dividend_evidence(
             ex_d = date.fromisoformat(str(row["ex_date"]))
             rec_d = date.fromisoformat(str(row["record_date"])) if row.get("record_date") else None
             raw_subj = str(row.get("raw_subject") or "")
-            by_ex_date[ex_d] = {
-                "ex_date": ex_d,
-                "record_date": rec_d,
-                "type": row.get("type"),
-                "cash_amount": Decimal(str(row["cash_amount"]))
-                if row.get("cash_amount") is not None
-                else None,
-                "raw_subject": raw_subj,
-                "components": parse_subject_dividend_components(raw_subj),
-            }
+            by_ex_date.setdefault(ex_d, []).append(
+                {
+                    "ex_date": ex_d,
+                    "record_date": rec_d,
+                    "type": row.get("type"),
+                    "cash_amount": Decimal(str(row["cash_amount"]))
+                    if row.get("cash_amount") is not None
+                    else None,
+                    "raw_subject": raw_subj,
+                    "components": parse_subject_dividend_components(raw_subj),
+                }
+            )
     return by_ex_date
 
 
+def _evidence_identity_key(rec: dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        rec.get("ex_date"),
+        rec.get("record_date"),
+        rec.get("type"),
+        rec.get("cash_amount"),
+        str(rec.get("raw_subject") or "").strip(),
+        tuple(rec.get("components") or ()),
+    )
+
+
 def verify_exchange_dividend_evidence(
-    exchange_evidence: dict[str, Any] | None,
+    exchange_evidence: list[dict[str, Any]] | dict[str, Any] | None,
     *,
     ex_date: date,
     parsed_record_date: date | None,
     cash_amount: Decimal,
     dividend_kind: str,
 ) -> bool:
-    """Verify structured cash_amount and parsed raw_subject components without regex override."""
+    """Verify unambiguous exchange-feed evidence; reject conflicting duplicates."""
     if exchange_evidence is None or parsed_record_date is None:
         return False
+
+    records = (
+        [exchange_evidence] if isinstance(exchange_evidence, dict) else list(exchange_evidence)
+    )
+    if not records:
+        return False
+
+    unique_by_key: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for rec in records:
+        unique_by_key[_evidence_identity_key(rec)] = rec
+    if len(unique_by_key) > 1:
+        return False
+
+    record = next(iter(unique_by_key.values()))
     if (
-        exchange_evidence.get("type") != "dividend"
-        or exchange_evidence.get("ex_date") != ex_date
-        or exchange_evidence.get("record_date") != parsed_record_date
+        record.get("type") != "dividend"
+        or record.get("ex_date") != ex_date
+        or record.get("record_date") != parsed_record_date
     ):
         return False
 
-    structured_amt = exchange_evidence.get("cash_amount")
+    structured_amt = record.get("cash_amount")
     if not isinstance(structured_amt, Decimal) or structured_amt <= 0:
         return False
 
-    components: list[tuple[str, Decimal]] = exchange_evidence.get("components") or []
+    components: list[tuple[str, Decimal]] = record.get("components") or []
     if not components:
         return False
 
@@ -901,7 +928,7 @@ def _register_dividend_if_absent(
     published_at: datetime,
     raw_html: str,
     expected_pattern: str,
-    exchange_evidence: dict[str, Any] | None,
+    exchange_evidence: list[dict[str, Any]] | dict[str, Any] | None,
     notes: str,
 ) -> bool:
     existing = db.scalars(

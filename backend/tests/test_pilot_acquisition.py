@@ -660,3 +660,141 @@ def test_actions_feed_provenance_recorded_even_when_corporate_actions_exist(
         ).all()
     )
     assert len(after) == 1
+
+
+def test_duplicate_exchange_dividend_evidence_handling() -> None:
+    """Identical duplicate rows deduplicate cleanly; conflicting rows fail verification."""
+    base_row = {
+        "symbol": "INFY",
+        "exchange": "NSE",
+        "type": "dividend",
+        "ex_date": "2024-10-29",
+        "record_date": "2024-10-29",
+        "cash_amount": 21.0,
+        "raw_subject": "Interim Dividend - Rs 21 Per Share",
+    }
+    aggregate_row = {
+        "symbol": "INFY",
+        "exchange": "NSE",
+        "type": "dividend",
+        "ex_date": "2024-05-31",
+        "record_date": "2024-05-31",
+        "cash_amount": 28.0,
+        "raw_subject": (
+            "Annual General Meeting/Special Dividend - Rs 8 Per Share /Dividend - Rs 20 Per Share"
+        ),
+    }
+
+    # 1. Two identical rows for the same ex_date -> preserved by parser, verified cleanly
+    parsed_identical = parse_exchange_dividend_evidence([base_row, dict(base_row), aggregate_row])
+    assert len(parsed_identical[date(2024, 10, 29)]) == 2
+    assert (
+        verify_exchange_dividend_evidence(
+            parsed_identical[date(2024, 10, 29)],
+            ex_date=date(2024, 10, 29),
+            parsed_record_date=date(2024, 10, 29),
+            cash_amount=Decimal("21.00"),
+            dividend_kind="interim",
+        )
+        is True
+    )
+    # Existing valid single-row and Rs 28 aggregate-component case still pass
+    assert (
+        verify_exchange_dividend_evidence(
+            parsed_identical[date(2024, 5, 31)],
+            ex_date=date(2024, 5, 31),
+            parsed_record_date=date(2024, 5, 31),
+            cash_amount=Decimal("20.00"),
+            dividend_kind="final",
+        )
+        is True
+    )
+
+    # 2. Two conflicting rows with different cash amounts -> unverified
+    diff_amount = parse_exchange_dividend_evidence([base_row, {**base_row, "cash_amount": 25.0}])
+    assert len(diff_amount[date(2024, 10, 29)]) == 2
+    assert (
+        verify_exchange_dividend_evidence(
+            diff_amount[date(2024, 10, 29)],
+            ex_date=date(2024, 10, 29),
+            parsed_record_date=date(2024, 10, 29),
+            cash_amount=Decimal("21.00"),
+            dividend_kind="interim",
+        )
+        is False
+    )
+
+    # 3. Two conflicting rows with different record dates -> unverified
+    diff_record_date = parse_exchange_dividend_evidence(
+        [base_row, {**base_row, "record_date": "2024-10-30"}]
+    )
+    assert len(diff_record_date[date(2024, 10, 29)]) == 2
+    assert (
+        verify_exchange_dividend_evidence(
+            diff_record_date[date(2024, 10, 29)],
+            ex_date=date(2024, 10, 29),
+            parsed_record_date=date(2024, 10, 29),
+            cash_amount=Decimal("21.00"),
+            dividend_kind="interim",
+        )
+        is False
+    )
+
+    # 4. Two rows with different dividend descriptions -> unverified
+    diff_subject = parse_exchange_dividend_evidence(
+        [base_row, {**base_row, "raw_subject": "Special Dividend - Rs 21 Per Share"}]
+    )
+    assert len(diff_subject[date(2024, 10, 29)]) == 2
+    assert (
+        verify_exchange_dividend_evidence(
+            diff_subject[date(2024, 10, 29)],
+            ex_date=date(2024, 10, 29),
+            parsed_record_date=date(2024, 10, 29),
+            cash_amount=Decimal("21.00"),
+            dividend_kind="interim",
+        )
+        is False
+    )
+
+
+def test_conflicting_exchange_dividend_rows_persist_unverified(
+    pilot_db: Session, tmp_path: Path
+) -> None:
+    """Conflicting same-ex-date rows in actions feed must persist the action as unverified."""
+    raw_dir = tmp_path / "pilot_conflict_ca"
+    _create_raw_fixtures(raw_dir)
+
+    actions_path = raw_dir / "tejhq_actions_INFY_page_0.json"
+    actions_payload = json.loads(actions_path.read_text(encoding="utf-8"))
+    conflicting_row = {
+        "symbol": "INFY",
+        "exchange": "NSE",
+        "type": "dividend",
+        "ex_date": "2024-10-29",
+        "record_date": "2024-10-29",
+        "cash_amount": 25.0,
+        "raw_subject": "Interim Dividend - Rs 25 Per Share",
+    }
+    actions_payload["rows"].append({"row": conflicting_row})
+    actions_payload["num_rows_total"] = len(actions_payload["rows"])
+    actions_path.write_text(json.dumps(actions_payload), encoding="utf-8")
+
+    pages_path = raw_dir / "tejhq_actions_INFY_pages.json"
+    pages = json.loads(pages_path.read_text(encoding="utf-8"))
+    pages[0]["returned_rows"] = len(actions_payload["rows"])
+    pages[0]["num_rows_total"] = len(actions_payload["rows"])
+    pages[0]["sha256"] = hashlib.sha256(actions_path.read_bytes()).hexdigest()
+    pages_path.write_text(json.dumps(pages), encoding="utf-8")
+
+    combined_path = raw_dir / "tejhq_actions_INFY.json"
+    combined = json.loads(combined_path.read_text(encoding="utf-8"))
+    combined.append(conflicting_row)
+    combined_path.write_text(json.dumps(combined), encoding="utf-8")
+
+    run_pilot_ingestion(pilot_db, raw_dir=raw_dir)
+
+    oct_ca = pilot_db.scalar(
+        select(CorporateAction).where(CorporateAction.ex_date == date(2024, 10, 29))
+    )
+    assert oct_ca is not None
+    assert oct_ca.verification_status == "unverified"
