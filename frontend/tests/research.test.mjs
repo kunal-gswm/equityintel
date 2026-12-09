@@ -26,6 +26,7 @@ const { ReportHistoryList } = await import("@/features/reports/ReportHistoryList
 const { ReportViewer } = await import("@/features/reports/ReportViewer");
 const { ReportGenerationForm } = await import("@/features/research/ReportGenerationForm");
 const { SecuritySearchPanel } = await import("@/features/research/SecuritySearchPanel");
+const { ResearchWorkspace } = await import("@/features/research/ResearchWorkspace");
 const { createReportCoordinator } = await import(
   "@/features/research/selectionCoordinator"
 );
@@ -713,4 +714,444 @@ test("synchronous security-selection invalidation discards deferred stale histor
   );
   assert.equal(displayedReport?.id, "rep-B");
   assert.equal(displayedReport?.security_id, "sec-B");
+});
+
+function installDomShim() {
+  const prev = {
+    document: globalThis.document,
+    window: globalThis.window,
+    Node: globalThis.Node,
+    Element: globalThis.Element,
+    HTMLElement: globalThis.HTMLElement,
+    HTMLIFrameElement: globalThis.HTMLIFrameElement,
+    IS_REACT_ACT_ENVIRONMENT: globalThis.IS_REACT_ACT_ENVIRONMENT,
+  };
+
+  class NodeShim {
+    constructor(nodeType, nodeName) {
+      this.nodeType = nodeType;
+      this.nodeName = nodeName;
+      this.childNodes = [];
+      this.parentNode = null;
+      this.style = {};
+      this.attributes = new Map();
+      this.listeners = new Map();
+      this.ownerDocument = null;
+    }
+    get firstChild() {
+      return this.childNodes[0] || null;
+    }
+    get lastChild() {
+      return this.childNodes[this.childNodes.length - 1] || null;
+    }
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const i = this.parentNode.childNodes.indexOf(this);
+      return i >= 0 && i + 1 < this.parentNode.childNodes.length
+        ? this.parentNode.childNodes[i + 1]
+        : null;
+    }
+    appendChild(child) {
+      return this.insertBefore(child, null);
+    }
+    insertBefore(child, ref) {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      if (!ref) {
+        this.childNodes.push(child);
+      } else {
+        const i = this.childNodes.indexOf(ref);
+        if (i >= 0) this.childNodes.splice(i, 0, child);
+        else this.childNodes.push(child);
+      }
+      return child;
+    }
+    removeChild(child) {
+      const i = this.childNodes.indexOf(child);
+      if (i >= 0) {
+        this.childNodes.splice(i, 1);
+        child.parentNode = null;
+      }
+      return child;
+    }
+    setAttribute(k, v) {
+      this.attributes.set(k, String(v));
+      if (k === "id") this.id = String(v);
+      if (k === "type") this.type = String(v);
+    }
+    removeAttribute(k) {
+      this.attributes.delete(k);
+      if (k === "id") this.id = "";
+    }
+    getAttribute(k) {
+      return this.attributes.get(k) ?? null;
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+      this.listeners.get(type).add(fn);
+    }
+    removeEventListener(type, fn) {
+      this.listeners.get(type)?.delete(fn);
+    }
+    dispatchEvent(ev) {
+      ev.target = ev.target || this;
+      ev.currentTarget = this;
+      for (const fn of this.listeners.get(ev.type) || []) {
+        fn(ev);
+      }
+      if (ev.bubbles && this.parentNode) {
+        this.parentNode.dispatchEvent(ev);
+      }
+      return true;
+    }
+    set textContent(v) {
+      this.childNodes = v
+        ? [
+            Object.assign(new NodeShim(3, "#text"), {
+              nodeValue: String(v),
+              data: String(v),
+              ownerDocument: this.ownerDocument,
+            }),
+          ]
+        : [];
+    }
+    get textContent() {
+      return this.nodeType === 3
+        ? this.nodeValue || ""
+        : this.childNodes.map((c) => c.textContent).join("");
+    }
+  }
+
+  class ElemShim extends NodeShim {
+    constructor(tag) {
+      super(1, tag.toUpperCase());
+      this.tagName = tag.toUpperCase();
+      this._value = "";
+      this.checked = false;
+      this.disabled = false;
+      this.id = "";
+      this.type = "";
+      this.className = "";
+    }
+    get value() {
+      return this._value;
+    }
+    set value(v) {
+      this._value = String(v);
+    }
+    get options() {
+      return this.childNodes.filter((c) => c.tagName === "OPTION");
+    }
+    focus() {}
+    blur() {}
+  }
+
+  const doc = {
+    nodeType: 9,
+    documentElement: new ElemShim("html"),
+    body: new ElemShim("body"),
+    activeElement: null,
+    oninput: null,
+    onchange: null,
+    createElement(tag) {
+      const el = new ElemShim(tag);
+      el.ownerDocument = doc;
+      return el;
+    },
+    createElementNS(_ns, tag) {
+      return doc.createElement(tag);
+    },
+    createTextNode(text) {
+      const n = new NodeShim(3, "#text");
+      n.nodeValue = String(text);
+      n.data = String(text);
+      n.ownerDocument = doc;
+      return n;
+    },
+    createComment(text) {
+      const n = new NodeShim(8, "#comment");
+      n.data = String(text);
+      n.ownerDocument = doc;
+      return n;
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  doc.defaultView = globalThis;
+  globalThis.document = doc;
+  globalThis.window = globalThis;
+  globalThis.Node = NodeShim;
+  globalThis.Element = ElemShim;
+  globalThis.HTMLElement = ElemShim;
+  globalThis.HTMLIFrameElement = class {};
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+  function findAll(root, predicate, acc = []) {
+    if (predicate(root)) acc.push(root);
+    for (const child of root.childNodes || []) {
+      findAll(child, predicate, acc);
+    }
+    return acc;
+  }
+
+  return {
+    doc,
+    findAll,
+    setInputValue(el, val) {
+      Object.getOwnPropertyDescriptor(ElemShim.prototype, "value").set.call(
+        el,
+        val,
+      );
+      el.dispatchEvent({ type: "input", bubbles: true });
+    },
+    restore() {
+      globalThis.document = prev.document;
+      globalThis.window = prev.window;
+      globalThis.Node = prev.Node;
+      globalThis.Element = prev.Element;
+      globalThis.HTMLElement = prev.HTMLElement;
+      globalThis.HTMLIFrameElement = prev.HTMLIFrameElement;
+      globalThis.IS_REACT_ACT_ENVIRONMENT = prev.IS_REACT_ACT_ENVIRONMENT;
+    },
+  };
+}
+
+test("ResearchWorkspace selection handler synchronously invalidates stale report requests and clears report state", async () => {
+  const originalFetch = globalThis.fetch;
+  const dom = installDomShim();
+  const { createRoot } = await import("react-dom/client");
+  const container = dom.doc.createElement("div");
+  const root = createRoot(container);
+
+  const matchA = {
+    security_id: "sec-A-1111",
+    company_id: "comp-A-1111",
+    company_legal_name: "Alpha Industries Ltd",
+    company_common_name: "Alpha",
+    exchange: "NSE",
+    symbol: "ALPHA_NSE",
+    bse_security_code: null,
+    series: "EQ",
+    isin: "INE001A01001",
+    listing_status: "active",
+  };
+  const matchB = {
+    security_id: "sec-B-2222",
+    company_id: "comp-B-2222",
+    company_legal_name: "Beta Corp Ltd",
+    company_common_name: "Beta",
+    exchange: "BSE",
+    symbol: "BETA_BSE",
+    bse_security_code: "500002",
+    series: null,
+    isin: "INE002B01002",
+    listing_status: "active",
+  };
+
+  const reportALatest = {
+    ...makeSampleReport(),
+    id: "rep-A-latest-0000",
+    company_id: matchA.company_id,
+    security_id: matchA.security_id,
+    sections: makeSampleReport().sections.map((s) =>
+      s.section_key === "executive_summary"
+        ? { ...s, summary_text: "LATEST REPORT A SUMMARY" }
+        : s,
+    ),
+  };
+  const reportAHist = {
+    ...makeSampleReport(),
+    id: "rep-A-hist-1111",
+    company_id: matchA.company_id,
+    security_id: matchA.security_id,
+    sections: makeSampleReport().sections.map((s) =>
+      s.section_key === "executive_summary"
+        ? { ...s, summary_text: "STALE REPORT A HIST CONTENT" }
+        : s,
+    ),
+  };
+  const reportB = {
+    ...makeSampleReport(),
+    id: "rep-B-hist-2222",
+    company_id: matchB.company_id,
+    security_id: matchB.security_id,
+    sections: makeSampleReport().sections.map((s) =>
+      s.section_key === "executive_summary"
+        ? { ...s, summary_text: "FRESH REPORT B CONTENT" }
+        : s,
+    ),
+  };
+
+  let resolveRepA;
+  const repADeferred = new Promise((resolve) => {
+    resolveRepA = resolve;
+  });
+  let resolveHistB;
+  const histBDeferred = new Promise((resolve) => {
+    resolveHistB = resolve;
+  });
+
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.includes("/api/v1/securities/search")) {
+      return new Response(
+        JSON.stringify({
+          query: "ALPHA",
+          resolution_status: "ambiguous",
+          matches: [matchA, matchB],
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.endsWith(`/api/v1/securities/${matchA.security_id}`)) {
+      return new Response(
+        JSON.stringify({
+          security: {
+            id: matchA.security_id,
+            company_id: matchA.company_id,
+            exchange: matchA.exchange,
+            symbol: matchA.symbol,
+            bse_security_code: null,
+            series: "EQ",
+            isin: matchA.isin,
+            listing_status: "active",
+            is_primary_listing: true,
+          },
+          company: {
+            id: matchA.company_id,
+            legal_name: matchA.company_legal_name,
+            common_name: matchA.company_common_name,
+            sector: "Technology",
+          },
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.endsWith(`/api/v1/securities/${matchB.security_id}`)) {
+      return new Response(
+        JSON.stringify({
+          security: {
+            id: matchB.security_id,
+            company_id: matchB.company_id,
+            exchange: matchB.exchange,
+            symbol: matchB.symbol,
+            bse_security_code: "500002",
+            series: null,
+            isin: matchB.isin,
+            listing_status: "active",
+            is_primary_listing: true,
+          },
+          company: {
+            id: matchB.company_id,
+            legal_name: matchB.company_legal_name,
+            common_name: matchB.company_common_name,
+            sector: "Manufacturing",
+          },
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.endsWith(`/api/v1/reports/companies/${matchA.company_id}/history`)) {
+      return new Response(JSON.stringify([reportALatest, reportAHist]), {
+        status: 200,
+      });
+    }
+    if (url.endsWith(`/api/v1/reports/companies/${matchB.company_id}/history`)) {
+      const items = await histBDeferred;
+      return new Response(JSON.stringify(items), { status: 200 });
+    }
+    if (url.endsWith(`/api/v1/reports/${reportALatest.id}`)) {
+      return new Response(JSON.stringify(reportALatest), { status: 200 });
+    }
+    if (url.endsWith(`/api/v1/reports/${reportAHist.id}`)) {
+      // Intentionally ignore AbortSignal to verify sequence guard protects workspace state.
+      const data = await repADeferred;
+      return new Response(JSON.stringify(data), { status: 200 });
+    }
+    if (url.endsWith(`/api/v1/reports/${reportB.id}`)) {
+      return new Response(JSON.stringify(reportB), { status: 200 });
+    }
+    return new Response(JSON.stringify({ detail: `Unhandled URL: ${url}` }), {
+      status: 404,
+    });
+  };
+
+  try {
+    await React.act(async () => {
+      root.render(React.createElement(ResearchWorkspace));
+    });
+
+    // Trigger security search and wait for 280ms debounce + fetch
+    const searchInput = dom.findAll(
+      container,
+      (n) => n.tagName === "INPUT" && n.id === "security-search-input",
+    )[0];
+    assert.ok(searchInput);
+    await React.act(async () => {
+      dom.setInputValue(searchInput, "ALPHA");
+      await new Promise((r) => setTimeout(r, 330));
+    });
+
+    const getSelectButtons = () =>
+      dom.findAll(
+        container,
+        (n) =>
+          n.tagName === "BUTTON" &&
+          (n.textContent === "Select" || n.textContent === "Selected"),
+      );
+
+    // 1. Select security A
+    await React.act(async () => {
+      getSelectButtons()[0].dispatchEvent({ type: "click", bubbles: true });
+    });
+    assert.match(container.textContent, /Listing:\s*NSE:ALPHA_NSE/);
+    assert.match(container.textContent, /LATEST REPORT A SUMMARY/);
+
+    // 2. Start loading historical report for A (rep-A-hist-1111)
+    const openButtonsA = dom.findAll(
+      container,
+      (n) => n.tagName === "BUTTON" && n.textContent === "Open",
+    );
+    assert.equal(openButtonsA.length, 1);
+    await React.act(async () => {
+      openButtonsA[0].dispatchEvent({ type: "click", bubbles: true });
+    });
+    assert.match(container.textContent, /Loading report rep-A-hi/);
+
+    // 3. Select security B BEFORE A's deferred report resolves
+    await React.act(async () => {
+      getSelectButtons()[1].dispatchEvent({ type: "click", bubbles: true });
+    });
+    assert.match(container.textContent, /Listing:\s*BSE:BETA_BSE/);
+    assert.doesNotMatch(container.textContent, /Loading report/);
+    assert.doesNotMatch(container.textContent, /Structured Research Report/);
+
+    // 4. Resolve A's deferred response (ignoring abort)
+    await React.act(async () => {
+      resolveRepA(reportAHist);
+      await Promise.resolve();
+    });
+
+    // 5 & 6. A's report is NOT displayed; B remains selected and report state remains cleared
+    assert.doesNotMatch(container.textContent, /STALE REPORT A HIST CONTENT/);
+    assert.doesNotMatch(container.textContent, /Structured Research Report/);
+    assert.doesNotMatch(container.textContent, /Loading report/);
+    assert.match(container.textContent, /Listing:\s*BSE:BETA_BSE/);
+
+    // 7. Subsequent report request for B succeeds and displays B's report
+    await React.act(async () => {
+      resolveHistB([reportB]);
+      await Promise.resolve();
+    });
+    assert.match(container.textContent, /Structured Research Report/);
+    assert.match(container.textContent, /FRESH REPORT B CONTENT/);
+    assert.match(container.textContent, /Listing:\s*BSE:BETA_BSE/);
+    assert.doesNotMatch(container.textContent, /STALE REPORT A HIST CONTENT/);
+  } finally {
+    await React.act(async () => {
+      root.unmount();
+    });
+    globalThis.fetch = originalFetch;
+    dom.restore();
+  }
 });
