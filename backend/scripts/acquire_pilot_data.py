@@ -12,12 +12,13 @@ All persistence goes strictly through EQUITYINTEL's existing T05-T10 services:
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import re
 import time
 from datetime import UTC, date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
@@ -56,7 +57,55 @@ from app.securities.schemas import CompanyCreate, SecurityCreate
 RAW_DIR = Path(__file__).resolve().parents[1] / "data" / "pilot_raw"
 TEJHQ_DATASET_URL = "https://huggingface.co/datasets/tejhq/indian-markets"
 INFY_6K_URL = "https://www.sec.gov/Archives/edgar/data/1067491/000106749125000008/exv99w03.htm"
-IREDA_RESULTS_URL = "https://ireda.in/financial-results"
+IREDA_PIB_FY25_URL = "https://www.pib.gov.in/PressReleasePage.aspx?PRID=2121943&reg=3&lang=2"
+IREDA_PIB_FY24_URL = "https://www.pib.gov.in/PressReleaseIframePage.aspx?PRID=2018321&reg=48&lang=2"
+IREDA_AUDITED_PDF_URL = (
+    "https://www.ireda.in/IredaWebPortal/documents/investors/financial-results/"
+    "audited/2024-25-q4-31-03-2025.pdf"
+)
+
+INFY_DIVIDEND_EVENTS: tuple[dict[str, Any], ...] = (
+    {
+        "ex_date": date(2024, 5, 31),
+        "cash_amount": Decimal("20.00"),
+        "filename": "infy_div_2024_05_31.htm",
+        "url": ("https://www.sec.gov/Archives/edgar/data/1067491/000106749124000014/exv99w03.htm"),
+        "published_at": datetime(2024, 4, 18, 12, 0, tzinfo=UTC),
+        "expected_pattern": r"final\s+dividend[^\d]{0,40}20",
+        "notes": (
+            "FY24 Final Dividend INR 20.00/share (SEC 6-K 0001067491-24-000014). "
+            "Special Dividend INR 8.00/share also had ex_date 2024-05-31 but cannot be "
+            "stored separately under unique (security_id, ex_date, action_type)."
+        ),
+    },
+    {
+        "ex_date": date(2024, 10, 29),
+        "cash_amount": Decimal("21.00"),
+        "filename": "infy_div_2024_10_29.htm",
+        "url": ("https://www.sec.gov/Archives/edgar/data/1067491/000106749124000032/exv99w02.htm"),
+        "published_at": datetime(2024, 10, 17, 12, 0, tzinfo=UTC),
+        "expected_pattern": r"interim\s+dividend[^\d]{0,40}21",
+        "notes": "FY25 Interim Dividend INR 21.00/share (SEC 6-K 0001067491-24-000032).",
+    },
+    {
+        "ex_date": date(2025, 5, 30),
+        "cash_amount": Decimal("22.00"),
+        "filename": "infy_div_2025_05_30.htm",
+        "url": ("https://www.sec.gov/Archives/edgar/data/1067491/000106749125000008/exv99w02.htm"),
+        "published_at": datetime(2025, 4, 17, 12, 0, tzinfo=UTC),
+        "expected_pattern": r"final\s+dividend[^\d]{0,40}22",
+        "notes": "FY25 Final Dividend INR 22.00/share (SEC 6-K 0001067491-25-000008).",
+    },
+    {
+        "ex_date": date(2025, 10, 27),
+        "cash_amount": Decimal("23.00"),
+        "filename": "infy_div_2025_10_27.htm",
+        "url": ("https://www.sec.gov/Archives/edgar/data/1067491/000106749125000034/exv99w02.htm"),
+        "published_at": datetime(2025, 10, 16, 12, 0, tzinfo=UTC),
+        "expected_pattern": r"interim\s+dividend[^\d]{0,40}23",
+        "notes": "FY26 Interim Dividend INR 23.00/share (SEC 6-K 0001067491-25-000034).",
+    },
+)
 
 
 class _HtmlTableParser(HTMLParser):
@@ -92,6 +141,10 @@ class _HtmlTableParser(HTMLParser):
     def handle_data(self, data: str) -> None:
         if self._in_td:
             self._cur_cell.append(data)
+
+
+def _strip_html(raw_html: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", raw_html)).strip()
 
 
 def _get_with_retry(url: str, **kwargs: Any) -> httpx.Response:
@@ -155,7 +208,356 @@ def ensure_raw_files(raw_dir: Path = RAW_DIR) -> dict[str, Path]:
         )
         infy_htm.write_bytes(resp.content)
     paths["infy_filing"] = infy_htm
+
+    for ev in INFY_DIVIDEND_EVENTS:
+        ev_path = raw_dir / ev["filename"]
+        if not ev_path.exists():
+            resp = _get_with_retry(
+                ev["url"],
+                headers={"User-Agent": "EQUITYINTEL pilot-validation@example.com"},
+                timeout=30,
+            )
+            ev_path.write_bytes(resp.content)
+        paths[ev["filename"]] = ev_path
+
+    for key, fn, url in (
+        ("ireda_pib_fy25", "ireda_pib_fy25.html", IREDA_PIB_FY25_URL),
+        ("ireda_pib_fy24", "ireda_pib_fy24.html", IREDA_PIB_FY24_URL),
+    ):
+        p = raw_dir / fn
+        if not p.exists():
+            resp = _get_with_retry(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=30)
+            p.write_bytes(resp.content)
+        paths[key] = p
+
     return paths
+
+
+def validate_market_dataset_rows(
+    rows: Any,
+    *,
+    expected_symbol: str,
+    expected_series: str = "EQ",
+) -> tuple[date, date]:
+    """Validate TejHQ/NSE dataset rows before ingestion."""
+    if not isinstance(rows, list) or not rows:
+        raise ValueError(f"Market dataset for {expected_symbol} is empty or not a list.")
+
+    seen_dates: set[date] = set()
+    for idx, row in enumerate(rows):
+        if not isinstance(row, dict):
+            raise ValueError(f"Row {idx} for {expected_symbol} is not an object.")
+        if row.get("symbol") != expected_symbol:
+            raise ValueError(
+                f"Symbol mismatch at row {idx}: expected {expected_symbol}, "
+                f"got {row.get('symbol')!r}."
+            )
+        if row.get("series") != expected_series:
+            raise ValueError(
+                f"Series mismatch at row {idx}: expected {expected_series}, "
+                f"got {row.get('series')!r}."
+            )
+        raw_date = row.get("date")
+        if not isinstance(raw_date, str):
+            raise ValueError(f"Missing/invalid date at row {idx}.")
+        trading_date = date.fromisoformat(raw_date)
+        if trading_date in seen_dates:
+            raise ValueError(f"Duplicate trading_date {trading_date} in {expected_symbol}.")
+        seen_dates.add(trading_date)
+
+        try:
+            o = Decimal(str(row["open"]))
+            h = Decimal(str(row["high"]))
+            low = Decimal(str(row["low"]))
+            c = Decimal(str(row["close"]))
+            vol = int(row["volume"])
+        except (KeyError, InvalidOperation, TypeError, ValueError) as exc:
+            raise ValueError(f"Malformed OHLCV values at row {idx}: {exc}") from exc
+
+        if o <= 0 or h <= 0 or low <= 0 or c <= 0:
+            raise ValueError(f"Non-positive OHLC price at row {idx} ({trading_date}).")
+        if h < max(o, c) or low > min(o, c) or low > h:
+            raise ValueError(f"Invalid OHLC envelope at row {idx} ({trading_date}).")
+        if vol < 0:
+            raise ValueError(f"Negative volume at row {idx} ({trading_date}).")
+
+    return min(seen_dates), max(seen_dates)
+
+
+def _rows_to_nse_csv(rows: list[dict[str, Any]]) -> tuple[str, date, date]:
+    sorted_rows = sorted(rows, key=lambda r: r["date"])
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["SYMBOL", "SERIES", "OPEN", "HIGH", "LOW", "CLOSE", "TOTTRDQTY", "TIMESTAMP"])
+    for r in sorted_rows:
+        writer.writerow(
+            [
+                r["symbol"],
+                r["series"],
+                r["open"],
+                r["high"],
+                r["low"],
+                r["close"],
+                r["volume"],
+                r["date"],
+            ]
+        )
+    start_d = date.fromisoformat(sorted_rows[0]["date"])
+    end_d = date.fromisoformat(sorted_rows[-1]["date"])
+    return buf.getvalue(), start_d, end_d
+
+
+def _table_text(table: list[list[str]]) -> str:
+    return " ".join(" ".join(r) for r in table)
+
+
+def _find_table_by_markers(
+    tables: list[list[list[str]]],
+    required_markers: tuple[str, ...],
+    name: str,
+) -> list[list[str]]:
+    matches = [t for t in tables if all(m in _table_text(t) for m in required_markers)]
+    if len(matches) != 1:
+        raise ValueError(
+            f"Expected exactly 1 '{name}' table matching {required_markers}, found {len(matches)}."
+        )
+    return matches[0]
+
+
+def _extract_fy_column_indices(
+    table: list[list[str]],
+    *,
+    header_markers: tuple[str, ...],
+    years: tuple[str, str] = ("2025", "2024"),
+) -> tuple[int, int]:
+    """Identify the column indices for FY25 and FY24 from table header rows."""
+    header_rows = table[:4]
+    if not any(all(m in " ".join(r) for m in header_markers) for r in header_rows):
+        raise ValueError(f"Missing expected statement header markers: {header_markers}")
+    for row in header_rows:
+        cells = [c for c in row if c]
+        if len(cells) >= 2 and cells[-2] == years[0] and cells[-1] == years[1]:
+            return -2, -1
+        if any(years[0] in c for c in cells) and any(years[1] in c for c in cells):
+            idx_25 = next(i for i in range(len(cells) - 1, -1, -1) if years[0] in cells[i])
+            idx_24 = next(i for i in range(len(cells) - 1, -1, -1) if years[1] in cells[i])
+            if idx_25 != idx_24:
+                return -(len(cells) - idx_25), -(len(cells) - idx_24)
+    raise ValueError(f"Could not locate fiscal year columns {years} in header rows.")
+
+
+def parse_infy_indas_html(html_text: str) -> dict[str, dict[str, Decimal]]:
+    """Structurally validate and extract FY25 & FY24 Consolidated Ind AS figures (INR Crore)."""
+    plain = _strip_html(html_text)
+    if "Infosys Limited" not in plain or "Ind AS" not in plain:
+        raise ValueError("Source HTML does not appear to be an Infosys Ind AS filing.")
+
+    parser = _HtmlTableParser()
+    parser.feed(html_text)
+
+    t_pnl = _find_table_by_markers(
+        parser.tables,
+        (
+            "Revenue from operations",
+            "Other income, net",
+            "Finance cost",
+            "Profit before tax",
+            "Profit for the period",
+        ),
+        "Consolidated P&L",
+    )
+    t_bs = _find_table_by_markers(
+        parser.tables,
+        ("ASSETS", "Total Assets", "Total equity", "Total equity and liabilities"),
+        "Consolidated Balance Sheet",
+    )
+    t_cf = _find_table_by_markers(
+        parser.tables,
+        (
+            "Cash flow from operating activities",
+            "Net cash generated by operating activities",
+            "Net cash used in investing activities",
+        ),
+        "Consolidated Cash Flow",
+    )
+
+    pnl_25, pnl_24 = _extract_fy_column_indices(t_pnl, header_markers=("Year ended March 31,",))
+    bs_25, bs_24 = _extract_fy_column_indices(
+        t_bs, header_markers=("March 31, 2025", "March 31, 2024")
+    )
+    cf_25, cf_24 = _extract_fy_column_indices(t_cf, header_markers=("Year ended March 31,",))
+
+    def _clean_num(raw: str) -> Decimal:
+        s = raw.replace(",", "").strip()
+        if s.startswith("(") and s.endswith(")"):
+            s = "-" + s[1:-1]
+        try:
+            return Decimal(s)
+        except InvalidOperation as exc:
+            raise ValueError(f"Invalid numeric cell {raw!r} in Infosys HTML.") from exc
+
+    def _extract_2col(
+        table: list[list[str]], label: str, col_25: int, col_24: int
+    ) -> tuple[Decimal, Decimal]:
+        for row in table:
+            cells = [c for c in row if c]
+            if cells and cells[0].startswith(label):
+                return _clean_num(cells[col_25]), _clean_num(cells[col_24])
+        raise ValueError(f"Required row label not found in Infosys statement: {label!r}")
+
+    rev_25, rev_24 = _extract_2col(t_pnl, "Revenue from operations", pnl_25, pnl_24)
+    oth_25, oth_24 = _extract_2col(t_pnl, "Other income, net", pnl_25, pnl_24)
+    tot_inc_25, tot_inc_24 = _extract_2col(t_pnl, "Total Income", pnl_25, pnl_24)
+    fin_cost_25, fin_cost_24 = _extract_2col(t_pnl, "Finance cost", pnl_25, pnl_24)
+    tot_exp_25, tot_exp_24 = _extract_2col(t_pnl, "Total expenses", pnl_25, pnl_24)
+    pbt_25, pbt_24 = _extract_2col(t_pnl, "Profit before tax", pnl_25, pnl_24)
+    pat_25, pat_24 = _extract_2col(t_pnl, "Profit for the period", pnl_25, pnl_24)
+    eps_b_25, eps_b_24 = _extract_2col(t_pnl, "Basic (in", pnl_25, pnl_24)
+    eps_d_25, eps_d_24 = _extract_2col(t_pnl, "Diluted (in", pnl_25, pnl_24)
+
+    # Derived EBIT: operating revenue minus operating expenses excluding finance cost.
+    # Equivalently: (Total Income - Other income, net) - (Total expenses - Finance cost).
+    ebit_25 = (tot_inc_25 - oth_25) - (tot_exp_25 - fin_cost_25)
+    ebit_24 = (tot_inc_24 - oth_24) - (tot_exp_24 - fin_cost_24)
+
+    ca_25, ca_24 = _extract_2col(t_bs, "Total current assets", bs_25, bs_24)
+    cash_25, cash_24 = _extract_2col(t_bs, "Cash and cash equivalents", bs_25, bs_24)
+    ta_25, ta_24 = _extract_2col(t_bs, "Total Assets", bs_25, bs_24)
+    eq_25, eq_24 = _extract_2col(t_bs, "Total equity", bs_25, bs_24)
+    cl_25, cl_24 = _extract_2col(t_bs, "Total current liabilities", bs_25, bs_24)
+    tel_25, tel_24 = _extract_2col(t_bs, "Total equity and liabilities", bs_25, bs_24)
+
+    ocf_25, ocf_24 = _extract_2col(t_cf, "Net cash generated by operating activities", cf_25, cf_24)
+    capex_raw_25, capex_raw_24 = _extract_2col(
+        t_cf, "Expenditure on property, plant and equipment and intangibles", cf_25, cf_24
+    )
+    icf_25, icf_24 = _extract_2col(t_cf, "Net cash used in investing activities", cf_25, cf_24)
+    fcf_25, fcf_24 = _extract_2col(t_cf, "Net cash used in financing activities", cf_25, cf_24)
+    net_cf_25, net_cf_24 = _extract_2col(
+        t_cf, "Net increase / (decrease) in cash and cash equivalents", cf_25, cf_24
+    )
+
+    return {
+        "FY25": {
+            "revenue_from_operations": rev_25,
+            "other_income": oth_25,
+            "total_income": tot_inc_25,
+            "total_expenses": tot_exp_25,
+            "finance_cost": fin_cost_25,
+            "ebit": ebit_25,
+            "profit_before_tax": pbt_25,
+            "profit_after_tax": pat_25,
+            "basic_eps": eps_b_25,
+            "diluted_eps": eps_d_25,
+            "current_assets": ca_25,
+            "cash_and_equivalents": cash_25,
+            "total_assets": ta_25,
+            "total_equity": eq_25,
+            "current_liabilities": cl_25,
+            "total_equity_and_liabilities": tel_25,
+            "operating_cash_flow": ocf_25,
+            "investing_cash_flow": icf_25,
+            "financing_cash_flow": fcf_25,
+            "net_change_in_cash": net_cf_25,
+            "capital_expenditure": abs(capex_raw_25),
+        },
+        "FY24": {
+            "revenue_from_operations": rev_24,
+            "other_income": oth_24,
+            "total_income": tot_inc_24,
+            "total_expenses": tot_exp_24,
+            "finance_cost": fin_cost_24,
+            "ebit": ebit_24,
+            "profit_before_tax": pbt_24,
+            "profit_after_tax": pat_24,
+            "basic_eps": eps_b_24,
+            "diluted_eps": eps_d_24,
+            "current_assets": ca_24,
+            "cash_and_equivalents": cash_24,
+            "total_assets": ta_24,
+            "total_equity": eq_24,
+            "current_liabilities": cl_24,
+            "total_equity_and_liabilities": tel_24,
+            "operating_cash_flow": ocf_24,
+            "investing_cash_flow": icf_24,
+            "financing_cash_flow": fcf_24,
+            "net_change_in_cash": net_cf_24,
+            "capital_expenditure": abs(capex_raw_24),
+        },
+    }
+
+
+def parse_ireda_pib_fy25(raw_html: str) -> dict[str, Decimal]:
+    """Extract only directly stated FY2024-25 Standalone metrics from PIB PRID=2121943."""
+    text = _strip_html(raw_html).replace("\u20b9", "INR ")
+    marker = "Key Financial Highlights (Standalone)"
+    idx = text.find(marker)
+    if idx < 0:
+        raise ValueError("Missing Standalone highlights section in IREDA PIB FY25 release.")
+    fy_idx = text.find("FY2024-25 vs FY2023-24:", idx)
+    if fy_idx < 0:
+        raise ValueError("Missing FY2024-25 vs FY2023-24 subsection in IREDA PIB FY25 release.")
+    section = text[fy_idx : fy_idx + 500]
+
+    def _match_crore(pattern: str, field: str) -> Decimal:
+        m = re.search(pattern, section, re.IGNORECASE)
+        if not m:
+            raise ValueError(f"Could not locate {field} in IREDA PIB FY25 release.")
+        return Decimal(m.group(1).replace(",", ""))
+
+    return {
+        "profit_after_tax": _match_crore(
+            r"Profit After Tax \(PAT\):\s*(?:INR|Rs\.?)?\s*([\d,]+(?:\.\d+)?)\s*crore",
+            "profit_after_tax",
+        ),
+        "profit_before_tax": _match_crore(
+            r"Profit Before Tax \(PBT\):\s*(?:INR|Rs\.?)?\s*([\d,]+(?:\.\d+)?)\s*crore",
+            "profit_before_tax",
+        ),
+        "revenue_from_operations": _match_crore(
+            r"Revenue from Operations:\s*(?:INR|Rs\.?)?\s*([\d,]+(?:\.\d+)?)\s*crore",
+            "revenue_from_operations",
+        ),
+        "total_equity": _match_crore(
+            r"Net Worth:\s*(?:INR|Rs\.?)?\s*([\d,]+(?:\.\d+)?)\s*crore",
+            "total_equity",
+        ),
+    }
+
+
+def parse_ireda_pib_fy24(raw_html: str) -> dict[str, Decimal]:
+    """Extract only directly stated FY2023-24 Standalone metrics from PIB PRID=2018321."""
+    text = _strip_html(raw_html)
+    marker = "The annual financial highlights for the FY 2023-24"
+    idx = text.find(marker)
+    if idx < 0:
+        raise ValueError("Missing FY 2023-24 annual highlights in IREDA PIB FY24 release.")
+    section = text[idx : idx + 700]
+
+    def _match_val(pattern: str, field: str) -> Decimal:
+        m = re.search(pattern, section, re.IGNORECASE)
+        if not m:
+            raise ValueError(f"Could not locate {field} in IREDA PIB FY24 release.")
+        return Decimal(m.group(1).replace(",", ""))
+
+    return {
+        "profit_before_tax": _match_val(
+            r"Profit Before Tax:\s*Rs\.?\s*([\d,]+(?:\.\d+)?)\s*crores?",
+            "profit_before_tax",
+        ),
+        "profit_after_tax": _match_val(
+            r"Profit After Tax:\s*Rs\.?\s*([\d,]+(?:\.\d+)?)\s*crores?",
+            "profit_after_tax",
+        ),
+        "total_equity": _match_val(
+            r"Net worth:\s*Rs\.?\s*([\d,]+(?:\.\d+)?)\s*crores?",
+            "total_equity",
+        ),
+        "net_npa": _match_val(
+            r"Net NPAs:\s*([\d,]+(?:\.\d+)?)%",
+            "net_npa",
+        ),
+    }
 
 
 def _get_or_create_source(db: Session, payload: DataSourceCreate) -> DataSource:
@@ -189,133 +591,6 @@ def _get_or_create_company_and_security(
     return company, security
 
 
-def _rows_to_nse_csv(rows: list[dict[str, Any]]) -> tuple[str, date, date]:
-    sorted_rows = sorted(rows, key=lambda r: r["date"])
-    buf = io.StringIO()
-    writer = csv.writer(buf)
-    writer.writerow(["SYMBOL", "SERIES", "OPEN", "HIGH", "LOW", "CLOSE", "TOTTRDQTY", "TIMESTAMP"])
-    for r in sorted_rows:
-        writer.writerow(
-            [
-                r["symbol"],
-                r["series"],
-                r["open"],
-                r["high"],
-                r["low"],
-                r["close"],
-                r["volume"],
-                r["date"],
-            ]
-        )
-    start_d = date.fromisoformat(sorted_rows[0]["date"])
-    end_d = date.fromisoformat(sorted_rows[-1]["date"])
-    return buf.getvalue(), start_d, end_d
-
-
-def _parse_infy_indas_html(html_text: str) -> dict[str, dict[str, Decimal]]:
-    """Extract verified FY25 & FY24 Consolidated Ind AS figures (INR Crore) from exv99w03.htm."""
-    parser = _HtmlTableParser()
-    parser.feed(html_text)
-    t_pnl, t_bs, t_cf = parser.tables[1], parser.tables[7], parser.tables[8]
-
-    def _clean_num(raw: str) -> Decimal:
-        s = raw.replace(",", "").strip()
-        if s.startswith("(") and s.endswith(")"):
-            s = "-" + s[1:-1]
-        return Decimal(s)
-
-    def _extract_2col(
-        table: list[list[str]], label: str, col_fy25: int, col_fy24: int
-    ) -> tuple[Decimal, Decimal]:
-        for row in table:
-            cells = [c for c in row if c]
-            if cells and cells[0].startswith(label):
-                return _clean_num(cells[col_fy25]), _clean_num(cells[col_fy24])
-        raise ValueError(f"Label not found in Infosys HTML table: {label}")
-
-    rev_25, rev_24 = _extract_2col(t_pnl, "Revenue from operations", -2, -1)
-    oth_25, oth_24 = _extract_2col(t_pnl, "Other income, net", -2, -1)
-    tot_inc_25, tot_inc_24 = _extract_2col(t_pnl, "Total Income", -2, -1)
-    fin_cost_25, fin_cost_24 = _extract_2col(t_pnl, "Finance cost", -2, -1)
-    tot_exp_25, tot_exp_24 = _extract_2col(t_pnl, "Total expenses", -2, -1)
-    pbt_25, pbt_24 = _extract_2col(t_pnl, "Profit before tax", -2, -1)
-    pat_25, pat_24 = _extract_2col(t_pnl, "Profit for the period", -2, -1)
-    eps_b_25, eps_b_24 = _extract_2col(t_pnl, "Basic (in", -2, -1)
-    eps_d_25, eps_d_24 = _extract_2col(t_pnl, "Diluted (in", -2, -1)
-
-    ebit_25 = tot_inc_25 - oth_25 - (tot_exp_25 - fin_cost_25)
-    ebit_24 = tot_inc_24 - oth_24 - (tot_exp_24 - fin_cost_24)
-
-    ca_25, ca_24 = _extract_2col(t_bs, "Total current assets", -2, -1)
-    cash_25, cash_24 = _extract_2col(t_bs, "Cash and cash equivalents", -2, -1)
-    ta_25, ta_24 = _extract_2col(t_bs, "Total Assets", -2, -1)
-    eq_25, eq_24 = _extract_2col(t_bs, "Total equity", -2, -1)
-    cl_25, cl_24 = _extract_2col(t_bs, "Total current liabilities", -2, -1)
-    tel_25, tel_24 = _extract_2col(t_bs, "Total equity and liabilities", -2, -1)
-    lease_nc_25, lease_nc_24 = _extract_2col(t_bs, "Lease liabilities", -2, -1)
-
-    ocf_25, ocf_24 = _extract_2col(t_cf, "Net cash generated by operating activities", -2, -1)
-    capex_raw_25, capex_raw_24 = _extract_2col(
-        t_cf, "Expenditure on property, plant and equipment and intangibles", -2, -1
-    )
-    icf_25, icf_24 = _extract_2col(t_cf, "Net cash used in investing activities", -2, -1)
-    fcf_25, fcf_24 = _extract_2col(t_cf, "Net cash used in financing activities", -2, -1)
-    net_cf_25, net_cf_24 = _extract_2col(
-        t_cf, "Net increase / (decrease) in cash and cash equivalents", -2, -1
-    )
-
-    return {
-        "FY25": {
-            "revenue_from_operations": rev_25,
-            "other_income": oth_25,
-            "total_income": tot_inc_25,
-            "total_expenses": tot_exp_25,
-            "finance_cost": fin_cost_25,
-            "ebit": ebit_25,
-            "profit_before_tax": pbt_25,
-            "profit_after_tax": pat_25,
-            "basic_eps": eps_b_25,
-            "diluted_eps": eps_d_25,
-            "current_assets": ca_25,
-            "cash_and_equivalents": cash_25,
-            "total_assets": ta_25,
-            "total_equity": eq_25,
-            "current_liabilities": cl_25,
-            "total_equity_and_liabilities": tel_25,
-            "total_debt": lease_nc_25,
-            "operating_cash_flow": ocf_25,
-            "investing_cash_flow": icf_25,
-            "financing_cash_flow": fcf_25,
-            "net_change_in_cash": net_cf_25,
-            "capital_expenditure": abs(capex_raw_25),
-        },
-        "FY24": {
-            "revenue_from_operations": rev_24,
-            "other_income": oth_24,
-            "total_income": tot_inc_24,
-            "total_expenses": tot_exp_24,
-            "finance_cost": fin_cost_24,
-            "ebit": ebit_24,
-            "profit_before_tax": pbt_24,
-            "profit_after_tax": pat_24,
-            "basic_eps": eps_b_24,
-            "diluted_eps": eps_d_24,
-            "current_assets": ca_24,
-            "cash_and_equivalents": cash_24,
-            "total_assets": ta_24,
-            "total_equity": eq_24,
-            "current_liabilities": cl_24,
-            "total_equity_and_liabilities": tel_24,
-            "total_debt": lease_nc_24,
-            "operating_cash_flow": ocf_24,
-            "investing_cash_flow": icf_24,
-            "financing_cash_flow": fcf_24,
-            "net_change_in_cash": net_cf_24,
-            "capital_expenditure": abs(capex_raw_24),
-        },
-    }
-
-
 def _ingest_period_if_absent(
     db: Session,
     *,
@@ -329,6 +604,8 @@ def _ingest_period_if_absent(
     published_at: datetime,
     filing_reference: str,
     raw_content: str,
+    raw_content_type: str,
+    transformation_id: str,
     line_items: list[FinancialLineItemCreate],
 ) -> tuple[FinancialPeriod, bool]:
     existing = db.scalars(
@@ -350,7 +627,7 @@ def _ingest_period_if_absent(
             source_url=filing_reference,
             published_at=published_at,
             raw_payload=RawPayloadCreate(
-                content_type="application/json",
+                content_type=raw_content_type,
                 raw_content=raw_content,
             ),
         ),
@@ -362,13 +639,14 @@ def _ingest_period_if_absent(
             retrieval_id=ret.id,
             raw_payload_id=ret.raw_payload_id,
             record_domain="financial_statement",
-            transformation_id="pilot_verified_extract.v1",
+            transformation_id=transformation_id,
             normalization_status="normalized",
             normalized_data_json={
                 "company_id": str(company_id),
                 "fiscal_year": fiscal_year,
                 "period_end": period_end.isoformat(),
                 "reporting_basis": reporting_basis,
+                "source_url": filing_reference,
             },
         ),
     )
@@ -406,6 +684,9 @@ def _register_dividend_if_absent(
     ex_date: date,
     cash_amount: Decimal,
     source_reference: str,
+    published_at: datetime,
+    raw_html: str,
+    expected_pattern: str,
     notes: str,
 ) -> bool:
     existing = db.scalars(
@@ -417,6 +698,9 @@ def _register_dividend_if_absent(
     ).first()
     if existing is not None:
         return False
+
+    plain = _strip_html(raw_html)
+    is_verified = bool(re.search(expected_pattern, plain, re.IGNORECASE))
     ca_service.register_corporate_action(
         db,
         CorporateActionCreate(
@@ -427,12 +711,87 @@ def _register_dividend_if_absent(
             record_date=ex_date,
             cash_amount=cash_amount,
             currency="INR",
-            verification_status="verified",
+            verification_status="verified" if is_verified else "unverified",
             source_reference=source_reference,
+            published_at=published_at,
+            raw_payload_text=raw_html,
             notes=notes,
         ),
     )
     return True
+
+
+def _ingest_market_from_raw_json(
+    db: Session,
+    *,
+    raw_path: Path,
+    security: Security,
+    data_source_id: UUID,
+) -> Any:
+    raw_json_text = raw_path.read_text(encoding="utf-8")
+    rows = json.loads(raw_json_text)
+    start_d, end_d = validate_market_dataset_rows(
+        rows,
+        expected_symbol=security.symbol,
+        expected_series=security.series or "EQ",
+    )
+    dataset_ref = f"{TEJHQ_DATASET_URL}#config=nse&split=train&symbol={security.symbol}"
+
+    # Preserve exact upstream JSON response artifact before CSV ingestion when bars are new
+    if (
+        md_service.query_ohlcv(
+            db, security.id, start_date=start_d, end_date=end_d
+        ).observed_sessions
+        == 0
+    ):
+        ret = prov_service.record_retrieval(
+            db,
+            SourceRetrievalCreate(
+                data_source_id=data_source_id,
+                retrieval_status="succeeded",
+                source_url=dataset_ref,
+                published_at=datetime.combine(end_d, datetime.min.time(), tzinfo=UTC),
+                raw_payload=RawPayloadCreate(
+                    content_type="application/json",
+                    raw_content=raw_json_text,
+                ),
+            ),
+        )
+        prov_service.create_normalized_record(
+            db,
+            NormalizedRecordCreate(
+                data_source_id=data_source_id,
+                retrieval_id=ret.id,
+                raw_payload_id=ret.raw_payload_id,
+                record_domain="market_data_raw_dataset",
+                transformation_id="tejhq_hf_json.v1",
+                normalization_status="normalized",
+                normalized_data_json={
+                    "dataset": "tejhq/indian-markets",
+                    "config": "nse",
+                    "split": "train",
+                    "symbol": security.symbol,
+                    "start_date": start_d.isoformat(),
+                    "end_date": end_d.isoformat(),
+                    "row_count": len(rows),
+                    "raw_sha256": hashlib.sha256(raw_json_text.encode("utf-8")).hexdigest(),
+                },
+            ),
+        )
+
+    csv_text, _, _ = _rows_to_nse_csv(rows)
+    return md_service.ingest_daily_ohlcv(
+        db,
+        MarketDataIngestRequest(
+            security_id=security.id,
+            data_source_id=data_source_id,
+            start_date=start_d,
+            end_date=end_d,
+            raw_csv=csv_text,
+            source_reference=dataset_ref,
+            published_at=datetime.combine(end_d, datetime.min.time(), tzinfo=UTC),
+        ),
+    )
 
 
 def run_pilot_ingestion(db: Session, raw_dir: Path = RAW_DIR) -> dict[str, Any]:
@@ -461,15 +820,18 @@ def run_pilot_ingestion(db: Session, raw_dir: Path = RAW_DIR) -> dict[str, Any]:
             notes="Official public SEC EDGAR filing furnishing NSE/BSE Ind AS release.",
         ),
     )
-    ireda_filing_source = _get_or_create_source(
+    ireda_pib_source = _get_or_create_source(
         db,
         DataSourceCreate(
-            provider_name="IREDA Official Audited Financial Results (Exchange/PIB)",
+            provider_name="PIB Government of India (IREDA Audited Results)",
             source_type="EXCHANGE_FILING",
-            base_url=IREDA_RESULTS_URL,
+            base_url="https://www.pib.gov.in",
             licensing_status="permitted",
             expected_freshness_hours=168,
-            notes="Official IREDA FY25/FY24 audited standalone figures (Board 2025-04-15).",
+            notes=(
+                "Official PIB Delhi releases for IREDA audited FY24/FY25 standalone results; "
+                "official scanned PDF archived at ireda.in."
+            ),
         ),
     )
 
@@ -519,66 +881,40 @@ def run_pilot_ingestion(db: Session, raw_dir: Path = RAW_DIR) -> dict[str, Any]:
         ),
     )
 
-    # Market data ingestion
-    ireda_rows = json.loads(paths["nse_IREDA"].read_text(encoding="utf-8"))
-    ireda_csv, ireda_s, ireda_e = _rows_to_nse_csv(ireda_rows)
-    ireda_md = md_service.ingest_daily_ohlcv(
+    ireda_md = _ingest_market_from_raw_json(
         db,
-        MarketDataIngestRequest(
-            security_id=ireda_sec.id,
-            data_source_id=tej_source.id,
-            start_date=ireda_s,
-            end_date=ireda_e,
-            raw_csv=ireda_csv,
-            source_reference=f"{TEJHQ_DATASET_URL}#nse/IREDA",
-            published_at=datetime.combine(ireda_e, datetime.min.time(), tzinfo=UTC),
-        ),
+        raw_path=paths["nse_IREDA"],
+        security=ireda_sec,
+        data_source_id=tej_source.id,
+    )
+    infy_md = _ingest_market_from_raw_json(
+        db,
+        raw_path=paths["nse_INFY"],
+        security=infy_sec,
+        data_source_id=tej_source.id,
     )
 
-    infy_rows = json.loads(paths["nse_INFY"].read_text(encoding="utf-8"))
-    infy_csv, infy_s, infy_e = _rows_to_nse_csv(infy_rows)
-    infy_md = md_service.ingest_daily_ohlcv(
-        db,
-        MarketDataIngestRequest(
-            security_id=infy_sec.id,
-            data_source_id=tej_source.id,
-            start_date=infy_s,
-            end_date=infy_e,
-            raw_csv=infy_csv,
-            source_reference=f"{TEJHQ_DATASET_URL}#nse/INFY",
-            published_at=datetime.combine(infy_e, datetime.min.time(), tzinfo=UTC),
-        ),
-    )
-
-    # Infosys Dividends (2024-2025)
-    # Note: corporate_actions enforces unique (security_id, ex_date, action_type), so on
-    # 2024-05-31 (Final INR 20.00 + Special INR 8.00), only one DIVIDEND row can be stored.
     infy_divs_added = 0
-    for ex_d, amt, note in [
-        (
-            date(2024, 5, 31),
-            Decimal("20.00"),
-            "FY24 Final Dividend (Special INR 8.00 also on same ex_date)",
-        ),
-        (date(2024, 10, 29), Decimal("21.00"), "FY25 Interim Dividend"),
-        (date(2025, 5, 30), Decimal("22.00"), "FY25 Final Dividend"),
-        (date(2025, 10, 27), Decimal("23.00"), "FY26 Interim Dividend"),
-    ]:
+    for ev in INFY_DIVIDEND_EVENTS:
+        ev_html = paths[ev["filename"]].read_text(encoding="utf-8", errors="replace")
         if _register_dividend_if_absent(
             db,
             security_id=infy_sec.id,
             data_source_id=sec_edgar_source.id,
-            ex_date=ex_d,
-            cash_amount=amt,
-            source_reference=INFY_6K_URL,
-            notes=note,
+            ex_date=ev["ex_date"],
+            cash_amount=ev["cash_amount"],
+            source_reference=ev["url"],
+            published_at=ev["published_at"],
+            raw_html=ev_html,
+            expected_pattern=ev["expected_pattern"],
+            notes=ev["notes"],
         ):
             infy_divs_added += 1
 
-    # Infosys Consolidated Ind AS Financial Statements (FY25 & FY24)
-    infy_parsed = _parse_infy_indas_html(paths["infy_filing"].read_text(encoding="utf-8"))
+    infy_raw_html = paths["infy_filing"].read_text(encoding="utf-8", errors="replace")
+    infy_parsed = parse_infy_indas_html(infy_raw_html)
     infy_periods_added = 0
-    for fy_key, p_start, p_end, fy_label, pub_dt in [
+    for fy_key, p_start, p_end, fy_label, pub_dt in (
         (
             "FY25",
             date(2024, 4, 1),
@@ -593,7 +929,7 @@ def run_pilot_ingestion(db: Session, raw_dir: Path = RAW_DIR) -> dict[str, Any]:
             "2023-24",
             datetime(2024, 4, 18, 12, 0, tzinfo=UTC),
         ),
-    ]:
+    ):
         m = infy_parsed[fy_key]
         items = [
             FinancialLineItemCreate(
@@ -603,6 +939,7 @@ def run_pilot_ingestion(db: Session, raw_dir: Path = RAW_DIR) -> dict[str, Any]:
                 reported_value=m["revenue_from_operations"],
                 unit="crores",
                 original_unit="INR Crore",
+                notes="Reported in Consolidated Ind AS Statement of Profit & Loss.",
             ),
             FinancialLineItemCreate(
                 statement_type="income_statement",
@@ -611,6 +948,7 @@ def run_pilot_ingestion(db: Session, raw_dir: Path = RAW_DIR) -> dict[str, Any]:
                 reported_value=m["other_income"],
                 unit="crores",
                 original_unit="INR Crore",
+                notes="Reported in Consolidated Ind AS Statement of Profit & Loss.",
             ),
             FinancialLineItemCreate(
                 statement_type="income_statement",
@@ -619,6 +957,7 @@ def run_pilot_ingestion(db: Session, raw_dir: Path = RAW_DIR) -> dict[str, Any]:
                 reported_value=m["total_income"],
                 unit="crores",
                 original_unit="INR Crore",
+                notes="Reported in Consolidated Ind AS Statement of Profit & Loss.",
             ),
             FinancialLineItemCreate(
                 statement_type="income_statement",
@@ -627,6 +966,7 @@ def run_pilot_ingestion(db: Session, raw_dir: Path = RAW_DIR) -> dict[str, Any]:
                 reported_value=m["total_expenses"],
                 unit="crores",
                 original_unit="INR Crore",
+                notes="Reported in Consolidated Ind AS Statement of Profit & Loss.",
             ),
             FinancialLineItemCreate(
                 statement_type="income_statement",
@@ -635,16 +975,22 @@ def run_pilot_ingestion(db: Session, raw_dir: Path = RAW_DIR) -> dict[str, Any]:
                 reported_value=m["finance_cost"],
                 unit="crores",
                 original_unit="INR Crore",
+                notes="Reported in Consolidated Ind AS Statement of Profit & Loss.",
             ),
             FinancialLineItemCreate(
                 statement_type="income_statement",
                 metric_key="ebit",
                 original_label=(
-                    "Operating profit (derived from Revenue - Operating Expenses ex finance cost)"
+                    "Operating profit (derived: (Total Income - Other income, net) "
+                    "- (Total expenses - Finance cost))"
                 ),
                 reported_value=m["ebit"],
                 unit="crores",
                 original_unit="INR Crore",
+                notes=(
+                    "Derived metric (not a standalone Ind AS line): "
+                    "(total_income - other_income) - (total_expenses - finance_cost)."
+                ),
             ),
             FinancialLineItemCreate(
                 statement_type="income_statement",
@@ -727,14 +1073,6 @@ def run_pilot_ingestion(db: Session, raw_dir: Path = RAW_DIR) -> dict[str, Any]:
                 original_unit="INR Crore",
             ),
             FinancialLineItemCreate(
-                statement_type="balance_sheet",
-                metric_key="total_debt",
-                original_label="Non-current lease liabilities",
-                reported_value=m["total_debt"],
-                unit="crores",
-                original_unit="INR Crore",
-            ),
-            FinancialLineItemCreate(
                 statement_type="cash_flow",
                 metric_key="operating_cash_flow",
                 original_label="Net cash generated by operating activities",
@@ -786,126 +1124,65 @@ def run_pilot_ingestion(db: Session, raw_dir: Path = RAW_DIR) -> dict[str, Any]:
             reporting_basis="consolidated",
             published_at=pub_dt,
             filing_reference=INFY_6K_URL,
-            raw_content=json.dumps({k: str(v) for k, v in m.items()}, sort_keys=True),
+            raw_content=infy_raw_html,
+            raw_content_type="text/html",
+            transformation_id="infy_indas_6k_html.v1",
             line_items=items,
         )
         if created:
             infy_periods_added += 1
 
-    # IREDA Standalone Audited Financial Statements (FY25 & FY24)
+    # IREDA Standalone Audited Results parsed directly from downloaded PIB HTML releases
+    ireda_fy25_html = paths["ireda_pib_fy25"].read_text(encoding="utf-8", errors="replace")
+    ireda_fy24_html = paths["ireda_pib_fy24"].read_text(encoding="utf-8", errors="replace")
+    ireda_fy25_vals = parse_ireda_pib_fy25(ireda_fy25_html)
+    ireda_fy24_vals = parse_ireda_pib_fy24(ireda_fy24_html)
+
     ireda_periods_added = 0
-    ireda_fy_specs = [
+    for p_start, p_end, fy_label, pub_dt, url, raw_html, items in (
         (
             date(2024, 4, 1),
             date(2025, 3, 31),
             "2024-25",
-            datetime(2025, 4, 15, 12, 0, tzinfo=UTC),
+            datetime(2025, 4, 15, 19, 53, tzinfo=UTC),
+            IREDA_PIB_FY25_URL,
+            ireda_fy25_html,
             [
                 FinancialLineItemCreate(
                     statement_type="income_statement",
                     metric_key="revenue_from_operations",
-                    original_label="Revenue from operations",
-                    reported_value=Decimal("6742"),
+                    original_label="Revenue from Operations (Standalone FY2024-25)",
+                    reported_value=ireda_fy25_vals["revenue_from_operations"],
                     unit="crores",
                     original_unit="INR Crore",
-                ),
-                FinancialLineItemCreate(
-                    statement_type="income_statement",
-                    metric_key="finance_cost",
-                    original_label="Finance cost",
-                    reported_value=Decimal("4141.03"),
-                    unit="crores",
-                    original_unit="INR Crore",
+                    notes="PIB PRID=2121943 Key Financial Highlights (Standalone).",
                 ),
                 FinancialLineItemCreate(
                     statement_type="income_statement",
                     metric_key="profit_before_tax",
-                    original_label="Profit before tax",
-                    reported_value=Decimal("2104"),
+                    original_label="Profit Before Tax (PBT) (Standalone FY2024-25)",
+                    reported_value=ireda_fy25_vals["profit_before_tax"],
                     unit="crores",
                     original_unit="INR Crore",
+                    notes="PIB PRID=2121943 Key Financial Highlights (Standalone).",
                 ),
                 FinancialLineItemCreate(
                     statement_type="income_statement",
                     metric_key="profit_after_tax",
-                    original_label="Profit after tax",
-                    reported_value=Decimal("1699"),
+                    original_label="Profit After Tax (PAT) (Standalone FY2024-25)",
+                    reported_value=ireda_fy25_vals["profit_after_tax"],
                     unit="crores",
                     original_unit="INR Crore",
-                ),
-                FinancialLineItemCreate(
-                    statement_type="income_statement",
-                    metric_key="basic_eps",
-                    original_label="Basic EPS",
-                    reported_value=Decimal("6.32"),
-                    unit="per_share",
-                    original_unit="INR/share",
-                ),
-                FinancialLineItemCreate(
-                    statement_type="balance_sheet",
-                    metric_key="total_assets",
-                    original_label="Total Assets",
-                    reported_value=Decimal("79734.35"),
-                    unit="crores",
-                    original_unit="INR Crore",
+                    notes="PIB PRID=2121943 Key Financial Highlights (Standalone).",
                 ),
                 FinancialLineItemCreate(
                     statement_type="balance_sheet",
                     metric_key="total_equity",
-                    original_label="Total Equity / Net Worth",
-                    reported_value=Decimal("10266.16"),
+                    original_label="Net Worth (Standalone FY2024-25)",
+                    reported_value=ireda_fy25_vals["total_equity"],
                     unit="crores",
                     original_unit="INR Crore",
-                ),
-                FinancialLineItemCreate(
-                    statement_type="balance_sheet",
-                    metric_key="total_debt",
-                    original_label=(
-                        "Total Borrowings (Debt Securities + Borrowings + Subordinated Liabilities)"
-                    ),
-                    reported_value=Decimal("64740.31"),
-                    unit="crores",
-                    original_unit="INR Crore",
-                ),
-                FinancialLineItemCreate(
-                    statement_type="balance_sheet",
-                    metric_key="cash_and_equivalents",
-                    original_label="Cash and cash equivalents",
-                    reported_value=Decimal("29.84"),
-                    unit="crores",
-                    original_unit="INR Crore",
-                ),
-                FinancialLineItemCreate(
-                    statement_type="balance_sheet",
-                    metric_key="gross_npa",
-                    original_label="Gross NPA (%)",
-                    reported_value=Decimal("2.45"),
-                    unit="percentage",
-                    original_unit="%",
-                ),
-                FinancialLineItemCreate(
-                    statement_type="balance_sheet",
-                    metric_key="net_npa",
-                    original_label="Net NPA (%)",
-                    reported_value=Decimal("1.35"),
-                    unit="percentage",
-                    original_unit="%",
-                ),
-                FinancialLineItemCreate(
-                    statement_type="balance_sheet",
-                    metric_key="capital_adequacy_ratio",
-                    original_label="CRAR (%)",
-                    reported_value=Decimal("15.51"),
-                    unit="percentage",
-                    original_unit="%",
-                ),
-                FinancialLineItemCreate(
-                    statement_type="balance_sheet",
-                    metric_key="closing_diluted_shares",
-                    original_label="Closing equity shares (268.776 crore shares)",
-                    reported_value=Decimal("268.776"),
-                    unit="crores",
-                    original_unit="Crore shares",
+                    notes="PIB PRID=2121943 Key Financial Highlights (Standalone).",
                 ),
             ],
         ),
@@ -913,115 +1190,63 @@ def run_pilot_ingestion(db: Session, raw_dir: Path = RAW_DIR) -> dict[str, Any]:
             date(2023, 4, 1),
             date(2024, 3, 31),
             "2023-24",
-            datetime(2024, 4, 19, 12, 0, tzinfo=UTC),
+            datetime(2024, 4, 20, 15, 24, tzinfo=UTC),
+            IREDA_PIB_FY24_URL,
+            ireda_fy24_html,
             [
                 FinancialLineItemCreate(
                     statement_type="income_statement",
-                    metric_key="revenue_from_operations",
-                    original_label="Revenue from operations",
-                    reported_value=Decimal("4948"),
-                    unit="crores",
-                    original_unit="INR Crore",
-                ),
-                FinancialLineItemCreate(
-                    statement_type="income_statement",
                     metric_key="profit_before_tax",
-                    original_label="Profit before tax",
-                    reported_value=Decimal("1682"),
+                    original_label="Profit Before Tax (FY 2023-24)",
+                    reported_value=ireda_fy24_vals["profit_before_tax"],
                     unit="crores",
                     original_unit="INR Crore",
+                    notes="PIB PRID=2018321 annual financial highlights.",
                 ),
                 FinancialLineItemCreate(
                     statement_type="income_statement",
                     metric_key="profit_after_tax",
-                    original_label="Profit after tax",
-                    reported_value=Decimal("1252"),
+                    original_label="Profit After Tax (FY 2023-24)",
+                    reported_value=ireda_fy24_vals["profit_after_tax"],
                     unit="crores",
                     original_unit="INR Crore",
-                ),
-                FinancialLineItemCreate(
-                    statement_type="balance_sheet",
-                    metric_key="total_assets",
-                    original_label="Total Assets",
-                    reported_value=Decimal("62600.45"),
-                    unit="crores",
-                    original_unit="INR Crore",
+                    notes="PIB PRID=2018321 annual financial highlights.",
                 ),
                 FinancialLineItemCreate(
                     statement_type="balance_sheet",
                     metric_key="total_equity",
-                    original_label="Total Equity / Net Worth",
-                    reported_value=Decimal("8559"),
+                    original_label="Net worth (FY 2023-24)",
+                    reported_value=ireda_fy24_vals["total_equity"],
                     unit="crores",
                     original_unit="INR Crore",
-                ),
-                FinancialLineItemCreate(
-                    statement_type="balance_sheet",
-                    metric_key="total_debt",
-                    original_label="Total Borrowings",
-                    reported_value=Decimal("49686.87"),
-                    unit="crores",
-                    original_unit="INR Crore",
-                ),
-                FinancialLineItemCreate(
-                    statement_type="balance_sheet",
-                    metric_key="cash_and_equivalents",
-                    original_label="Cash and cash equivalents",
-                    reported_value=Decimal("74.21"),
-                    unit="crores",
-                    original_unit="INR Crore",
-                ),
-                FinancialLineItemCreate(
-                    statement_type="balance_sheet",
-                    metric_key="gross_npa",
-                    original_label="Gross NPA (%)",
-                    reported_value=Decimal("2.36"),
-                    unit="percentage",
-                    original_unit="%",
+                    notes="PIB PRID=2018321 annual financial highlights.",
                 ),
                 FinancialLineItemCreate(
                     statement_type="balance_sheet",
                     metric_key="net_npa",
-                    original_label="Net NPA (%)",
-                    reported_value=Decimal("0.99"),
+                    original_label="Net NPAs (FY 2023-24)",
+                    reported_value=ireda_fy24_vals["net_npa"],
                     unit="percentage",
                     original_unit="%",
-                ),
-                FinancialLineItemCreate(
-                    statement_type="balance_sheet",
-                    metric_key="capital_adequacy_ratio",
-                    original_label="CRAR (%) restated",
-                    reported_value=Decimal("17.77"),
-                    unit="percentage",
-                    original_unit="%",
-                ),
-                FinancialLineItemCreate(
-                    statement_type="balance_sheet",
-                    metric_key="closing_diluted_shares",
-                    original_label="Closing equity shares (268.776 crore shares)",
-                    reported_value=Decimal("268.776"),
-                    unit="crores",
-                    original_unit="Crore shares",
+                    notes="PIB PRID=2018321 annual financial highlights.",
                 ),
             ],
         ),
-    ]
-    for p_start, p_end, fy_label, pub_dt, items in ireda_fy_specs:
+    ):
         _, created = _ingest_period_if_absent(
             db,
             company_id=ireda_co.id,
-            data_source_id=ireda_filing_source.id,
+            data_source_id=ireda_pib_source.id,
             period_start=p_start,
             period_end=p_end,
             fiscal_year=fy_label,
             reporting_frequency="annual",
             reporting_basis="standalone",
             published_at=pub_dt,
-            filing_reference=IREDA_RESULTS_URL,
-            raw_content=json.dumps(
-                {i.metric_key: str(i.reported_value) for i in items},
-                sort_keys=True,
-            ),
+            filing_reference=url,
+            raw_content=raw_html,
+            raw_content_type="text/html",
+            transformation_id="ireda_pib_html.v1",
             line_items=items,
         )
         if created:
