@@ -14,6 +14,7 @@ from app.market_data import models as _market_data_models  # noqa: F401
 from app.provenance import models as _provenance_models  # noqa: F401
 from app.quality import models as _quality_models  # noqa: F401
 from app.ratios import models as _ratios_models  # noqa: F401
+from app.risks import models as _risks_models  # noqa: F401
 from app.sector_templates import models as _sector_templates_models  # noqa: F401
 from app.securities import models as _securities_models  # noqa: F401
 from app.technicals import models as _technicals_models  # noqa: F401
