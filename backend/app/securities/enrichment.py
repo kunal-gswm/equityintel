@@ -128,15 +128,17 @@ def get_classification_coverage(db: Session) -> ClassificationCoverageRead:
     awaiting_review = 0
     unsupported_classifications = 0
     ambiguous_classifications = 0
+    valid_template_assignments = 0
     research_ready_companies = 0
 
     for company in companies:
         if company.sector or company.industry:
             classified_companies += 1
+        active_assign = active_assignments.get(company.id)
         cls_status, onboarding_state = _evaluate_company_state(
             company,
             latest_cls.get(company.id),
-            active_assignments.get(company.id),
+            active_assign,
         )
         if cls_status == "pending":
             pending_companies += 1
@@ -151,6 +153,8 @@ def get_classification_coverage(db: Session) -> ClassificationCoverageRead:
 
         if onboarding_state == "research_ready":
             research_ready_companies += 1
+            if active_assign is not None:
+                valid_template_assignments += 1
 
     return ClassificationCoverageRead(
         total_companies=len(companies),
@@ -162,6 +166,7 @@ def get_classification_coverage(db: Session) -> ClassificationCoverageRead:
         unsupported_classifications=unsupported_classifications,
         ambiguous_classifications=ambiguous_classifications,
         active_template_assignments=len(active_assignments),
+        valid_template_assignments=valid_template_assignments,
         research_ready_companies=research_ready_companies,
     )
 
@@ -295,7 +300,14 @@ def run_batch_enrichment(
     if not records:
         raise ValidationDomainError("enrichment batch contains zero records")
 
-    dominant_source_kind = records[0].classification_source
+    distinct_sources = {r.classification_source for r in records}
+    if len(distinct_sources) > 1:
+        raise ValidationDomainError(
+            "mixed classification_source values in a single batch are not permitted; "
+            f"got {sorted(distinct_sources)}"
+        )
+
+    dominant_source_kind = next(iter(distinct_sources))
     source = _get_or_create_classification_source(
         db,
         classification_source=dominant_source_kind,
@@ -569,9 +581,13 @@ def run_batch_enrichment(
             continue
 
         eff_date = rec.effective_date or now_utc.date()
-        require_review = (
+        # Unverified external CSV/JSON imports must always require analyst review because
+        # no trusted application-controlled bulk external classification adapter exists.
+        is_trusted_analyst = rec.classification_source == "analyst_reviewed"
+        requested_review = (
             rec.require_review if rec.require_review is not None else payload.require_review
         )
+        require_review = True if not is_trusted_analyst else requested_review
         matched_id, is_ambiguous = _match_exact_templates(sector, industry)
 
         if is_ambiguous:
@@ -588,11 +604,7 @@ def run_batch_enrichment(
             awaiting_review_count += 1
         elif matched_id is not None:
             cls_status = "verified"
-            rev_status = (
-                "analyst_reviewed"
-                if rec.classification_source == "analyst_reviewed"
-                else "not_required"
-            )
+            rev_status = "analyst_reviewed"
             item_status = "accepted"
             accepted_count += 1
             onboarding_state = (
@@ -614,6 +626,16 @@ def run_batch_enrichment(
         if not payload.dry_run and retrieval is not None and raw_payload is not None:
             company.sector = sector
             company.industry = industry
+            row_raw_evidence = rec.source_classification_text or json.dumps(
+                {
+                    "isin": rec.isin,
+                    "symbol": rec.symbol,
+                    "sector": sector,
+                    "industry": industry,
+                    "source_reference": rec.source_reference,
+                },
+                sort_keys=True,
+            )
             norm_data = {
                 "company_id": str(cid),
                 "sector": sector,
@@ -626,6 +648,9 @@ def run_batch_enrichment(
                     payload.assigned_by if rev_status == "analyst_reviewed" else None
                 ),
                 "review_notes": rec.source_classification_text,
+                "source_row_number": idx,
+                "source_row_raw": row_raw_evidence,
+                "batch_raw_payload_id": str(raw_payload.id),
                 "applicable_template_id": matched_id,
                 "batch_id": str(batch_id),
             }

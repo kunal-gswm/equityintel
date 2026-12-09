@@ -1,4 +1,13 @@
-"""CLI for controlled, repeatable batch company-profile enrichment."""
+"""CLI for controlled, repeatable company-classification batch import and preview.
+
+Workflow distinctions:
+- Security-master ingestion (ingest_security_master.py): populates instruments/ISINs only.
+- Classification batch import (this CLI): imports proposed classifications from controlled
+  CSV/JSON files. Because live NSE/BSE bulk sector APIs are blocked (HTTP 403), external
+  imports enter 'awaiting_review' and require analyst approval before 'verified' /
+  'research_ready' status and template assignment.
+- Analyst-reviewed classification: explicitly reviewed and approved before template assignment.
+"""
 
 import argparse
 import json

@@ -146,8 +146,13 @@ def _build_classification_read(
         data_source_id = latest_rec.data_source_id
         retrieval_id = latest_rec.retrieval_id
         raw_payload_id = latest_rec.raw_payload_id
-        raw_payload_obj = db.get(RawPayload, raw_payload_id) if raw_payload_id else None
-        raw_reported_text = raw_payload_obj.raw_content if raw_payload_obj else None
+        if isinstance(data.get("source_row_raw"), str):
+            raw_reported_text = data["source_row_raw"]
+        elif data.get("batch_id") is not None:
+            raw_reported_text = data.get("review_notes")
+        else:
+            raw_payload_obj = db.get(RawPayload, raw_payload_id) if raw_payload_id else None
+            raw_reported_text = raw_payload_obj.raw_content if raw_payload_obj else None
         norm_id = latest_rec.id
     else:
         source_ref = None

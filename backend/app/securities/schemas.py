@@ -401,6 +401,7 @@ class ClassificationCoverageRead(BaseModel):
     unsupported_classifications: int
     ambiguous_classifications: int
     active_template_assignments: int
+    valid_template_assignments: int = 0
     research_ready_companies: int
 
 

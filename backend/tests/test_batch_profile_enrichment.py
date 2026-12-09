@@ -204,6 +204,7 @@ def test_batch_validation_conflicts_protection_and_idempotency(
                     isin="INE001A01011",
                     sector="Financial Services",
                     industry="NBFC",
+                    classification_source="analyst_reviewed",
                     source_reference="feed-1",
                 ),
                 # 2. Unsupported classification
@@ -211,6 +212,7 @@ def test_batch_validation_conflicts_protection_and_idempotency(
                     isin="INE002A01012",
                     sector="Media & Entertainment",
                     industry="Broadcasting",
+                    classification_source="analyst_reviewed",
                     source_reference="feed-1",
                 ),
                 # 3 & 4. Conflicting records in same batch for INE003A01013
@@ -218,12 +220,14 @@ def test_batch_validation_conflicts_protection_and_idempotency(
                     isin="INE003A01013",
                     sector="Information Technology",
                     industry="IT Services",
+                    classification_source="analyst_reviewed",
                     source_reference="feed-1",
                 ),
                 EnrichmentRecordInput(
                     isin="INE003A01013",
                     sector="Financial Services",
                     industry="NBFC",
+                    classification_source="analyst_reviewed",
                     source_reference="feed-1",
                 ),
                 # 5. Legal name mismatch for INE004A01014
@@ -232,11 +236,13 @@ def test_batch_validation_conflicts_protection_and_idempotency(
                     legal_name="Wrong Name Limited",
                     sector="Healthcare",
                     industry="Pharma",
+                    classification_source="analyst_reviewed",
                     source_reference="feed-1",
                 ),
                 # 6. Missing sector & industry
                 EnrichmentRecordInput(
                     isin="INE004A01014",
+                    classification_source="analyst_reviewed",
                     source_reference="feed-1",
                 ),
             ],
@@ -259,24 +265,28 @@ def test_batch_validation_conflicts_protection_and_idempotency(
                     isin="INE001A01011",
                     sector="Financial Services",
                     industry="NBFC",
+                    classification_source="analyst_reviewed",
                     source_reference="feed-1",
                 ),
                 EnrichmentRecordInput(
                     isin="INE002A01012",
                     sector="Media & Entertainment",
                     industry="Broadcasting",
+                    classification_source="analyst_reviewed",
                     source_reference="feed-1",
                 ),
                 EnrichmentRecordInput(
                     isin="INE003A01013",
                     sector="Information Technology",
                     industry="IT Services",
+                    classification_source="analyst_reviewed",
                     source_reference="feed-1",
                 ),
                 EnrichmentRecordInput(
                     isin="INE003A01013",
                     sector="Financial Services",
                     industry="NBFC",
+                    classification_source="analyst_reviewed",
                     source_reference="feed-1",
                 ),
                 EnrichmentRecordInput(
@@ -284,10 +294,12 @@ def test_batch_validation_conflicts_protection_and_idempotency(
                     legal_name="Wrong Name Limited",
                     sector="Healthcare",
                     industry="Pharma",
+                    classification_source="analyst_reviewed",
                     source_reference="feed-1",
                 ),
                 EnrichmentRecordInput(
                     isin="INE004A01014",
+                    classification_source="analyst_reviewed",
                     source_reference="feed-1",
                 ),
             ],
@@ -349,6 +361,7 @@ def test_scale_batch_120_companies_under_reasonable_latency(
                 legal_name=name,
                 sector="Information Technology" if i % 2 == 0 else "Financial Services",
                 industry="IT Services" if i % 2 == 0 else "NBFC",
+                classification_source="analyst_reviewed",
                 source_reference="scale-fixture-v1",
             )
         )
@@ -389,3 +402,165 @@ def test_scale_batch_120_companies_under_reasonable_latency(
         == 120
     )
     assert isinstance(UUID(str(report.batch_id)), UUID)
+
+
+def test_t27_r1_external_import_cannot_bypass_review_and_isolates_row_evidence(
+    db_and_client: tuple[Session, TestClient],
+) -> None:
+    db, client = db_and_client
+
+    csv_master = (
+        "SYMBOL,NAME OF COMPANY, SERIES, DATE OF LISTING, ISIN NUMBER\n"
+        "ALPHA,Alpha Tech Limited,EQ,01-JAN-2020,INE111A01011\n"
+        "BETA,Beta Finance Limited,EQ,01-JAN-2020,INE222A01012\n"
+    )
+    ingest_security_master(db, SecurityMasterIngestRequest(exchange="NSE", csv_content=csv_master))
+
+    alpha_id = client.get("/api/v1/securities/search", params={"q": "ALPHA"}).json()["matches"][0][
+        "company_id"
+    ]
+    beta_id = client.get("/api/v1/securities/search", params={"q": "BETA"}).json()["matches"][0][
+        "company_id"
+    ]
+
+    # 1. Mixed-source batch rejected before any writes
+    mixed_resp = client.post(
+        "/api/v1/securities/enrichment/batches",
+        json={
+            "records": [
+                {
+                    "isin": "INE111A01011",
+                    "sector": "Information Technology",
+                    "industry": "IT Services",
+                    "classification_source": "exchange_disclosure",
+                    "source_reference": "ext-1",
+                },
+                {
+                    "isin": "INE222A01012",
+                    "sector": "Financial Services",
+                    "industry": "NBFC",
+                    "classification_source": "analyst_reviewed",
+                    "source_reference": "ana-1",
+                },
+            ]
+        },
+    )
+    assert mixed_resp.status_code == 422
+
+    # 2. Unknown source licensing rejected before any writes
+    unk = DataSource(
+        provider_name="Unknown Batch Feed",
+        source_type="REFERENCE_MASTER",
+        licensing_status="unknown",
+    )
+    db.add(unk)
+    db.commit()
+    unk_resp = client.post(
+        "/api/v1/securities/enrichment/batches",
+        json={
+            "data_source_id": str(unk.id),
+            "records": [
+                {
+                    "isin": "INE111A01011",
+                    "sector": "Information Technology",
+                    "industry": "IT Services",
+                    "classification_source": "exchange_disclosure",
+                    "source_reference": "ext-1",
+                }
+            ],
+        },
+    )
+    assert unk_resp.status_code == 422
+
+    # 3. External CSV claiming exchange_disclosure with require_review=False & auto_assign=True
+    #    MUST remain awaiting_review, assign 0 templates, and block report generation
+    import_csv = (
+        "ISIN,SYMBOL,SECTOR,INDUSTRY,SOURCE_CLASSIFICATION_TEXT,SOURCE_REFERENCE\n"
+        "INE111A01011,ALPHA,Information Technology,IT Services,ALPHA_ONLY_ROW,csv-row-1\n"
+        "INE222A01012,BETA,Financial Services,NBFC,BETA_ONLY_ROW,csv-row-2\n"
+    )
+    dry_resp = client.post(
+        "/api/v1/securities/enrichment/batches",
+        json={
+            "dry_run": True,
+            "require_review": False,
+            "auto_assign_template": True,
+            "csv_content": import_csv,
+        },
+    )
+    assert dry_resp.status_code == 201
+    assert dry_resp.json()["awaiting_review_count"] == 2
+    assert dry_resp.json()["assigned_templates_count"] == 0
+    assert get_classification_coverage(db).awaiting_review == 0
+
+    imp = client.post(
+        "/api/v1/securities/enrichment/batches",
+        json={
+            "dry_run": False,
+            "require_review": False,
+            "auto_assign_template": True,
+            "csv_content": import_csv,
+        },
+    )
+    assert imp.status_code == 201
+    idata = imp.json()
+    assert idata["accepted_count"] == 0
+    assert idata["awaiting_review_count"] == 2
+    assert idata["assigned_templates_count"] == 0
+    assert len(idata["items"]) == idata["total_records"] == 2
+
+    # Report generation is blocked while awaiting_review
+    assert (
+        client.post(
+            f"/api/v1/reports/companies/{alpha_id}/generate",
+            json={"as_of_date": "2026-03-31"},
+        ).status_code
+        == 422
+    )
+
+    # Record-level raw evidence isolation: ALPHA must not see BETA's row
+    alpha_cls = client.get(f"/api/v1/securities/companies/{alpha_id}/classification").json()
+    beta_cls = client.get(f"/api/v1/securities/companies/{beta_id}/classification").json()
+    assert alpha_cls["raw_reported_text"] == "ALPHA_ONLY_ROW"
+    assert "BETA_ONLY_ROW" not in (alpha_cls["raw_reported_text"] or "")
+    assert beta_cls["raw_reported_text"] == "BETA_ONLY_ROW"
+    assert "ALPHA_ONLY_ROW" not in (beta_cls["raw_reported_text"] or "")
+
+    # Analyst approval unlocks research_ready and report generation
+    rev = client.post(
+        f"/api/v1/securities/companies/{alpha_id}/classification/review",
+        json={"decision": "approve", "effective_date": "2026-03-01", "assign_template": True},
+    )
+    assert rev.status_code == 200
+    assert rev.json()["onboarding_state"] == "research_ready"
+    assert (
+        client.post(
+            f"/api/v1/reports/companies/{alpha_id}/generate",
+            json={"as_of_date": "2026-03-31"},
+        ).status_code
+        == 201
+    )
+
+    # Stale/mismatched active assignment is never counted as research_ready in coverage
+    from datetime import date
+
+    db.add(
+        SectorTemplateAssignment(
+            company_id=UUID(beta_id),
+            template_id="non_financial_operating_company",  # mismatches BETA's NBFC
+            template_definition_version="sector_templates.v1",
+            template_revision="1.0.0",
+            template_snapshot_json={},
+            assignment_reason="stale test",
+            effective_date=date(2026, 1, 1),
+            assigned_by="test",
+            assignment_source="manual",
+            is_current=True,
+        )
+    )
+    db.commit()
+    cov = get_classification_coverage(db)
+    assert cov.active_template_assignments == 2
+    assert cov.valid_template_assignments == 1
+    assert cov.research_ready_companies == 1
+
