@@ -88,6 +88,9 @@ def test_cors_rejects_wildcard_and_unapproved_origins() -> None:
     allowed = client.get("/api/v1/health", headers={"Origin": "https://app.example.com"})
     assert allowed.status_code == 200
     assert allowed.headers.get("access-control-allow-origin") == "https://app.example.com"
+    assert "content-disposition" in (
+        allowed.headers.get("access-control-expose-headers") or ""
+    ).lower()
 
     rejected = client.get("/api/v1/health", headers={"Origin": "https://evil.example.com"})
     assert rejected.status_code == 200
