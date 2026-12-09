@@ -302,11 +302,12 @@ def generate_research_report(
                 ).all()
             )
 
-    # 3. Valuations (security-scoped and publication-time gated)
+    # 3. Valuations (security-scoped, period-aligned, and publication-time gated)
     valuations: dict[str, ValuationRun] = {}
     val_unknown_pub = False
     val_future_pub = False
     val_period_mismatch = False
+    val_null_period = False
     if security is not None:
         for v in db.scalars(
             select(ValuationRun)
@@ -317,11 +318,10 @@ def generate_research_report(
             )
             .order_by(ValuationRun.valuation_date.desc(), ValuationRun.calculated_at.desc())
         ).all():
-            if (
-                payload.financial_period_id is not None
-                and v.financial_period_id is not None
-                and v.financial_period_id != payload.financial_period_id
-            ):
+            if v.financial_period_id is None:
+                val_null_period = True
+                continue
+            if period is None or v.financial_period_id != period.id:
                 val_period_mismatch = True
                 continue
             if v.published_at is None:
@@ -331,8 +331,15 @@ def generate_research_report(
                 val_future_pub = True
                 continue
             valuations.setdefault(v.method_id, v)
+    if val_null_period:
+        limitations.append(
+            "Excluded valuation run(s) with NULL financial_period_id (period alignment unverified)."
+        )
     if val_period_mismatch:
-        limitations.append("Excluded valuation run(s) linked to a different financial_period_id.")
+        limitations.append(
+            "Excluded valuation run(s) linked to a different financial_period_id than the "
+            "resolved report period."
+        )
     if val_unknown_pub:
         limitations.append(
             "Excluded valuation run(s) with unknown published_at from verified historical "
@@ -737,6 +744,10 @@ def generate_research_report(
         val_missing.append("security_id")
     elif not valuations:
         val_missing.append("valuation_runs")
+        if val_null_period:
+            val_missing.append("valuation_financial_period_missing")
+        if val_period_mismatch:
+            val_missing.append("valuation_financial_period_mismatch")
         if val_unknown_pub:
             val_missing.append("valuation_published_at_unknown")
         if val_future_pub:

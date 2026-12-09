@@ -714,10 +714,12 @@ def _make_val_run(
     published_at: datetime | None,
     val: Decimal,
     h: str,
+    financial_period_id: str | None = None,
 ) -> ValuationRun:
     return ValuationRun(
         company_id=UUID(cid),
         security_id=UUID(sid),
+        financial_period_id=UUID(financial_period_id) if financial_period_id else None,
         template_id="non_financial_operating_company",
         template_revision="1.0.0",
         suitability_tier="eligible",
@@ -746,8 +748,22 @@ def test_valuation_publication_time_gating(
     client: TestClient,
     db_session: Session,
 ) -> None:
-    cid, sid, _, _, _ = _seed_company_security_provenance(
+    cid, sid, src, ret, norm = _seed_company_security_provenance(
         client, "Val Pub Gate Co", sector="Manufacturing", symbol="VPGC", isin="INE004A01006"
+    )
+    p_id = _add_period(
+        client,
+        cid,
+        src,
+        ret,
+        norm,
+        period_start="2025-04-01",
+        period_end="2026-03-31",
+        fiscal_year="FY2026",
+        published_at="2026-05-15T10:00:00Z",
+        validate=False,
+        calculate_ratios=False,
+        items=[],
     )
     # 1. Valuation dated <= as_of_date (2026-06-01) but published after (2026-06-15) -> excluded
     v_future_pub = _make_val_run(
@@ -758,6 +774,7 @@ def test_valuation_publication_time_gating(
         published_at=datetime(2026, 6, 15, 10, 0, tzinfo=UTC),
         val=Decimal("20.0"),
         h="a" * 64,
+        financial_period_id=p_id,
     )
     # 2. Valuation with unknown published_at -> excluded
     v_null_pub = _make_val_run(
@@ -768,6 +785,7 @@ def test_valuation_publication_time_gating(
         published_at=None,
         val=Decimal("2.0"),
         h="b" * 64,
+        financial_period_id=p_id,
     )
     db_session.add_all([v_future_pub, v_null_pub])
     db_session.commit()
@@ -789,6 +807,7 @@ def test_valuation_publication_time_gating(
         published_at=datetime(2026, 5, 15, 10, 0, tzinfo=UTC),
         val=Decimal("14.0"),
         h="c" * 64,
+        financial_period_id=p_id,
     )
     db_session.add(v_eligible)
     db_session.commit()
@@ -999,3 +1018,113 @@ def test_framework_assessment_temporal_gating(
     assert r2["data_coverage_json"]["investor_frameworks"] == "complete"
     assert r2["input_snapshot_json"]["framework_assessment_run_id"] == str(fw_ok.id)
     assert r2["input_snapshot_json"]["framework_assessment_run"]["evaluated_at"] is not None
+
+
+def test_valuation_resolved_period_alignment(
+    client: TestClient,
+    db_session: Session,
+) -> None:
+    cid, sid, src, ret, norm = _seed_company_security_provenance(
+        client, "Period Align Co", sector="Manufacturing", symbol="PACO", isin="INE004A01009"
+    )
+    p1 = _add_period(
+        client,
+        cid,
+        src,
+        ret,
+        norm,
+        period_start="2024-04-01",
+        period_end="2025-03-31",
+        fiscal_year="FY2025",
+        published_at="2025-05-15T10:00:00Z",
+        validate=False,
+        calculate_ratios=False,
+        items=[],
+    )
+    p2 = _add_period(
+        client,
+        cid,
+        src,
+        ret,
+        norm,
+        period_start="2025-04-01",
+        period_end="2026-03-31",
+        fiscal_year="FY2026",
+        published_at="2026-05-15T10:00:00Z",
+        validate=False,
+        calculate_ratios=False,
+        items=[],
+    )
+
+    # Start with NULL financial_period_id valuation and p1-linked valuation
+    v_null = _make_val_run(
+        cid,
+        sid,
+        method_id="pb",
+        val_date=date(2026, 6, 1),
+        published_at=datetime(2026, 5, 15, 10, 0, tzinfo=UTC),
+        val=Decimal("1.5"),
+        h="d" * 64,
+        financial_period_id=None,
+    )
+    v_p1 = _make_val_run(
+        cid,
+        sid,
+        method_id="pe",
+        val_date=date(2025, 6, 1),
+        published_at=datetime(2025, 5, 15, 10, 0, tzinfo=UTC),
+        val=Decimal("12.0"),
+        h="e" * 64,
+        financial_period_id=p1,
+    )
+    db_session.add_all([v_null, v_p1])
+    db_session.commit()
+
+    # 1. Explicit p1 -> matches v_p1, excludes v_null
+    rep_exp_p1 = client.post(
+        f"/api/v1/reports/companies/{cid}/generate",
+        json={"as_of_date": "2026-06-01", "security_id": sid, "financial_period_id": p1},
+    ).json()
+    assert rep_exp_p1["input_snapshot_json"]["valuation_run_ids"] == {"pe": str(v_p1.id)}
+    assert any("NULL financial_period_id" in lim for lim in rep_exp_p1["limitations_json"])
+
+    # 2. Explicit p2 -> mismatches v_p1 and excludes v_null -> missing
+    rep_exp_p2 = client.post(
+        f"/api/v1/reports/companies/{cid}/generate",
+        json={"as_of_date": "2026-06-01", "security_id": sid, "financial_period_id": p2},
+    ).json()
+    assert rep_exp_p2["data_coverage_json"]["valuation"] == "missing"
+    assert "valuation_financial_period_missing" in rep_exp_p2["missing_data_json"]
+    assert "valuation_financial_period_mismatch" in rep_exp_p2["missing_data_json"]
+
+    # 3. Auto-resolved (p2) with only v_p1 and v_null -> mismatch, v_p1 NOT selected
+    rep_auto_miss = client.post(
+        f"/api/v1/reports/companies/{cid}/generate",
+        json={"as_of_date": "2026-06-01", "security_id": sid},
+    ).json()
+    assert rep_auto_miss["financial_period_id"] == p2
+    assert rep_auto_miss["data_coverage_json"]["valuation"] == "missing"
+    assert "valuation_financial_period_mismatch" in rep_auto_miss["missing_data_json"]
+
+    # 4. Add p2-linked valuation (v_p2) -> auto-resolved p2 selects ONLY v_p2
+    v_p2 = _make_val_run(
+        cid,
+        sid,
+        method_id="pe",
+        val_date=date(2026, 6, 1),
+        published_at=datetime(2026, 5, 15, 10, 0, tzinfo=UTC),
+        val=Decimal("15.0"),
+        h="f" * 64,
+        financial_period_id=p2,
+    )
+    db_session.add(v_p2)
+    db_session.commit()
+
+    rep_auto_ok = client.post(
+        f"/api/v1/reports/companies/{cid}/generate",
+        json={"as_of_date": "2026-06-01", "security_id": sid},
+    ).json()
+    assert rep_auto_ok["financial_period_id"] == p2
+    assert rep_auto_ok["data_coverage_json"]["valuation"] == "complete"
+    assert rep_auto_ok["input_snapshot_json"]["valuation_run_ids"] == {"pe": str(v_p2.id)}
+    assert rep_auto_ok["input_snapshot_json"]["valuation_runs"]["pe"]["financial_period_id"] == p2
