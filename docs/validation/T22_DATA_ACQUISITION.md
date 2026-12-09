@@ -58,16 +58,18 @@
 
 ## 4. Dividend Event-Level Evidence (`NSE:INFY`)
 
-| Ex-Date | Record Date (Parsed) | Type | Amount (INR) | Status | Company Filing Evidence (SEC 6-K `exv99w03.htm`) | Exchange Action Evidence (`tejhq/indian-markets` `actions`) |
+| Ex-Date | Record Date (Parsed) | Type | Stored Amount (INR) | Status | Official Company Filing Evidence (SEC 6-K `exv99w03.htm`) | Secondary Exchange-Derived Corroboration (`tejhq/indian-markets` `actions`) |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `2024-05-31` | `2024-05-31` | Final | `20.00` | `verified` | `0001067491-24-000014/exv99w03.htm` (filed `2024-04-18`) | `NSE` `ex_date=2024-05-31`, `record_date=2024-05-31`, `raw_subject`: `Dividend - Rs 20 Per Share` |
-| `2024-10-29` | `2024-10-29` | Interim | `21.00` | `verified` | `0001067491-24-000032/exv99w03.htm` (filed `2024-10-17`) | `NSE` `ex_date=2024-10-29`, `record_date=2024-10-29`, `raw_subject`: `Interim Dividend - Rs 21 Per Share` |
-| `2025-05-30` | `2025-05-30` | Final | `22.00` | `verified` | `0001067491-25-000008/exv99w03.htm` (filed `2025-04-17`) | `NSE` `ex_date=2025-05-30`, `record_date=2025-05-30`, `raw_subject`: `Dividend - Rs 22 Per Share` |
-| `2025-10-27` | `2025-10-27` | Interim | `23.00` | `verified` | `0001067491-25-000034/exv99w03.htm` (filed `2025-10-16`) | `NSE` `ex_date=2025-10-27`, `record_date=2025-10-27`, `raw_subject`: `Interim Dividend - Rs 23 Per Share` |
+| `2024-05-31` | `2024-05-31` | Final | `20.00` | `verified` | `0001067491-24-000014/exv99w03.htm` (filed `2024-04-18`) | `NSE` `ex_date=2024-05-31`, `record_date=2024-05-31`, `cash_amount=28.0` (aggregate), `raw_subject`: `Annual General Meeting/Special Dividend - Rs 8 Per Share /Dividend - Rs 20 Per Share` |
+| `2024-10-29` | `2024-10-29` | Interim | `21.00` | `verified` | `0001067491-24-000032/exv99w03.htm` (filed `2024-10-17`) | `NSE` `ex_date=2024-10-29`, `record_date=2024-10-29`, `cash_amount=21.0`, `raw_subject`: `Interim Dividend - Rs 21 Per Share` |
+| `2025-05-30` | `2025-05-30` | Final | `22.00` | `verified` | `0001067491-25-000008/exv99w03.htm` (filed `2025-04-17`) | `NSE` `ex_date=2025-05-30`, `record_date=2025-05-30`, `cash_amount=22.0`, `raw_subject`: `Dividend - Rs 22 Per Share` |
+| `2025-10-27` | `2025-10-27` | Interim | `23.00` | `verified` | `0001067491-25-000034/exv99w03.htm` (filed `2025-10-16`) | `NSE` `ex_date=2025-10-27`, `record_date=2025-10-27`, `cash_amount=23.0`, `raw_subject`: `Interim Dividend - Rs 23 Per Share` |
 
-- **Dual-source verification:** A dividend is marked `verified` only when **both** (1) the company's SEC 6-K `exv99w03.htm` confirms the amount and explicitly states `record_date`, **and** (2) the exchange corporate-action feed (`tejhq/indian-markets` `config="actions"`, persisted as `RawPayload` + `NormalizedRecord` `corporate_action_exchange_feed`) confirms `exchange="NSE"`, `type="dividend"`, matching `ex_date`, matching `record_date`, and matching `raw_subject` amount. Neither date is inferred from the other.
+- **Source Classification:** SEC EDGAR Form 6-K `exv99w03.htm` filings are **official company filing evidence** furnished to stock exchanges. `tejhq/indian-markets` (`config="actions"`) is a **third-party secondary aggregation** derived from NSE corporate-action circulars (NOT a direct official NSE/BSE API response).
+- **Dual-Source Component Verification:** A dividend is marked `verified` only when (1) the company's `exv99w03.htm` confirms the amount and explicitly states `record_date`, and (2) the secondary `actions` feed confirms `exchange="NSE"`, `type="dividend"`, matching `ex_date`, matching `record_date`, and component-consistent amounts (`cash_amount == component` for single-component rows, or `cash_amount == sum(components)` with an unambiguous non-special component match for `2024-05-31`: `8 + 20 = 28.0`).
+- **Actions-Feed Provenance:** Every paginated HTTP response from `datasets-server.huggingface.co/filter` (`config="actions"`, `where="\"symbol\"='INFY'"`) is preserved verbatim as a `RawPayload` + `SourceRetrieval` + `NormalizedRecord` (`record_domain="corporate_action_exchange_feed_page"`), idempotently even if `CorporateAction` rows already exist.
 - *Limitations:*
-  - Direct live `nseindia.com` requests timed out and `api.bseindia.com` returned `HTTP 403` in this environment; exchange corporate-action evidence comes from the MIT-licensed `tejhq/indian-markets` `actions` feed derived from official NSE corporate-action circulars.
+  - Direct live `nseindia.com` requests timed out and `api.bseindia.com` returned `HTTP 403` in this environment; direct official exchange corporate-action responses could not be retrieved.
   - `corporate_actions` enforces unique `(security_id, ex_date, action_type)`. Infosys's FY24 Special Dividend (`₹8.00` on `2024-05-31`) cannot be stored as a separate `DIVIDEND` row on `2024-05-31` and is documented in `notes` without silently combining amounts.
 
 ---

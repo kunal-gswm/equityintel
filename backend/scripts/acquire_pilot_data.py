@@ -42,7 +42,7 @@ from app.financials.schemas import (
 from app.market_data import service as md_service
 from app.market_data.schemas import MarketDataIngestRequest
 from app.provenance import service as prov_service
-from app.provenance.models import DataSource
+from app.provenance.models import DataSource, NormalizedRecord
 from app.provenance.schemas import (
     DataSourceCreate,
     NormalizedRecordCreate,
@@ -67,46 +67,55 @@ IREDA_AUDITED_PDF_URL = (
 INFY_DIVIDEND_EVENTS: tuple[dict[str, Any], ...] = (
     {
         "ex_date": date(2024, 5, 31),
+        "dividend_kind": "final",
         "cash_amount": Decimal("20.00"),
         "filename": "infy_div_2024_05_31.htm",
         "url": ("https://www.sec.gov/Archives/edgar/data/1067491/000106749124000014/exv99w03.htm"),
         "published_at": datetime(2024, 4, 18, 12, 0, tzinfo=UTC),
         "expected_pattern": r"final\s+dividend\s+of\s+[^0-9]{0,5}20",
         "notes": (
-            "FY24 Final Dividend INR 20.00/share (SEC 6-K 0001067491-24-000014 exv99w03.htm). "
-            "Special Dividend INR 8.00/share also had record/ex_date 2024-05-31 but cannot be "
-            "stored separately under unique (security_id, ex_date, action_type)."
+            "FY24 Final Dividend INR 20.00/share (SEC 6-K 0001067491-24-000014 exv99w03.htm; "
+            "secondary corroboration: tejhq/indian-markets actions aggregate Rs 28 = Special 8 + "
+            "Final 20). Special Dividend INR 8.00/share also had record/ex_date 2024-05-31."
         ),
     },
     {
         "ex_date": date(2024, 10, 29),
+        "dividend_kind": "interim",
         "cash_amount": Decimal("21.00"),
         "filename": "infy_div_2024_10_29.htm",
         "url": ("https://www.sec.gov/Archives/edgar/data/1067491/000106749124000032/exv99w03.htm"),
         "published_at": datetime(2024, 10, 17, 12, 0, tzinfo=UTC),
         "expected_pattern": r"interim\s+dividend\s+of\s+[^0-9]{0,5}21",
         "notes": (
-            "FY25 Interim Dividend INR 21.00/share (SEC 6-K 0001067491-24-000032 exv99w03.htm)."
+            "FY25 Interim Dividend INR 21.00/share (SEC 6-K 0001067491-24-000032 exv99w03.htm; "
+            "secondary corroboration: tejhq/indian-markets actions)."
         ),
     },
     {
         "ex_date": date(2025, 5, 30),
+        "dividend_kind": "final",
         "cash_amount": Decimal("22.00"),
         "filename": "infy_div_2025_05_30.htm",
         "url": ("https://www.sec.gov/Archives/edgar/data/1067491/000106749125000008/exv99w03.htm"),
         "published_at": datetime(2025, 4, 17, 12, 0, tzinfo=UTC),
         "expected_pattern": r"final\s+dividend\s+of\s+[^0-9]{0,5}22",
-        "notes": "FY25 Final Dividend INR 22.00/share (SEC 6-K 0001067491-25-000008 exv99w03.htm).",
+        "notes": (
+            "FY25 Final Dividend INR 22.00/share (SEC 6-K 0001067491-25-000008 exv99w03.htm; "
+            "secondary corroboration: tejhq/indian-markets actions)."
+        ),
     },
     {
         "ex_date": date(2025, 10, 27),
+        "dividend_kind": "interim",
         "cash_amount": Decimal("23.00"),
         "filename": "infy_div_2025_10_27.htm",
         "url": ("https://www.sec.gov/Archives/edgar/data/1067491/000106749125000034/exv99w03.htm"),
         "published_at": datetime(2025, 10, 16, 12, 0, tzinfo=UTC),
         "expected_pattern": r"interim\s+dividend\s+of\s+[^0-9]{0,5}23",
         "notes": (
-            "FY26 Interim Dividend INR 23.00/share (SEC 6-K 0001067491-25-000034 exv99w03.htm)."
+            "FY26 Interim Dividend INR 23.00/share (SEC 6-K 0001067491-25-000034 exv99w03.htm; "
+            "secondary corroboration: tejhq/indian-markets actions)."
         ),
     },
 )
@@ -271,22 +280,73 @@ def ensure_raw_files(raw_dir: Path = RAW_DIR) -> dict[str, Path]:
             p.write_bytes(resp.content)
         paths[key] = p
 
+    actions_pages = raw_dir / "tejhq_actions_INFY_pages.json"
     actions_path = raw_dir / "tejhq_actions_INFY.json"
-    if not actions_path.exists():
-        resp = _get_with_retry(
-            "https://datasets-server.huggingface.co/filter",
-            params={
-                "dataset": "tejhq/indian-markets",
-                "config": "actions",
-                "split": "train",
-                "where": "\"symbol\"='INFY'",
-                "offset": 0,
-                "length": 100,
-            },
-            timeout=30,
-        )
-        actions_path.write_bytes(resp.content)
+    if not actions_path.exists() or not actions_pages.exists():
+        all_action_rows: list[dict[str, Any]] = []
+        action_page_records: list[dict[str, Any]] = []
+        offset = 0
+        length = 100
+        where_clause = "\"symbol\"='INFY'"
+        num_rows_total: int | None = None
+        while True:
+            resp = _get_with_retry(
+                "https://datasets-server.huggingface.co/filter",
+                params={
+                    "dataset": "tejhq/indian-markets",
+                    "config": "actions",
+                    "split": "train",
+                    "where": where_clause,
+                    "offset": offset,
+                    "length": length,
+                },
+                timeout=30,
+            )
+            raw_bytes = resp.content
+            data = resp.json()
+            rows = [x["row"] for x in data.get("rows", [])]
+            if num_rows_total is None:
+                num_rows_total = int(data.get("num_rows_total", 0))
+                if num_rows_total <= 0:
+                    raise ValueError("Empty actions dataset returned for INFY.")
+            if not rows:
+                raise ValueError(
+                    f"Incomplete actions pagination for INFY: got 0 rows at offset={offset} "
+                    f"out of {num_rows_total}."
+                )
+            page_fn = f"tejhq_actions_INFY_page_{offset}.json"
+            (raw_dir / page_fn).write_bytes(raw_bytes)
+            action_page_records.append(
+                {
+                    "page_file": page_fn,
+                    "dataset": "tejhq/indian-markets",
+                    "config": "actions",
+                    "split": "train",
+                    "where": where_clause,
+                    "offset": offset,
+                    "length": length,
+                    "returned_rows": len(rows),
+                    "num_rows_total": num_rows_total,
+                    "http_status": resp.status_code,
+                    "source_url": str(resp.url),
+                    "retrieved_at": datetime.now(UTC).isoformat(),
+                    "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+                }
+            )
+            all_action_rows.extend(rows)
+            offset += len(rows)
+            if offset >= num_rows_total:
+                break
+            time.sleep(0.2)
+        if len(all_action_rows) != num_rows_total:
+            raise ValueError(
+                f"Actions row count mismatch for INFY: expected {num_rows_total}, "
+                f"got {len(all_action_rows)}."
+            )
+        actions_pages.write_text(json.dumps(action_page_records, indent=2), encoding="utf-8")
+        actions_path.write_text(json.dumps(all_action_rows, indent=2), encoding="utf-8")
     paths["actions_INFY"] = actions_path
+    paths["actions_INFY_pages"] = actions_pages
 
     return paths
 
@@ -749,12 +809,20 @@ def parse_dividend_record_date(raw_html: str) -> date | None:
     return datetime.strptime(m.group(1), "%B %d, %Y").date()
 
 
+def parse_subject_dividend_components(raw_subject: str) -> list[tuple[str, Decimal]]:
+    """Parse individual dividend components (label, amount) from NSE raw_subject."""
+    matches = re.findall(
+        r"((?:Special|Interim|Final)?\s*Dividend)\s*-\s*Rs\.?\s*(\d+(?:\.\d+)?)\s*Per\s*Share",
+        raw_subject,
+        re.IGNORECASE,
+    )
+    return [(lbl.strip().lower(), Decimal(amt)) for lbl, amt in matches]
+
+
 def parse_exchange_dividend_evidence(
-    raw_actions_json: str, *, expected_symbol: str = "INFY"
+    rows: list[dict[str, Any]], *, expected_symbol: str = "INFY"
 ) -> dict[date, dict[str, Any]]:
-    """Extract NSE corporate-action dividend records from TejHQ actions API JSON."""
-    payload = json.loads(raw_actions_json)
-    rows = [x.get("row", {}) for x in payload.get("rows", [])]
+    """Extract NSE corporate-action dividend records from validated TejHQ actions rows."""
     by_ex_date: dict[date, dict[str, Any]] = {}
     for row in rows:
         if (
@@ -765,6 +833,7 @@ def parse_exchange_dividend_evidence(
         ):
             ex_d = date.fromisoformat(str(row["ex_date"]))
             rec_d = date.fromisoformat(str(row["record_date"])) if row.get("record_date") else None
+            raw_subj = str(row.get("raw_subject") or "")
             by_ex_date[ex_d] = {
                 "ex_date": ex_d,
                 "record_date": rec_d,
@@ -772,9 +841,52 @@ def parse_exchange_dividend_evidence(
                 "cash_amount": Decimal(str(row["cash_amount"]))
                 if row.get("cash_amount") is not None
                 else None,
-                "raw_subject": str(row.get("raw_subject") or ""),
+                "raw_subject": raw_subj,
+                "components": parse_subject_dividend_components(raw_subj),
             }
     return by_ex_date
+
+
+def verify_exchange_dividend_evidence(
+    exchange_evidence: dict[str, Any] | None,
+    *,
+    ex_date: date,
+    parsed_record_date: date | None,
+    cash_amount: Decimal,
+    dividend_kind: str,
+) -> bool:
+    """Verify structured cash_amount and parsed raw_subject components without regex override."""
+    if exchange_evidence is None or parsed_record_date is None:
+        return False
+    if (
+        exchange_evidence.get("type") != "dividend"
+        or exchange_evidence.get("ex_date") != ex_date
+        or exchange_evidence.get("record_date") != parsed_record_date
+    ):
+        return False
+
+    structured_amt = exchange_evidence.get("cash_amount")
+    if not isinstance(structured_amt, Decimal) or structured_amt <= 0:
+        return False
+
+    components: list[tuple[str, Decimal]] = exchange_evidence.get("components") or []
+    if not components:
+        return False
+
+    if len(components) == 1:
+        _, comp_amt = components[0]
+        return comp_amt == structured_amt and structured_amt == cash_amount
+
+    # Multiple components (e.g. Special Rs 8 + Final/Ordinary Rs 20 => aggregate Rs 28):
+    # structured cash_amount must equal the exact sum of components, and the non-special
+    # component (or matching dividend_kind) must unambiguously equal cash_amount.
+    if sum(amt for _, amt in components) != structured_amt:
+        return False
+    if dividend_kind == "special":
+        matching = [amt for lbl, amt in components if "special" in lbl and amt == cash_amount]
+    else:
+        matching = [amt for lbl, amt in components if "special" not in lbl and amt == cash_amount]
+    return len(matching) == 1
 
 
 def _register_dividend_if_absent(
@@ -783,6 +895,7 @@ def _register_dividend_if_absent(
     security_id: UUID,
     data_source_id: UUID,
     ex_date: date,
+    dividend_kind: str,
     cash_amount: Decimal,
     source_reference: str,
     published_at: datetime,
@@ -804,20 +917,13 @@ def _register_dividend_if_absent(
     plain = _strip_html(raw_html)
     amount_ok = bool(re.search(expected_pattern, plain, re.IGNORECASE))
     parsed_record_date = parse_dividend_record_date(raw_html)
-
-    exchange_ok = False
-    if exchange_evidence is not None:
-        subj = exchange_evidence.get("raw_subject", "")
-        amt_str = (
-            str(int(cash_amount)) if cash_amount == cash_amount.to_integral() else str(cash_amount)
-        )
-        exchange_ok = (
-            exchange_evidence.get("type") == "dividend"
-            and exchange_evidence.get("ex_date") == ex_date
-            and exchange_evidence.get("record_date") is not None
-            and exchange_evidence.get("record_date") == parsed_record_date
-            and bool(re.search(rf"\bRs\.?\s*{re.escape(amt_str)}(?:\.00)?\b", subj, re.IGNORECASE))
-        )
+    exchange_ok = verify_exchange_dividend_evidence(
+        exchange_evidence,
+        ex_date=ex_date,
+        parsed_record_date=parsed_record_date,
+        cash_amount=cash_amount,
+        dividend_kind=dividend_kind,
+    )
 
     is_verified = amount_ok and parsed_record_date is not None and exchange_ok
     ca_service.register_corporate_action(
@@ -846,6 +952,7 @@ def validate_and_reconstruct_market_pages(
     raw_dir: Path,
     expected_symbol: str,
     expected_where: str,
+    expected_config: str = "nse",
 ) -> list[dict[str, Any]]:
     """Validate complete pagination sequence, metadata, and SHA-256 checksums."""
     if not isinstance(pages_meta, list) or not pages_meta:
@@ -861,7 +968,7 @@ def validate_and_reconstruct_market_pages(
             raise ValueError(f"Malformed page manifest entry at index {idx}.")
         if (
             page.get("dataset") != "tejhq/indian-markets"
-            or page.get("config") != "nse"
+            or page.get("config") != expected_config
             or page.get("split") != "train"
             or page.get("where") != expected_where
         ):
@@ -1106,21 +1213,41 @@ def run_pilot_ingestion(db: Session, raw_dir: Path = RAW_DIR) -> dict[str, Any]:
         data_source_id=tej_source.id,
     )
 
-    actions_raw_text = paths["actions_INFY"].read_text(encoding="utf-8")
-    exchange_dividends = parse_exchange_dividend_evidence(actions_raw_text, expected_symbol="INFY")
-    existing_ca = db.scalars(
-        select(CorporateAction).where(CorporateAction.security_id == infy_sec.id)
-    ).first()
-    if existing_ca is None:
+    actions_pages_meta = json.loads(paths["actions_INFY_pages"].read_text(encoding="utf-8"))
+    action_rows = validate_and_reconstruct_market_pages(
+        actions_pages_meta,
+        raw_dir=paths["actions_INFY"].parent,
+        expected_symbol="INFY",
+        expected_where="\"symbol\"='INFY'",
+        expected_config="actions",
+    )
+    exchange_dividends = parse_exchange_dividend_evidence(action_rows, expected_symbol="INFY")
+
+    # Persist actions-feed page provenance idempotently even if CorporateAction rows exist
+    existing_action_shas = {
+        (nr.normalized_data_json or {}).get("sha256")
+        for nr in db.scalars(
+            select(NormalizedRecord).where(
+                NormalizedRecord.record_domain == "corporate_action_exchange_feed_page"
+            )
+        ).all()
+    }
+    for page in actions_pages_meta:
+        if page["sha256"] in existing_action_shas:
+            continue
+        page_text = (paths["actions_INFY"].parent / str(page["page_file"])).read_text(
+            encoding="utf-8"
+        )
         ex_ret = prov_service.record_retrieval(
             db,
             SourceRetrievalCreate(
                 data_source_id=tej_source.id,
                 retrieval_status="succeeded",
-                source_url=f"{TEJHQ_DATASET_URL}#config=actions&split=train&symbol=INFY",
+                source_url=str(page["source_url"]),
+                retrieved_at=datetime.fromisoformat(str(page["retrieved_at"])),
                 raw_payload=RawPayloadCreate(
                     content_type="application/json",
-                    raw_content=actions_raw_text,
+                    raw_content=page_text,
                 ),
             ),
         )
@@ -1130,16 +1257,10 @@ def run_pilot_ingestion(db: Session, raw_dir: Path = RAW_DIR) -> dict[str, Any]:
                 data_source_id=tej_source.id,
                 retrieval_id=ex_ret.id,
                 raw_payload_id=ex_ret.raw_payload_id,
-                record_domain="corporate_action_exchange_feed",
-                transformation_id="tejhq_hf_actions.v1",
+                record_domain="corporate_action_exchange_feed_page",
+                transformation_id="tejhq_hf_actions_page.v1",
                 normalization_status="normalized",
-                normalized_data_json={
-                    "dataset": "tejhq/indian-markets",
-                    "config": "actions",
-                    "split": "train",
-                    "symbol": "INFY",
-                    "dividend_dates": sorted(d.isoformat() for d in exchange_dividends),
-                },
+                normalized_data_json=page,
             ),
         )
 
@@ -1151,6 +1272,7 @@ def run_pilot_ingestion(db: Session, raw_dir: Path = RAW_DIR) -> dict[str, Any]:
             security_id=infy_sec.id,
             data_source_id=sec_edgar_source.id,
             ex_date=ev["ex_date"],
+            dividend_kind=ev["dividend_kind"],
             cash_amount=ev["cash_amount"],
             source_reference=ev["url"],
             published_at=ev["published_at"],

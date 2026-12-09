@@ -24,9 +24,11 @@ from scripts.acquire_pilot_data import (
     parse_infy_indas_html,
     parse_ireda_pib_fy24,
     parse_ireda_pib_fy25,
+    parse_subject_dividend_components,
     run_pilot_ingestion,
     validate_and_reconstruct_market_pages,
     validate_market_dataset_rows,
+    verify_exchange_dividend_evidence,
 )
 
 
@@ -167,60 +169,71 @@ def _create_raw_fixtures(raw_dir: Path) -> None:
     for ev in INFY_DIVIDEND_EVENTS:
         (raw_dir / ev["filename"]).write_text(div_texts[ev["filename"]], encoding="utf-8")
 
-    # Synthetic exchange corporate-action feed fixture matching TejHQ actions schema
-    synthetic_actions = {
-        "rows": [
-            {
-                "row": {
-                    "exchange": "NSE",
-                    "symbol": "INFY",
-                    "type": "dividend",
-                    "ex_date": "2024-05-31",
-                    "record_date": "2024-05-31",
-                    "cash_amount": 28.0,
-                    "raw_subject": (
-                        "AGM/Special Dividend - Rs 8 Per Share /Dividend - Rs 20 Per Share"
-                    ),
+    action_rows = [
+        {
+            "exchange": "NSE",
+            "symbol": "INFY",
+            "type": "dividend",
+            "ex_date": "2024-05-31",
+            "record_date": "2024-05-31",
+            "cash_amount": 28.0,
+            "raw_subject": ("AGM/Special Dividend - Rs 8 Per Share /Dividend - Rs 20 Per Share"),
+        },
+        {
+            "exchange": "NSE",
+            "symbol": "INFY",
+            "type": "dividend",
+            "ex_date": "2024-10-29",
+            "record_date": "2024-10-29",
+            "cash_amount": 21.0,
+            "raw_subject": "Interim Dividend - Rs 21 Per Share",
+        },
+        {
+            "exchange": "NSE",
+            "symbol": "INFY",
+            "type": "dividend",
+            "ex_date": "2025-05-30",
+            "record_date": "2025-05-30",
+            "cash_amount": 22.0,
+            "raw_subject": "Dividend - Rs 22 Per Share",
+        },
+        {
+            "exchange": "NSE",
+            "symbol": "INFY",
+            "type": "dividend",
+            "ex_date": "2025-10-27",
+            "record_date": "2025-10-27",
+            "cash_amount": 23.0,
+            "raw_subject": "Interim Dividend - Rs 23 Per Share",
+        },
+    ]
+    action_page_body = json.dumps(
+        {"rows": [{"row": r} for r in action_rows], "num_rows_total": len(action_rows)}
+    ).encode("utf-8")
+    (raw_dir / "tejhq_actions_INFY_page_0.json").write_bytes(action_page_body)
+    (raw_dir / "tejhq_actions_INFY_pages.json").write_text(
+        json.dumps(
+            [
+                {
+                    "page_file": "tejhq_actions_INFY_page_0.json",
+                    "dataset": "tejhq/indian-markets",
+                    "config": "actions",
+                    "split": "train",
+                    "where": "\"symbol\"='INFY'",
+                    "offset": 0,
+                    "length": 100,
+                    "returned_rows": len(action_rows),
+                    "num_rows_total": len(action_rows),
+                    "http_status": 200,
+                    "source_url": "https://datasets-server.huggingface.co/filter?config=actions&offset=0",
+                    "retrieved_at": "2026-12-09T09:00:00+00:00",
+                    "sha256": hashlib.sha256(action_page_body).hexdigest(),
                 }
-            },
-            {
-                "row": {
-                    "exchange": "NSE",
-                    "symbol": "INFY",
-                    "type": "dividend",
-                    "ex_date": "2024-10-29",
-                    "record_date": "2024-10-29",
-                    "cash_amount": 21.0,
-                    "raw_subject": "Interim Dividend - Rs 21 Per Share",
-                }
-            },
-            {
-                "row": {
-                    "exchange": "NSE",
-                    "symbol": "INFY",
-                    "type": "dividend",
-                    "ex_date": "2025-05-30",
-                    "record_date": "2025-05-30",
-                    "cash_amount": 22.0,
-                    "raw_subject": "Dividend - Rs 22 Per Share",
-                }
-            },
-            {
-                "row": {
-                    "exchange": "NSE",
-                    "symbol": "INFY",
-                    "type": "dividend",
-                    "ex_date": "2025-10-27",
-                    "record_date": "2025-10-27",
-                    "cash_amount": 23.0,
-                    "raw_subject": "Interim Dividend - Rs 23 Per Share",
-                }
-            },
-        ]
-    }
-    (raw_dir / "tejhq_actions_INFY.json").write_text(
-        json.dumps(synthetic_actions), encoding="utf-8"
+            ]
+        ),
+        encoding="utf-8",
     )
+    (raw_dir / "tejhq_actions_INFY.json").write_text(json.dumps(action_rows), encoding="utf-8")
 
     (raw_dir / "ireda_pib_fy25.html").write_text(
         "<html><body>Key Financial Highlights (Standalone) - FY2024-25 vs FY2023-24: "
@@ -502,15 +515,23 @@ def test_exchange_dividend_evidence_mismatches_stay_unverified(
 ) -> None:
     raw_dir = tmp_path / "pilot_bad_exchange_div"
     _create_raw_fixtures(raw_dir)
-    actions_path = raw_dir / "tejhq_actions_INFY.json"
-    data = json.loads(actions_path.read_text(encoding="utf-8"))
+    page_path = raw_dir / "tejhq_actions_INFY_page_0.json"
+    pages_meta_path = raw_dir / "tejhq_actions_INFY_pages.json"
+    body = json.loads(page_path.read_text(encoding="utf-8"))
     # Mutate 2024-10-29 to wrong type, 2025-05-30 to wrong record_date, drop 2025-10-27
-    data["rows"][1]["row"]["type"] = "bonus"
-    data["rows"][2]["row"]["record_date"] = "2025-05-29"
-    data["rows"] = data["rows"][:3]
-    actions_path.write_text(json.dumps(data), encoding="utf-8")
+    body["rows"][1]["row"]["type"] = "bonus"
+    body["rows"][2]["row"]["record_date"] = "2025-05-29"
+    body["rows"] = body["rows"][:3]
+    body["num_rows_total"] = 3
+    new_bytes = json.dumps(body).encode("utf-8")
+    page_path.write_bytes(new_bytes)
+    meta = json.loads(pages_meta_path.read_text(encoding="utf-8"))
+    meta[0]["returned_rows"] = 3
+    meta[0]["num_rows_total"] = 3
+    meta[0]["sha256"] = hashlib.sha256(new_bytes).hexdigest()
+    pages_meta_path.write_text(json.dumps(meta), encoding="utf-8")
 
-    parsed_ex = parse_exchange_dividend_evidence(actions_path.read_text(encoding="utf-8"))
+    parsed_ex = parse_exchange_dividend_evidence([x["row"] for x in body["rows"]])
     assert date(2024, 5, 31) in parsed_ex
     assert date(2024, 10, 29) not in parsed_ex
 
@@ -522,3 +543,120 @@ def test_exchange_dividend_evidence_mismatches_stay_unverified(
     assert divs[date(2024, 10, 29)] == "unverified"
     assert divs[date(2025, 5, 30)] == "unverified"
     assert divs[date(2025, 10, 27)] == "unverified"
+
+
+def test_component_amount_verification_rejects_contradictory_or_ambiguous_evidence() -> None:
+    ex_d = date(2024, 5, 31)
+    # 1. Aggregate 28 == 8 + 20, final component == 20 -> verified
+    multi = {
+        "ex_date": ex_d,
+        "record_date": ex_d,
+        "type": "dividend",
+        "cash_amount": Decimal("28.00"),
+        "components": parse_subject_dividend_components(
+            "AGM/Special Dividend - Rs 8 Per Share /Dividend - Rs 20 Per Share"
+        ),
+    }
+    assert (
+        verify_exchange_dividend_evidence(
+            multi,
+            ex_date=ex_d,
+            parsed_record_date=ex_d,
+            cash_amount=Decimal("20.00"),
+            dividend_kind="final",
+        )
+        is True
+    )
+    # 2. Aggregate mismatch (35 != 8 + 20) -> rejected
+    assert (
+        verify_exchange_dividend_evidence(
+            {**multi, "cash_amount": Decimal("35.00")},
+            ex_date=ex_d,
+            parsed_record_date=ex_d,
+            cash_amount=Decimal("20.00"),
+            dividend_kind="final",
+        )
+        is False
+    )
+    # 3. Contradictory structured cash_amount vs single-component raw_subject -> rejected
+    contradictory = {
+        "ex_date": date(2024, 10, 29),
+        "record_date": date(2024, 10, 29),
+        "type": "dividend",
+        "cash_amount": Decimal("99.00"),
+        "components": parse_subject_dividend_components("Interim Dividend - Rs 21 Per Share"),
+    }
+    assert (
+        verify_exchange_dividend_evidence(
+            contradictory,
+            ex_date=date(2024, 10, 29),
+            parsed_record_date=date(2024, 10, 29),
+            cash_amount=Decimal("21.00"),
+            dividend_kind="interim",
+        )
+        is False
+    )
+    # 4. Missing cash_amount or unparseable raw_subject -> rejected
+    assert (
+        verify_exchange_dividend_evidence(
+            {**contradictory, "cash_amount": None},
+            ex_date=date(2024, 10, 29),
+            parsed_record_date=date(2024, 10, 29),
+            cash_amount=Decimal("21.00"),
+            dividend_kind="interim",
+        )
+        is False
+    )
+    assert (
+        verify_exchange_dividend_evidence(
+            {**contradictory, "cash_amount": Decimal("21.00"), "components": []},
+            ex_date=date(2024, 10, 29),
+            parsed_record_date=date(2024, 10, 29),
+            cash_amount=Decimal("21.00"),
+            dividend_kind="interim",
+        )
+        is False
+    )
+
+
+def test_actions_feed_provenance_recorded_even_when_corporate_actions_exist(
+    pilot_db: Session, tmp_path: Path
+) -> None:
+    raw_dir = tmp_path / "pilot_existing_ca"
+    _create_raw_fixtures(raw_dir)
+    run_pilot_ingestion(pilot_db, raw_dir=raw_dir)
+
+    # Remove corporate_action_exchange_feed_page record while keeping CorporateAction rows
+    existing_feed_recs = list(
+        pilot_db.scalars(
+            select(NormalizedRecord).where(
+                NormalizedRecord.record_domain == "corporate_action_exchange_feed_page"
+            )
+        ).all()
+    )
+    assert len(existing_feed_recs) == 1
+    pilot_db.delete(existing_feed_recs[0])
+    pilot_db.commit()
+
+    # Rerun: must restore missing actions-feed provenance even though CorporateAction rows exist
+    res = run_pilot_ingestion(pilot_db, raw_dir=raw_dir)
+    assert res["infy"]["dividends_added"] == 0
+    restored = list(
+        pilot_db.scalars(
+            select(NormalizedRecord).where(
+                NormalizedRecord.record_domain == "corporate_action_exchange_feed_page"
+            )
+        ).all()
+    )
+    assert len(restored) == 1
+
+    # Second rerun must be idempotent (still 1 record, no duplicate retrieval)
+    run_pilot_ingestion(pilot_db, raw_dir=raw_dir)
+    after = list(
+        pilot_db.scalars(
+            select(NormalizedRecord).where(
+                NormalizedRecord.record_domain == "corporate_action_exchange_feed_page"
+            )
+        ).all()
+    )
+    assert len(after) == 1
