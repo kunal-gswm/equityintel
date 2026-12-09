@@ -19,5 +19,6 @@ The authoritative task list and acceptance criteria live in [`EQUITYINTEL_Projec
 | Valuation and risk | T16 | Risk analysis and persistent risk register (`risk_register.v1`) | Verified |
 | Investor frameworks | T17 | Principles-based framework checklists (`frameworks.v1`) | Verified |
 | Research report | T18 | Structured non-AI research report (`research_report.v1`) | Verified |
-| Research report | T19–T20 | PDF export, connected dashboard | Not started |
+| Research report | T19 | Deterministic PDF export (`GET /api/v1/reports/{report_id}/pdf`) | Verified |
+| Research report | T20 | Connected research dashboard | Not started |
 | Hardening | T21–T24 | Reproducibility, pilot validation, operational hardening, final docs | Not started |

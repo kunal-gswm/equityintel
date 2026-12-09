@@ -1,13 +1,16 @@
-"""FastAPI router for T18 structured non-AI research reports."""
+"""FastAPI router for T18 structured non-AI research reports and T19 PDF export."""
 
+import re
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.responses import Response
 from sqlalchemy.orm import Session
 
 from app.db import get_db
 from app.reports import service
+from app.reports.pdf import render_research_report_pdf
 from app.reports.schemas import (
     ResearchReportDetailRead,
     ResearchReportGenerateRequest,
@@ -78,3 +81,39 @@ def get_report_by_id(
         return ResearchReportDetailRead.model_validate(run)
     except NotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+
+@router.get("/{report_id}/pdf", response_class=Response)
+def export_report_pdf(
+    report_id: UUID,
+    db: DbSession,
+) -> Response:
+    """Export an existing persisted T18 research report as a deterministic PDF."""
+    try:
+        run = service.get_research_report_by_id(db, report_id)
+    except NotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+    try:
+        pdf_bytes = render_research_report_pdf(run)
+    except Exception as exc:  # pragma: no cover - defensive 500 handler
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to render PDF for report {report_id}: {exc}",
+        ) from exc
+
+    cover_sc = next(
+        (s.structured_content_json for s in run.sections if s.section_key == "cover"),
+        {},
+    )
+    sec_info = cover_sc.get("security") or {}
+    raw_label = str(
+        sec_info.get("symbol") or cover_sc.get("company_name") or str(run.company_id)[:8]
+    )
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "_", raw_label).strip("_") or "report"
+    filename = f"{slug}_{run.as_of_date.isoformat()}_{str(run.id)[:8]}.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
