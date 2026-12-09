@@ -2,13 +2,25 @@
 
 import csv
 import io
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
+from urllib.parse import urljoin
 
 import httpx
 
-from app.security import redact_secrets, validate_http_url
+from app.security import redact_secrets, validate_public_destination
+
+ALLOWED_NSE_HOSTS: frozenset[str] = frozenset(
+    {
+        "www.nseindia.com",
+        "nseindia.com",
+        "archives.nseindia.com",
+        "nsearchives.nseindia.com",
+    }
+)
+MAX_PROVIDER_REDIRECTS = 3
 
 
 class ProviderFetchError(Exception):
@@ -73,21 +85,74 @@ def _pick(row: dict[str, str], *candidates: str) -> str:
 class NseBhavcopyAdapter:
     """Adapter for NSE official EOD Bhavcopy CSV (classic and UDiFF headers)."""
 
+    def __init__(
+        self,
+        *,
+        allowed_hosts: frozenset[str] = ALLOWED_NSE_HOSTS,
+        max_redirects: int = MAX_PROVIDER_REDIRECTS,
+        client: httpx.Client | None = None,
+    ) -> None:
+        self.allowed_hosts = allowed_hosts
+        self.max_redirects = max_redirects
+        self._client = client
+
     def fetch_csv(self, url: str, timeout_seconds: float = 15.0) -> str:
-        """Fetch raw CSV text from an NSE endpoint."""
+        """Fetch raw CSV text from an NSE endpoint with controlled redirect validation."""
         try:
-            validated_url = validate_http_url(url)
+            current_url = validate_public_destination(
+                url,
+                require_https=False,
+                allowed_hosts=self.allowed_hosts,
+            )
         except ValueError as exc:
             raise ProviderFetchError(str(exc)) from exc
+
         headers = {
             "User-Agent": "EQUITYINTEL-Research/1.0",
             "Accept": "text/csv,application/csv,text/plain,*/*",
         }
+        visited_urls: set[str] = set()
+
         try:
-            with httpx.Client(timeout=timeout_seconds, follow_redirects=True) as client:
-                response = client.get(validated_url, headers=headers)
-                response.raise_for_status()
-                return response.text
+            cm = (
+                nullcontext(self._client)
+                if self._client is not None
+                else httpx.Client(timeout=timeout_seconds, follow_redirects=False)
+            )
+            with cm as client:
+                for hop in range(self.max_redirects + 1):
+                    visited_urls.add(current_url)
+                    response = client.get(current_url, headers=headers)
+                    if response.is_redirect:
+                        if hop >= self.max_redirects:
+                            raise ProviderFetchError(
+                                f"Maximum provider redirects ({self.max_redirects}) exceeded."
+                            )
+                        location = response.headers.get("location")
+                        if not location or not location.strip():
+                            raise ProviderFetchError(
+                                "Provider redirect response missing Location header."
+                            )
+                        candidate_url = urljoin(current_url, location.strip())
+                        try:
+                            validated_target = validate_public_destination(
+                                candidate_url,
+                                require_https=True,
+                                allowed_hosts=self.allowed_hosts,
+                            )
+                        except ValueError as exc:
+                            raise ProviderFetchError(str(exc)) from exc
+                        if validated_target in visited_urls:
+                            raise ProviderFetchError("Provider redirect loop detected.")
+                        current_url = validated_target
+                        continue
+                    response.raise_for_status()
+                    return response.text
+                raise ProviderFetchError(
+                    f"Maximum provider redirects ({self.max_redirects}) exceeded."
+                )
+        except ProviderFetchError:
+            raise
         except httpx.HTTPError as exc:
             raise ProviderFetchError(
                 f"NSE provider request failed: {redact_secrets(str(exc))}"

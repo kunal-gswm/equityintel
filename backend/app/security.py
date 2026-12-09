@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import re
+import socket
 from pathlib import PurePosixPath, PureWindowsPath
 from urllib.parse import urlparse
 
@@ -50,8 +52,57 @@ def sanitize_download_filename(raw: str, fallback: str = "report.pdf") -> str:
 
 
 def validate_http_url(url: str) -> str:
-    """Validate that a remote provider URL uses http(s) and has a non-empty host."""
+    """Validate that a remote provider URL uses http(s), has a host, and has no credentials."""
     parsed = urlparse(url.strip())
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise ValueError("Provider URL must use http or https with a valid host.")
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        raise ValueError(
+            "Provider URL must use http or https with a valid host and no credentials."
+        )
     return url.strip()
+
+
+def validate_public_destination(
+    url: str,
+    *,
+    require_https: bool = False,
+    allowed_hosts: frozenset[str] | None = None,
+) -> str:
+    """Validate URL scheme, allowlist membership, and that resolved IPs are public."""
+    cleaned = validate_http_url(url)
+    parsed = urlparse(cleaned)
+    if require_https and parsed.scheme != "https":
+        raise ValueError("Redirect target must use https.")
+
+    hostname = (parsed.hostname or "").lower()
+    if allowed_hosts is not None and hostname not in allowed_hosts:
+        raise ValueError(f"Destination host '{hostname}' is not in the permitted host allowlist.")
+
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        addr_infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"Failed to resolve destination host '{hostname}'.") from exc
+
+    if not addr_infos:
+        raise ValueError(f"No addresses resolved for destination host '{hostname}'.")
+
+    for info in addr_infos:
+        raw_ip = str(info[4][0]).split("%", 1)[0]
+        ip_obj = ipaddress.ip_address(raw_ip)
+        if (
+            not ip_obj.is_global
+            or ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        ):
+            raise ValueError("Destination IP address is not a permitted public address.")
+
+    return cleaned

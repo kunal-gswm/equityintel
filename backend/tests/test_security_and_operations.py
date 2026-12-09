@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import logging
+import socket
 from collections.abc import Generator
 from unittest.mock import MagicMock
 from uuid import uuid4
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
@@ -38,6 +40,29 @@ def test_production_settings_reject_missing_or_unsafe_defaults() -> None:
         database_url="sqlite:///E:/prod/equityintel.db",
     )
     assert prod.parsed_cors_origins() == ["https://research.example.com"]
+
+    # Production rejects HTTP origins, credentials, query strings, and fragments
+    with pytest.raises(ValidationError, match="https"):
+        Settings(
+            env="production",
+            cors_origins="http://research.example.com",
+            database_url="sqlite:///E:/prod/equityintel.db",
+        )
+    for bad_origin in (
+        "https://user:pass@research.example.com",
+        "https://research.example.com?foo=bar",
+        "https://research.example.com#section",
+    ):
+        with pytest.raises(ValidationError, match="invalid CORS origin"):
+            Settings(
+                env="production",
+                cors_origins=bad_origin,
+                database_url="sqlite:///E:/prod/equityintel.db",
+            )
+
+    # Development and test environments continue accepting HTTP origins
+    dev = Settings(env="development", cors_origins="http://localhost:3000")
+    assert dev.parsed_cors_origins() == ["http://localhost:3000"]
 
 
 def test_cors_rejects_wildcard_and_unapproved_origins() -> None:
@@ -191,3 +216,118 @@ def test_sanitized_errors_readiness_and_db_rollback(
         gen.throw(RuntimeError("boom"))
     mock_db.rollback.assert_called_once()
     mock_db.close.assert_called_once()
+
+
+def _mock_dns(monkeypatch: pytest.MonkeyPatch, host_to_ip: dict[str, str]) -> None:
+    def _fake_getaddrinfo(
+        host: str, port: object, *_args: object, **_kwargs: object
+    ) -> list[tuple[object, ...]]:
+        ip = host_to_ip.get(host.lower(), "93.184.216.34")
+        family = socket.AF_INET6 if ":" in ip else socket.AF_INET
+        return [(family, socket.SOCK_STREAM, 6, "", (ip, int(port or 443)))]
+
+    monkeypatch.setattr("app.security.socket.getaddrinfo", _fake_getaddrinfo)
+
+
+def test_provider_fetch_normal_and_approved_https_redirect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Normal NSE response and HTTPS redirect to an approved public NSE host succeed."""
+    _mock_dns(
+        monkeypatch,
+        {
+            "www.nseindia.com": "93.184.216.34",
+            "archives.nseindia.com": "93.184.216.35",
+        },
+    )
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://www.nseindia.com/start.csv":
+            return httpx.Response(
+                302, headers={"Location": "https://archives.nseindia.com/final.csv"}
+            )
+        if str(request.url) == "https://archives.nseindia.com/final.csv":
+            return httpx.Response(200, text="SYMBOL,SERIES,DATE1\nINFY,EQ,2026-12-08\n")
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(_handler), follow_redirects=False) as client:
+        adapter = NseBhavcopyAdapter(client=client)
+        assert "INFY,EQ" in adapter.fetch_csv("https://archives.nseindia.com/final.csv")
+        assert "INFY,EQ" in adapter.fetch_csv("https://www.nseindia.com/start.csv")
+
+
+@pytest.mark.parametrize(
+    ("location", "dns_override", "expected_msg"),
+    [
+        ("https://localhost/evil.csv", {"localhost": "127.0.0.1"}, "allowlist"),
+        ("https://archives.nseindia.com/a.csv", {"archives.nseindia.com": "127.0.0.1"}, "public"),
+        ("https://archives.nseindia.com/a.csv", {"archives.nseindia.com": "10.0.0.5"}, "public"),
+        (
+            "https://archives.nseindia.com/a.csv",
+            {"archives.nseindia.com": "169.254.169.254"},
+            "public",
+        ),
+        ("http://archives.nseindia.com/downgrade.csv", {}, "https"),
+        ("https://evil.example.com/steal.csv", {}, "allowlist"),
+        ("file:///etc/passwd", {}, "http or https"),
+        ("", {}, "Location"),
+    ],
+)
+def test_provider_redirect_ssrf_and_invalid_targets_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+    location: str,
+    dns_override: dict[str, str],
+    expected_msg: str,
+) -> None:
+    """Redirects to localhost, private/link-local IPs, HTTP downgrades, or bad targets fail."""
+    host_map = {"www.nseindia.com": "93.184.216.34", **dns_override}
+    _mock_dns(monkeypatch, host_map)
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "www.nseindia.com":
+            headers = {"Location": location} if location != "" else {}
+            return httpx.Response(302, headers=headers)
+        raise AssertionError("Should never follow blocked redirect target")
+
+    with httpx.Client(transport=httpx.MockTransport(_handler), follow_redirects=False) as client:
+        adapter = NseBhavcopyAdapter(client=client)
+        with pytest.raises(ProviderFetchError, match=expected_msg):
+            adapter.fetch_csv("https://www.nseindia.com/bhav.csv")
+
+
+def test_provider_redirect_loop_and_max_redirects_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Redirect loops and chains exceeding max_redirects fail closed."""
+    _mock_dns(
+        monkeypatch,
+        {
+            "www.nseindia.com": "93.184.216.34",
+            "archives.nseindia.com": "93.184.216.35",
+        },
+    )
+
+    def _loop_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "www.nseindia.com":
+            return httpx.Response(302, headers={"Location": "https://archives.nseindia.com/step"})
+        return httpx.Response(302, headers={"Location": "https://www.nseindia.com/step"})
+
+    with httpx.Client(
+        transport=httpx.MockTransport(_loop_handler), follow_redirects=False
+    ) as client:
+        adapter = NseBhavcopyAdapter(client=client)
+        with pytest.raises(ProviderFetchError, match="loop"):
+            adapter.fetch_csv("https://www.nseindia.com/step")
+
+    def _chain_handler(request: httpx.Request) -> httpx.Response:
+        hop = int(request.url.params.get("hop", "0"))
+        return httpx.Response(
+            302, headers={"Location": f"https://archives.nseindia.com/step?hop={hop + 1}"}
+        )
+
+    with httpx.Client(
+        transport=httpx.MockTransport(_chain_handler), follow_redirects=False
+    ) as client:
+        adapter = NseBhavcopyAdapter(client=client, max_redirects=3)
+        with pytest.raises(ProviderFetchError, match="Maximum provider redirects"):
+            adapter.fetch_csv("https://www.nseindia.com/step?hop=0")

@@ -11,11 +11,11 @@
 
 | ID | Severity | Finding | Affected File(s) | Remediation Implemented |
 | :--- | :--- | :--- | :--- | :--- |
-| **SEC-01** | **High** | Production settings lacked fail-safe guards: `EQUITYINTEL_ENV=production` silently fell back to `cors_origins="http://localhost:3000"` and `database_url="sqlite:///./equityintel.db"`, and wildcard `*` CORS origins were not rejected. | `backend/app/config.py` | Rejected `*` and non-HTTP(S) CORS origins in all environments; added `@model_validator` requiring explicit `EQUITYINTEL_CORS_ORIGINS` and explicit non-default `EQUITYINTEL_DATABASE_URL` when `env="production"`. |
+| **SEC-01** | **High** | Production settings lacked fail-safe guards: `EQUITYINTEL_ENV=production` silently fell back to `cors_origins="http://localhost:3000"` and `database_url="sqlite:///./equityintel.db"`, and wildcard `*` CORS origins were not rejected. | `backend/app/config.py` | Rejected `*`, credentials, query strings, fragments, and non-HTTP(S) CORS origins in all environments; added `@model_validator` requiring explicit **HTTPS-only** `EQUITYINTEL_CORS_ORIGINS` and explicit non-default `EQUITYINTEL_DATABASE_URL` when `env="production"`. |
 | **SEC-02** | **Medium** | `CORSMiddleware` allowed `allow_headers=["*"]` and Swagger/OpenAPI docs (`/api/docs`, `/api/openapi.json`) remained enabled in production. | `backend/app/main.py` | Restricted `allow_headers` to `["Content-Type", "Accept"]`, disabled `/api/docs`, `/api/redoc`, and `/api/openapi.json` when `env="production"`, and added security response headers (`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store` on `/api/`). |
 | **SEC-03** | **Medium** | PDF export `500` handler included raw `{exc}` in HTTP response `detail`, and the application lacked a global unhandled exception handler. | `backend/app/reports/router.py`, `backend/app/main.py` | Sanitized `500` error responses (`"Failed to render PDF for the requested report."` and `"Internal server error."`) and logged redacted exception details server-side. |
 | **SEC-04** | **Medium** | No secret-redaction helper or logging filter existed for database DSN credentials, Bearer tokens, or key/password strings. | `backend/app/security.py`, `backend/app/config.py`, `backend/app/market_data/adapter.py` | Added `redact_secrets()`, `SecretRedactingFilter`, `Settings.redacted_database_url()`, and redacted `httpx.HTTPError` messages in `NseBhavcopyAdapter.fetch_csv()`. |
-| **SEC-05** | **Medium** | Provider URL input in `NseBhavcopyAdapter.fetch_csv()` did not validate URL scheme (`http`/`https`), and `Content-Disposition` filename extraction in the frontend did not strip path traversal characters. | `backend/app/security.py`, `backend/app/market_data/adapter.py`, `backend/app/reports/router.py`, `frontend/src/lib/api/client.ts` | Added `validate_http_url()` (rejecting `file://` etc.) and `sanitize_download_filename()` on both backend PDF export and frontend `extractFilenameFromContentDisposition()`. |
+| **SEC-05** | **Medium** | Provider URL input in `NseBhavcopyAdapter.fetch_csv()` did not validate destination hosts/IPs or control redirects (`follow_redirects=True`), and `Content-Disposition` filename extraction in the frontend did not strip path traversal characters. | `backend/app/security.py`, `backend/app/market_data/adapter.py`, `backend/app/reports/router.py`, `frontend/src/lib/api/client.ts` | Replaced automatic redirect following with controlled hop-by-hop validation (`follow_redirects=False`, max `3` redirects, `ALLOWED_NSE_HOSTS` allowlist, HTTPS required on redirects, loop detection, and `socket.getaddrinfo()` check rejecting loopback/private/link-local/reserved IPs) and added `sanitize_download_filename()`. |
 | **SEC-06** | **Medium** | `get_db()` closed sessions without explicit `rollback()` on exception, and there was no DB readiness endpoint. | `backend/app/db.py`, `backend/app/main.py` | Added `db.rollback()` on exception in `get_db()` and added `/api/v1/ready` executing `SELECT 1` (`200` ready / `503` unavailable without leaking DSNs). |
 
 ---
@@ -40,7 +40,7 @@
 
 | Setting | Development (`EQUITYINTEL_ENV=development`) | Production (`EQUITYINTEL_ENV=production`) |
 | :--- | :--- | :--- |
-| `EQUITYINTEL_CORS_ORIGINS` | Defaults to `http://localhost:3000` | **Must be explicitly set** (no `*`, valid `http(s)` origins) |
+| `EQUITYINTEL_CORS_ORIGINS` | Defaults to `http://localhost:3000` (`http://` allowed) | **Must be explicitly set** with `https://` origins only (no `*`, no `http://`, no credentials/query/fragment) |
 | `EQUITYINTEL_DATABASE_URL` | Defaults to `sqlite:///./equityintel.db` | **Must be explicitly set** (default relative SQLite path rejected) |
 | OpenAPI / Swagger Docs | Enabled at `/api/docs`, `/api/openapi.json` | Disabled (`404`) |
 | `NEXT_PUBLIC_API_BASE_URL` | Defaults to `http://127.0.0.1:8000` | Set to the deployed HTTPS API origin |
@@ -50,7 +50,7 @@
 ## 5. Remaining Limitations & Risks
 
 1. **No Authentication / Rate Limiting:** Any caller able to reach the API network interface can invoke endpoints; deploy behind a reverse proxy/VPN with authentication and rate limiting if exposed beyond localhost.
-2. **External Provider SSRF Surface:** `NseBhavcopyAdapter.fetch_csv()` validates `http`/`https` schemes, but does not block private/loopback IP ranges if an operator passes an untrusted provider URL.
+2. **Provider Redirect & DNS Rebinding Limitation:** `NseBhavcopyAdapter.fetch_csv()` enforces `ALLOWED_NSE_HOSTS`, disables automatic redirects (`follow_redirects=False`, max `3` hops), requires HTTPS on redirects, and resolves `socket.getaddrinfo()` to reject non-public IPs before each request. However, standard `httpx` performs its own DNS resolution on socket connect, leaving a theoretical TOCTOU DNS-rebinding window; this is not a complete transport-layer IP-pinning SSRF guarantee.
 3. **Offline Dependency Audit:** Dependency vulnerability scanning (`pip-audit` / `npm audit`) was not executed in this offline task.
 
 ---

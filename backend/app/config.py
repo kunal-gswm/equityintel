@@ -44,19 +44,27 @@ class Settings(BaseSettings):
             parsed = urlparse(origin)
             if (
                 parsed.scheme not in {"http", "https"}
-                or not parsed.netloc
+                or not parsed.hostname
+                or parsed.username is not None
+                or parsed.password is not None
+                or parsed.query
+                or parsed.fragment
                 or parsed.path not in {"", "/"}
             ):
-                raise ValueError(f"invalid CORS origin: '{origin}'")
+                raise ValueError("invalid CORS origin")
         return value
 
     @model_validator(mode="after")
     def validate_production_safety(self) -> "Settings":
         if self.env == "production":
-            if "cors_origins" not in self.model_fields_set or not self.parsed_cors_origins():
+            origins = self.parsed_cors_origins()
+            if "cors_origins" not in self.model_fields_set or not origins:
                 raise ValueError(
                     "EQUITYINTEL_CORS_ORIGINS must be explicitly configured in production"
                 )
+            for origin in origins:
+                if urlparse(origin).scheme != "https":
+                    raise ValueError("production CORS origins must use https")
             if (
                 "database_url" not in self.model_fields_set
                 or self.database_url == "sqlite:///./equityintel.db"
