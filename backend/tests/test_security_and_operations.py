@@ -384,3 +384,72 @@ def test_provider_redirect_loop_and_max_redirects_rejected(
         adapter = NseBhavcopyAdapter(client=client, max_redirects=3)
         with pytest.raises(ProviderFetchError, match="Maximum provider redirects"):
             adapter.fetch_csv("https://www.nseindia.com/step?hop=0")
+
+
+def test_pdf_endpoint_cors_exposes_content_disposition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PDF export exposes Content-Disposition for approved origins and omits ACAO otherwise."""
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+    from app.config import get_settings
+
+    db_file = tmp_path / "pdf_cors.db"
+    db_url = f"sqlite:///{db_file.as_posix()}"
+    monkeypatch.setenv("EQUITYINTEL_DATABASE_URL", db_url)
+    get_settings.cache_clear()
+
+    alembic_cfg = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+    command.upgrade(alembic_cfg, "head")
+
+    app = create_app(
+        Settings(
+            env="production",
+            cors_origins="https://app.example.com",
+            database_url=db_url,
+        )
+    )
+    client = TestClient(app)
+
+    company_resp = client.post(
+        "/api/v1/securities/companies",
+        json={
+            "legal_name": "PDF CORS Test Ltd",
+            "common_name": "PDFCORS",
+            "sector": "Information Technology",
+        },
+    )
+    assert company_resp.status_code == 201
+    company_id = company_resp.json()["id"]
+
+    report_resp = client.post(
+        f"/api/v1/reports/companies/{company_id}/generate",
+        json={"as_of_date": "2026-03-31", "created_by": "cors-test"},
+    )
+    assert report_resp.status_code == 201
+    report_id = report_resp.json()["id"]
+
+    approved = client.get(
+        f"/api/v1/reports/{report_id}/pdf",
+        headers={"Origin": "https://app.example.com"},
+    )
+    assert approved.status_code == 200
+    assert approved.headers.get("content-type") == "application/pdf"
+    assert approved.content.startswith(b"%PDF-")
+    cd = approved.headers.get("content-disposition") or ""
+    assert cd.startswith('attachment; filename="')
+    assert ".." not in cd and "/" not in cd and "\\" not in cd
+    assert approved.headers.get("access-control-allow-origin") == "https://app.example.com"
+    assert "content-disposition" in (
+        approved.headers.get("access-control-expose-headers") or ""
+    ).lower()
+
+    unapproved = client.get(
+        f"/api/v1/reports/{report_id}/pdf",
+        headers={"Origin": "https://evil.example.com"},
+    )
+    assert unapproved.status_code == 200
+    assert "access-control-allow-origin" not in unapproved.headers
+    get_settings.cache_clear()
