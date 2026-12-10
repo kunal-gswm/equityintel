@@ -191,6 +191,8 @@ export interface CompanyClassificationRead {
   classification_source: ClassificationSourceKind | null;
   effective_date: string | null;
   source_reference: string | null;
+  source_provider_name?: string | null;
+  source_licensing_status?: string | null;
   data_source_id: string | null;
   retrieval_id: string | null;
   raw_payload_id: string | null;
@@ -230,6 +232,7 @@ export interface CompanyClassificationReviewRequest {
   effective_date?: string | null;
   reviewed_by?: string;
   review_notes?: string | null;
+  source_reference?: string | null;
   assign_template?: boolean;
 }
 
@@ -276,4 +279,58 @@ export interface CompanyResearchProfileRead {
   data_coverage: CompanyDataCoverageRead;
   expected_report_outcome: "complete_eligible" | "partial_eligible" | "blocked";
   report_readiness_notes: string[];
+}
+
+export type ClassificationQueueFilter =
+  | "needs_attention"
+  | "pending"
+  | "awaiting_review"
+  | "ambiguous"
+  | "unsupported"
+  | "assignment_gap"
+  | "all";
+
+export interface ClassificationQueueSymbolRead {
+  security_id: string;
+  exchange: ExchangeCode;
+  symbol: string;
+  bse_security_code?: string | null;
+  isin?: string | null;
+}
+
+export interface ClassificationQueueItemRead {
+  company_id: string;
+  legal_name: string;
+  common_name: string;
+  isin?: string | null;
+  symbols: ClassificationQueueSymbolRead[];
+  sector: string | null;
+  industry: string | null;
+  classification_status: ClassificationStatus;
+  review_status: ClassificationReviewStatus;
+  classification_source: ClassificationSourceKind | null;
+  onboarding_state: OnboardingState;
+  assignment_status: AssignmentStatus;
+  applicable_template_id: string | null;
+  active_assignment_id: string | null;
+  active_assignment_count: number;
+  has_assignment_gap: boolean;
+  source_provider_name?: string | null;
+  source_licensing_status?: string | null;
+  source_reference?: string | null;
+  raw_reported_text?: string | null;
+  submitted_record?: Record<string, unknown> | null;
+  reviewed_by?: string | null;
+  review_notes?: string | null;
+  effective_date?: string | null;
+  blocking_reason?: string | null;
+  attention_reasons: string[];
+}
+
+export interface ClassificationReviewQueueResponse {
+  total: number;
+  limit: number;
+  offset: number;
+  filter: ClassificationQueueFilter;
+  items: ClassificationQueueItemRead[];
 }

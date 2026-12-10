@@ -14,6 +14,8 @@ from app.securities.schemas import (
     BatchEnrichmentRequest,
     BatchEnrichmentSummary,
     ClassificationCoverageRead,
+    ClassificationQueueFilter,
+    ClassificationReviewQueueResponse,
     CompanyClassificationRead,
     CompanyClassificationReviewRequest,
     CompanyClassificationUpsertRequest,
@@ -151,6 +153,23 @@ def create_company(payload: CompanyCreate, db: DbSession) -> CompanyRead:
     except service.DomainError as exc:
         _raise_http(exc)
     return CompanyRead.model_validate(company)
+
+
+@router.get(
+    "/classification-review-queue",
+    response_model=ClassificationReviewQueueResponse,
+)
+def get_classification_review_queue_endpoint(
+    db: DbSession,
+    q: Annotated[str | None, Query(max_length=120)] = None,
+    filter: Annotated[ClassificationQueueFilter, Query()] = "needs_attention",
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> ClassificationReviewQueueResponse:
+    """Return a searchable, paginated queue of companies requiring classification review."""
+    return classification.list_classification_review_queue(
+        db, q=q, queue_filter=filter, limit=limit, offset=offset
+    )
 
 
 @router.get(

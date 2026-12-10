@@ -348,9 +348,11 @@ class CompanyClassificationReviewRequest(BaseModel):
     effective_date: date | None = None
     reviewed_by: str = Field(default="analyst", min_length=1, max_length=120)
     review_notes: str | None = Field(default=None, max_length=1000)
+    source_reference: str | None = Field(default=None, max_length=512)
+    data_source_id: UUID | None = None
     assign_template: bool = True
 
-    @field_validator("sector", "industry", "review_notes")
+    @field_validator("sector", "industry", "review_notes", "source_reference")
     @classmethod
     def strip_optional(cls, value: str | None) -> str | None:
         if value is None:
@@ -372,6 +374,8 @@ class CompanyClassificationRead(BaseModel):
     classification_source: ClassificationSourceKind | None
     effective_date: date | None
     source_reference: str | None
+    source_provider_name: str | None = None
+    source_licensing_status: str | None = None
     data_source_id: UUID | None
     retrieval_id: UUID | None
     raw_payload_id: UUID | None
@@ -390,6 +394,68 @@ class CompanyClassificationRead(BaseModel):
     active_assignment_effective_date: date | None
     onboarding_state: OnboardingState
     blocking_reason: str | None
+
+
+ClassificationQueueFilter = Literal[
+    "needs_attention",
+    "pending",
+    "awaiting_review",
+    "ambiguous",
+    "unsupported",
+    "assignment_gap",
+    "all",
+]
+
+
+class ClassificationQueueSymbolRead(BaseModel):
+    """Exchange listing summary for a company in the classification review queue."""
+
+    security_id: UUID
+    exchange: ExchangeCode
+    symbol: str
+    bse_security_code: str | None = None
+    isin: str | None = None
+
+
+class ClassificationQueueItemRead(BaseModel):
+    """Single company entry in the paginated classification review queue."""
+
+    company_id: UUID
+    legal_name: str
+    common_name: str
+    isin: str | None = None
+    symbols: list[ClassificationQueueSymbolRead] = Field(default_factory=list)
+    sector: str | None = None
+    industry: str | None = None
+    classification_status: ClassificationStatus
+    review_status: ClassificationReviewStatus
+    classification_source: ClassificationSourceKind | None = None
+    onboarding_state: OnboardingState
+    assignment_status: AssignmentStatus
+    applicable_template_id: str | None = None
+    active_assignment_id: UUID | None = None
+    active_assignment_count: int = 0
+    has_assignment_gap: bool = False
+    source_provider_name: str | None = None
+    source_licensing_status: str | None = None
+    source_reference: str | None = None
+    raw_reported_text: str | None = None
+    submitted_record: dict[str, Any] | None = None
+    reviewed_by: str | None = None
+    review_notes: str | None = None
+    effective_date: date | None = None
+    blocking_reason: str | None = None
+    attention_reasons: list[str] = Field(default_factory=list)
+
+
+class ClassificationReviewQueueResponse(BaseModel):
+    """Paginated classification review queue response."""
+
+    total: int
+    limit: int
+    offset: int
+    filter: ClassificationQueueFilter
+    items: list[ClassificationQueueItemRead]
 
 
 class ClassificationCoverageRead(BaseModel):

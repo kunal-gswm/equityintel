@@ -128,8 +128,27 @@ def assign_sector_template(
     payload: SectorTemplateAssignRequest,
 ) -> SectorTemplateAssignment:
     """Assign or reassign a sector template to a company while preserving audit history."""
+    from app.securities.classification import _latest_classification_record
+
     _get_company_or_404(db, company_id)
     defn = get_template_definition(payload.template_id)
+
+    latest_rec = _latest_classification_record(db, company_id)
+    if latest_rec is not None:
+        data = latest_rec.normalized_data_json or {}
+        cls_status = data.get("classification_status")
+        review_status = data.get("review_status")
+        applicable = data.get("applicable_template_id")
+        if cls_status != "verified" or review_status not in {"not_required", "analyst_reviewed"}:
+            raise ValidationDomainError(
+                "Cannot assign sector template when latest company classification is not "
+                "verified and reviewed."
+            )
+        if applicable != defn.template_id:
+            raise ValidationDomainError(
+                f"Cannot assign template '{defn.template_id}'; verified classification requires "
+                f"'{applicable}'."
+            )
 
     current_rows = list(
         db.scalars(

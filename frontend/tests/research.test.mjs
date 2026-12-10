@@ -10,6 +10,7 @@ const { ApiClientError, extractFilenameFromContentDisposition } = await import(
 const {
   fetchReportPdfBlob,
   generateResearchReport,
+  getClassificationReviewQueue,
   getReportDetail,
   listReportHistory,
   searchSecurities,
@@ -26,6 +27,9 @@ const { ReportHistoryList } = await import("@/features/reports/ReportHistoryList
 const { ReportViewer } = await import("@/features/reports/ReportViewer");
 const { ReportGenerationForm } = await import("@/features/research/ReportGenerationForm");
 const { SecuritySearchPanel } = await import("@/features/research/SecuritySearchPanel");
+const { ClassificationReviewQueue } = await import(
+  "@/features/research/ClassificationReviewQueue"
+);
 const { ResearchWorkspace } = await import("@/features/research/ResearchWorkspace");
 const { createReportCoordinator } = await import(
   "@/features/research/selectionCoordinator"
@@ -1147,6 +1151,172 @@ test("ResearchWorkspace selection handler synchronously invalidates stale report
     assert.match(container.textContent, /FRESH REPORT B CONTENT/);
     assert.match(container.textContent, /Listing:\s*BSE:BETA_BSE/);
     assert.doesNotMatch(container.textContent, /STALE REPORT A HIST CONTENT/);
+  } finally {
+    await React.act(async () => {
+      root.unmount();
+    });
+    globalThis.fetch = originalFetch;
+    dom.restore();
+  }
+});
+
+test("getClassificationReviewQueue passes search, filter, limit, and offset", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    let seenUrl = "";
+    globalThis.fetch = async (url) => {
+      seenUrl = String(url);
+      return new Response(
+        JSON.stringify({
+          total: 1,
+          limit: 20,
+          offset: 20,
+          filter: "assignment_gap",
+          items: [],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    };
+    const res = await getClassificationReviewQueue({
+      q: "INFY",
+      filter: "assignment_gap",
+      limit: 20,
+      offset: 20,
+    });
+    assert.equal(res.total, 1);
+    assert.match(seenUrl, /\/api\/v1\/securities\/classification-review-queue\?/);
+    assert.match(seenUrl, /q=INFY/);
+    assert.match(seenUrl, /filter=assignment_gap/);
+    assert.match(seenUrl, /limit=20/);
+    assert.match(seenUrl, /offset=20/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("ClassificationReviewQueue renders paginated queue, evidence panel, and confirmation dialog", async () => {
+  const dom = installDomShim();
+  const { createRoot } = await import("react-dom/client");
+  const originalFetch = globalThis.fetch;
+  const reviewCalls = [];
+
+  const queueItem = {
+    company_id: "comp-wait-1",
+    legal_name: "Wait Review Holdings Ltd",
+    common_name: "Wait Review",
+    isin: "INE999A01011",
+    symbols: [
+      {
+        security_id: "sec-wait-1",
+        exchange: "NSE",
+        symbol: "WAITCO",
+        bse_security_code: null,
+        isin: "INE999A01011",
+      },
+    ],
+    sector: "Information Technology",
+    industry: "IT Services",
+    classification_status: "awaiting_review",
+    review_status: "pending_review",
+    classification_source: "external_filing",
+    onboarding_state: "classification_awaiting_review",
+    assignment_status: "unassigned",
+    applicable_template_id: "non_financial_operating_company",
+    active_assignment_id: null,
+    active_assignment_count: 0,
+    has_assignment_gap: true,
+    source_provider_name: "Controlled Batch Import",
+    source_licensing_status: "restricted",
+    source_reference: "Annual Report FY25",
+    raw_reported_text: "WAITCO,Information Technology,IT Services",
+    submitted_record: { sector: "Information Technology", industry: "IT Services" },
+    reviewed_by: null,
+    review_notes: "Batch import row",
+    effective_date: "2026-01-01",
+    blocking_reason: "Company classification is awaiting analyst review.",
+    attention_reasons: ["awaiting_review", "missing_active_assignment"],
+  };
+
+  globalThis.fetch = async (url, init) => {
+    const u = String(url);
+    if (u.includes("/api/v1/securities/classification-review-queue")) {
+      return new Response(
+        JSON.stringify({
+          total: 1,
+          limit: 20,
+          offset: 0,
+          filter: "needs_attention",
+          items: [queueItem],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (u.includes("/classification/review")) {
+      reviewCalls.push(JSON.parse(String(init?.body ?? "{}")));
+      return new Response(
+        JSON.stringify({
+          ...queueItem,
+          classification_status: "verified",
+          review_status: "analyst_reviewed",
+          onboarding_state: "research_ready",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    throw new Error(`Unexpected fetch URL: ${u}`);
+  };
+
+  const container = dom.doc.createElement("div");
+  const root = createRoot(container);
+
+  try {
+    await React.act(async () => {
+      root.render(React.createElement(ClassificationReviewQueue));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    assert.match(container.textContent, /Wait Review Holdings Ltd/);
+    assert.match(container.textContent, /NSE:WAITCO/);
+    assert.match(container.textContent, /Showing 1–1 of 1/);
+
+    const inspectBtn = dom
+      .findAll(container, (el) => el.tagName === "BUTTON")
+      .find((b) => b.textContent?.includes("Inspect"));
+    assert.ok(inspectBtn);
+
+    await React.act(async () => {
+      inspectBtn.dispatchEvent({ type: "click", bubbles: true });
+      await Promise.resolve();
+    });
+
+    assert.match(container.textContent, /Recorded Evidence/);
+    assert.match(container.textContent, /Annual Report FY25/);
+
+    // Clicking Approve opens confirmation dialog WITHOUT calling API yet
+    const approveBtn = dom
+      .findAll(container, (el) => el.tagName === "BUTTON")
+      .find((b) => b.textContent?.includes("Approve & Assign Template"));
+    assert.ok(approveBtn);
+    await React.act(async () => {
+      approveBtn.dispatchEvent({ type: "click", bubbles: true });
+      await Promise.resolve();
+    });
+    assert.equal(reviewCalls.length, 0);
+    assert.match(container.textContent, /Confirm approval of/);
+
+    // Confirming calls review endpoint
+    const confirmBtn = dom
+      .findAll(container, (el) => el.tagName === "BUTTON")
+      .find((b) => b.textContent?.includes("Confirm Approval"));
+    assert.ok(confirmBtn);
+    await React.act(async () => {
+      confirmBtn.dispatchEvent({ type: "click", bubbles: true });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.equal(reviewCalls.length, 1);
+    assert.equal(reviewCalls[0].decision, "approve");
   } finally {
     await React.act(async () => {
       root.unmount();

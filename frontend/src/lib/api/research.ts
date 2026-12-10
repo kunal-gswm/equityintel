@@ -7,6 +7,8 @@ import {
 } from "@/lib/api/client";
 import type {
   ClassificationCoverageRead,
+  ClassificationQueueFilter,
+  ClassificationReviewQueueResponse,
   CompanyClassificationRead,
   CompanyClassificationReviewRequest,
   CompanyClassificationUpsertRequest,
@@ -105,6 +107,37 @@ export async function getClassificationCoverage(
 ): Promise<ClassificationCoverageRead> {
   return apiRequestJson<ClassificationCoverageRead>(
     "/api/v1/securities/classification-coverage",
+    { signal },
+  );
+}
+
+export interface ClassificationReviewQueueParams {
+  q?: string;
+  filter?: ClassificationQueueFilter;
+  limit?: number;
+  offset?: number;
+}
+
+export async function getClassificationReviewQueue(
+  params: ClassificationReviewQueueParams = {},
+  signal?: AbortSignal,
+): Promise<ClassificationReviewQueueResponse> {
+  const sp = new URLSearchParams();
+  if (params.q && params.q.trim()) {
+    sp.set("q", params.q.trim());
+  }
+  if (params.filter) {
+    sp.set("filter", params.filter);
+  }
+  if (params.limit !== undefined) {
+    sp.set("limit", String(params.limit));
+  }
+  if (params.offset !== undefined) {
+    sp.set("offset", String(params.offset));
+  }
+  const qs = sp.toString();
+  return apiRequestJson<ClassificationReviewQueueResponse>(
+    `/api/v1/securities/classification-review-queue${qs ? `?${qs}` : ""}`,
     { signal },
   );
 }

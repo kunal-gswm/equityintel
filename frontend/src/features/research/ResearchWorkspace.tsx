@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ReportHistoryList } from "@/features/reports/ReportHistoryList";
 import { ReportViewer } from "@/features/reports/ReportViewer";
 import { ClassificationCoverageBar } from "@/features/research/ClassificationCoverageBar";
+import { ClassificationReviewQueue } from "@/features/research/ClassificationReviewQueue";
 import { CompanyOnboardingPanel } from "@/features/research/CompanyOnboardingPanel";
 import { ReportGenerationForm } from "@/features/research/ReportGenerationForm";
 import { SecuritySearchPanel } from "@/features/research/SecuritySearchPanel";
@@ -38,6 +39,7 @@ type ReportDetailState =
 
 export function ResearchWorkspace() {
   const [selectedMatch, setSelectedMatch] = useState<SecuritySearchMatch | null>(null);
+  const [workspaceView, setWorkspaceView] = useState<"research" | "review_queue">("research");
   const [securityDetail, setSecurityDetail] = useState<SecurityDetailRead | null>(null);
   const [classification, setClassification] = useState<CompanyClassificationRead | null>(null);
   const [dataCoverage, setDataCoverage] = useState<CompanyDataCoverageRead | null>(null);
@@ -215,13 +217,42 @@ export function ResearchWorkspace() {
         <div className="spacer-md" />
         <ClassificationCoverageBar refreshKey={coverageRefreshKey} />
         <div className="spacer-md" />
-        <SecuritySearchPanel
-          selectedSecurityId={selectedMatch?.security_id ?? null}
-          onSelectSecurity={handleSelectSecurity}
-        />
+        <div className="form-actions">
+          <button
+            type="button"
+            className={workspaceView === "research" ? "btn-primary" : "btn-secondary"}
+            onClick={() => setWorkspaceView("research")}
+          >
+            Security Research &amp; Reports
+          </button>
+          <button
+            type="button"
+            className={workspaceView === "review_queue" ? "btn-primary" : "btn-secondary"}
+            onClick={() => setWorkspaceView("review_queue")}
+          >
+            Classification Review Queue
+          </button>
+        </div>
+        <div className="spacer-md" />
+        {workspaceView === "research" && (
+          <SecuritySearchPanel
+            selectedSecurityId={selectedMatch?.security_id ?? null}
+            onSelectSecurity={handleSelectSecurity}
+          />
+        )}
       </section>
 
-      {selectedMatch && (
+      {workspaceView === "review_queue" && (
+        <ClassificationReviewQueue
+          onQueueUpdated={() => setCoverageRefreshKey((k) => k + 1)}
+          onOpenSecurityInResearch={(match) => {
+            setWorkspaceView("research");
+            handleSelectSecurity(match);
+          }}
+        />
+      )}
+
+      {workspaceView === "research" && selectedMatch && (
         <section className="surface-card" aria-labelledby="selected-issuer-heading">
           <h2 id="selected-issuer-heading" className="section-heading">
             Selected Security &amp; Report Generation
