@@ -25,11 +25,15 @@ from app.securities.schemas import (
     BatchEnrichmentRequest,
     BatchEnrichmentSummary,
     ClassificationCoverageRead,
+    CompanyDataCoverageRead,
+    CompanyResearchProfileRead,
     EnrichmentCandidatePreview,
     EnrichmentPreviewResponse,
     EnrichmentRecordInput,
     ExchangeCode,
     OnboardingState,
+    ResearchCoverageReportRead,
+    TemplateBreakdownRead,
 )
 from app.securities.service import NotFoundError, ValidationDomainError
 
@@ -825,3 +829,250 @@ def get_enrichment_batch(db: Session, batch_id: UUID) -> BatchEnrichmentReport:
         if data.get("batch_id") == str(batch_id):
             return BatchEnrichmentReport.model_validate(data)
     raise NotFoundError(f"enrichment batch {batch_id} not found")
+
+
+def get_company_research_profile(db: Session, company_id: UUID) -> CompanyResearchProfileRead:
+    """Return unified company classification, upstream data coverage, and report readiness."""
+    from app.financials.models import FinancialPeriod
+    from app.frameworks.models import FrameworkAssessmentRun
+    from app.growth.models import GrowthResult
+    from app.market_data.models import MarketObservation
+    from app.ratios.models import RatioResult
+    from app.reports.models import ResearchReportRun
+    from app.risks.models import RiskAssessmentRun
+    from app.securities.classification import get_company_classification
+    from app.technicals.models import TechnicalIndicatorResult
+    from app.valuations.models import ValuationRun
+
+    cls_read = get_company_classification(db, company_id)
+
+    periods = list(
+        db.scalars(select(FinancialPeriod).where(FinancialPeriod.company_id == company_id)).all()
+    )
+    latest_period_end = max((p.period_end for p in periods), default=None)
+    reporting_bases = sorted({p.reporting_basis for p in periods})
+
+    security_ids = list(
+        db.scalars(select(Security.id).where(Security.company_id == company_id)).all()
+    )
+    if security_ids:
+        obs_count = (
+            db.scalar(
+                select(func.count(MarketObservation.id)).where(
+                    MarketObservation.security_id.in_(security_ids)
+                )
+            )
+            or 0
+        )
+        latest_trading_date = db.scalar(
+            select(func.max(MarketObservation.trading_date)).where(
+                MarketObservation.security_id.in_(security_ids)
+            )
+        )
+        tech_count = (
+            db.scalar(
+                select(func.count(TechnicalIndicatorResult.id)).where(
+                    TechnicalIndicatorResult.security_id.in_(security_ids)
+                )
+            )
+            or 0
+        )
+    else:
+        obs_count = 0
+        latest_trading_date = None
+        tech_count = 0
+
+    period_ids = [p.id for p in periods]
+    ratio_count = (
+        db.scalar(
+            select(func.count(RatioResult.id)).where(RatioResult.financial_period_id.in_(period_ids))
+        )
+        or 0
+        if period_ids
+        else 0
+    )
+    growth_count = (
+        db.scalar(
+            select(func.count(GrowthResult.id)).where(GrowthResult.company_id == company_id)
+        )
+        or 0
+    )
+    val_runs = list(
+        db.scalars(select(ValuationRun).where(ValuationRun.company_id == company_id)).all()
+    )
+    eligible_val_count = sum(1 for v in val_runs if v.status == "calculated")
+    risk_count = (
+        db.scalar(
+            select(func.count(RiskAssessmentRun.id)).where(
+                RiskAssessmentRun.company_id == company_id
+            )
+        )
+        or 0
+    )
+    fw_count = (
+        db.scalar(
+            select(func.count(FrameworkAssessmentRun.id)).where(
+                FrameworkAssessmentRun.company_id == company_id
+            )
+        )
+        or 0
+    )
+    report_count = (
+        db.scalar(
+            select(func.count(ResearchReportRun.id)).where(
+                ResearchReportRun.company_id == company_id
+            )
+        )
+        or 0
+    )
+
+    data_cov = CompanyDataCoverageRead(
+        financial_periods_count=len(periods),
+        latest_period_end=latest_period_end,
+        reporting_bases=reporting_bases,
+        market_observations_count=obs_count,
+        latest_trading_date=latest_trading_date,
+        ratio_results_count=ratio_count,
+        growth_results_count=growth_count,
+        technical_indicators_count=tech_count,
+        valuation_runs_count=len(val_runs),
+        eligible_valuation_runs_count=eligible_val_count,
+        risk_assessment_runs_count=risk_count,
+        framework_assessment_runs_count=fw_count,
+        research_report_runs_count=report_count,
+    )
+
+    notes: list[str] = []
+    if cls_read.onboarding_state != "research_ready":
+        expected_outcome: Any = "blocked"
+        if cls_read.blocking_reason:
+            notes.append(cls_read.blocking_reason)
+    else:
+        if len(periods) == 0:
+            notes.append("No financial periods ingested; report will be partial.")
+        if obs_count == 0:
+            notes.append(
+                "No market observations ingested; technicals and price context unavailable."
+            )
+        if eligible_val_count == 0:
+            notes.append(
+                "No calculated valuation runs available; valuation section will disclose missing "
+                "or insufficient inputs."
+            )
+        expected_outcome = (
+            "complete_eligible"
+            if len(periods) > 0 and obs_count > 0 and eligible_val_count > 0
+            else "partial_eligible"
+        )
+
+    return CompanyResearchProfileRead(
+        classification=cls_read,
+        data_coverage=data_cov,
+        expected_report_outcome=expected_outcome,
+        report_readiness_notes=notes,
+    )
+
+
+def get_research_coverage_report(db: Session) -> ResearchCoverageReportRead:
+    """Generate a reproducible coverage report across the entire persisted security master."""
+    from app.financials.models import FinancialPeriod
+    from app.market_data.models import MarketObservation
+    from app.valuations.models import ValuationRun
+
+    companies = list(db.scalars(select(Company)).all())
+    total_securities = db.scalar(select(func.count(Security.id))) or 0
+    resolved_company_ids = set(db.scalars(select(IsinIssuer.company_id).distinct()).all())
+    fin_company_ids = set(db.scalars(select(FinancialPeriod.company_id).distinct()).all())
+    mkt_company_ids = set(
+        db.scalars(
+            select(Security.company_id)
+            .distinct()
+            .join(MarketObservation, MarketObservation.security_id == Security.id)
+        ).all()
+    )
+    calc_val_company_ids = set(
+        db.scalars(
+            select(ValuationRun.company_id)
+            .distinct()
+            .where(ValuationRun.status == "calculated")
+        ).all()
+    )
+
+    active_assignments = {
+        a.company_id: a
+        for a in db.scalars(
+            select(SectorTemplateAssignment).where(SectorTemplateAssignment.is_current.is_(True))
+        ).all()
+    }
+    latest_cls = _latest_classification_map(db)
+
+    classified_companies = 0
+    awaiting_review_companies = 0
+    companies_with_applicable_template = 0
+    complete_eligible = 0
+    partial_eligible = 0
+    blocked = 0
+    breakdown: dict[str, dict[str, int]] = {}
+
+    for company in companies:
+        if company.sector or company.industry:
+            classified_companies += 1
+        cls_data = latest_cls.get(company.id)
+        active_assign = active_assignments.get(company.id)
+        cls_status, onboarding_state = _evaluate_company_state(company, cls_data, active_assign)
+
+        if cls_status == "awaiting_review":
+            awaiting_review_companies += 1
+
+        matched_id, _ = _match_exact_templates(company.sector, company.industry)
+        template_key = (
+            active_assign.template_id
+            if active_assign is not None
+            else (matched_id or "unassigned")
+        )
+        if template_key != "unassigned":
+            companies_with_applicable_template += 1
+
+        bucket = breakdown.setdefault(
+            template_key,
+            {
+                "companies_count": 0,
+                "research_ready_count": 0,
+                "with_financials_count": 0,
+                "with_market_data_count": 0,
+            },
+        )
+        bucket["companies_count"] += 1
+        has_fin = company.id in fin_company_ids
+        has_mkt = company.id in mkt_company_ids
+        if has_fin:
+            bucket["with_financials_count"] += 1
+        if has_mkt:
+            bucket["with_market_data_count"] += 1
+
+        if onboarding_state == "research_ready":
+            bucket["research_ready_count"] += 1
+            if has_fin and has_mkt and company.id in calc_val_company_ids:
+                complete_eligible += 1
+            else:
+                partial_eligible += 1
+        else:
+            blocked += 1
+
+    return ResearchCoverageReportRead(
+        total_searchable_companies=len(companies),
+        total_searchable_securities=total_securities,
+        companies_with_resolved_identity=len(resolved_company_ids),
+        classified_companies=classified_companies,
+        awaiting_review_companies=awaiting_review_companies,
+        companies_with_applicable_template=companies_with_applicable_template,
+        companies_with_financial_data=len(fin_company_ids),
+        companies_with_market_data=len(mkt_company_ids),
+        complete_report_eligible_companies=complete_eligible,
+        partial_report_eligible_companies=partial_eligible,
+        legitimately_blocked_companies=blocked,
+        by_template=[
+            TemplateBreakdownRead(template_id=tid, **counts)
+            for tid, counts in sorted(breakdown.items())
+        ],
+    )

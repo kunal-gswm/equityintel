@@ -9,7 +9,7 @@ EQUITYINTEL is a deterministic, provenance-backed equity research platform for I
 | Capability | Scope | API Prefix | Architecture Record |
 | :--- | :--- | :--- | :--- |
 | Foundation & Operations | FastAPI app, SQLite/PostgreSQL-compatible SQLAlchemy + Alembic, `/api/v1/health`, `/api/v1/ready`, security hardening | `/api/v1/health`, `/api/v1/ready` | [ADR-0001](docs/architecture/ADR-0001-initial-foundation.md), [Security & Ops](docs/SECURITY_AND_OPERATIONS.md) |
-| Company & Security Master | Companies, NSE/BSE listings, ISINs, symbol history, search | `/api/v1/securities` | [ADR-0002](docs/architecture/ADR-0002-company-security-master.md) |
+| Company & Security Master | Companies, NSE/BSE listings, ISINs, symbol history, search, permitted security-master ingestion, classification onboarding, batch import, & research-profile coverage | `/api/v1/securities` | [ADR-0002](docs/architecture/ADR-0002-company-security-master.md), [T28 Coverage](docs/validation/T28_COVERAGE_AND_VALIDATION.md) |
 | Source Provenance | Data source registry, retrieval logs, raw payloads, normalized records | `/api/v1/provenance` | [ADR-0003](docs/architecture/ADR-0003-source-registry-and-provenance.md) |
 | Market Data | Daily unadjusted OHLCV ingestion, atomic provenance persistence, query filters | `/api/v1/market-data` | [ADR-0004](docs/architecture/ADR-0004-historical-market-data-ingestion.md) |
 | Corporate Actions | Splits, bonuses, rights, dividends, backward-adjusted price/volume series | `/api/v1/corporate-actions` | [ADR-0005](docs/architecture/ADR-0005-corporate-actions-and-adjusted-prices.md) |
@@ -154,4 +154,5 @@ npm run build
 - [Task Index](docs/tasks/INDEX.md)
 - [T22 Data Acquisition](docs/validation/T22_DATA_ACQUISITION.md)
 - [T22 End-to-End Pilot Report](docs/validation/T22_END_TO_END_PILOT.md)
+- [T28 Universal Stock-to-Report Coverage](docs/validation/T28_COVERAGE_AND_VALIDATION.md)
 - [Product Requirements](EQUITYINTEL_PRD_Technical_Spec_v1.0.docx) & [Task Breakdown](EQUITYINTEL_Project_Task_Breakdown.docx)

@@ -535,3 +535,57 @@ class BatchEnrichmentSummary(BaseModel):
     rejected_count: int
     assigned_templates_count: int
     created_at: datetime
+
+
+class CompanyDataCoverageRead(BaseModel):
+    """Persisted upstream and analytical data coverage counts for a company."""
+
+    financial_periods_count: int
+    latest_period_end: date | None = None
+    reporting_bases: list[str] = Field(default_factory=list)
+    market_observations_count: int
+    latest_trading_date: date | None = None
+    ratio_results_count: int
+    growth_results_count: int
+    technical_indicators_count: int
+    valuation_runs_count: int
+    eligible_valuation_runs_count: int
+    risk_assessment_runs_count: int
+    framework_assessment_runs_count: int
+    research_report_runs_count: int
+
+
+class CompanyResearchProfileRead(BaseModel):
+    """Unified company classification, data coverage, and report-readiness profile."""
+
+    classification: CompanyClassificationRead
+    data_coverage: CompanyDataCoverageRead
+    expected_report_outcome: Literal["complete_eligible", "partial_eligible", "blocked"]
+    report_readiness_notes: list[str] = Field(default_factory=list)
+
+
+class TemplateBreakdownRead(BaseModel):
+    """Coverage breakdown for a single sector template or unassigned bucket."""
+
+    template_id: str
+    companies_count: int
+    research_ready_count: int
+    with_financials_count: int
+    with_market_data_count: int
+
+
+class ResearchCoverageReportRead(BaseModel):
+    """Reproducible universe coverage report across the persisted security master."""
+
+    total_searchable_companies: int
+    total_searchable_securities: int
+    companies_with_resolved_identity: int
+    classified_companies: int
+    awaiting_review_companies: int
+    companies_with_applicable_template: int
+    companies_with_financial_data: int
+    companies_with_market_data: int
+    complete_report_eligible_companies: int
+    partial_report_eligible_companies: int
+    legitimately_blocked_companies: int
+    by_template: list[TemplateBreakdownRead] = Field(default_factory=list)

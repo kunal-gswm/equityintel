@@ -10,6 +10,7 @@ import type {
   CompanyClassificationRead,
   CompanyClassificationReviewRequest,
   CompanyClassificationUpsertRequest,
+  CompanyResearchProfileRead,
   ResearchReportDetailRead,
   ResearchReportGenerateRequest,
   ResearchReportSummaryRead,
@@ -79,6 +80,16 @@ export async function getCompanyClassification(
 ): Promise<CompanyClassificationRead> {
   return apiRequestJson<CompanyClassificationRead>(
     `/api/v1/securities/companies/${encodeURIComponent(companyId)}/classification`,
+    { signal },
+  );
+}
+
+export async function getCompanyResearchProfile(
+  companyId: string,
+  signal?: AbortSignal,
+): Promise<CompanyResearchProfileRead> {
+  return apiRequestJson<CompanyResearchProfileRead>(
+    `/api/v1/securities/companies/${encodeURIComponent(companyId)}/research-profile`,
     { signal },
   );
 }

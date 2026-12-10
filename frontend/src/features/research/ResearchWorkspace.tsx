@@ -10,13 +10,14 @@ import { SecuritySearchPanel } from "@/features/research/SecuritySearchPanel";
 import { createReportCoordinator } from "@/features/research/selectionCoordinator";
 import { ApiClientError } from "@/lib/api/client";
 import {
-  getCompanyClassification,
+  getCompanyResearchProfile,
   getReportDetail,
   getSecurityDetail,
   listReportHistory,
 } from "@/lib/api/research";
 import type {
   CompanyClassificationRead,
+  CompanyDataCoverageRead,
   ResearchReportDetailRead,
   ResearchReportSummaryRead,
   SecurityDetailRead,
@@ -39,6 +40,11 @@ export function ResearchWorkspace() {
   const [selectedMatch, setSelectedMatch] = useState<SecuritySearchMatch | null>(null);
   const [securityDetail, setSecurityDetail] = useState<SecurityDetailRead | null>(null);
   const [classification, setClassification] = useState<CompanyClassificationRead | null>(null);
+  const [dataCoverage, setDataCoverage] = useState<CompanyDataCoverageRead | null>(null);
+  const [expectedOutcome, setExpectedOutcome] = useState<
+    "complete_eligible" | "partial_eligible" | "blocked" | null
+  >(null);
+  const [readinessNotes, setReadinessNotes] = useState<string[]>([]);
   const [classificationLoading, setClassificationLoading] = useState(false);
   const [classificationError, setClassificationError] = useState<string | null>(null);
   const [coverageRefreshKey, setCoverageRefreshKey] = useState(0);
@@ -105,6 +111,9 @@ export function ResearchWorkspace() {
     }
     setSecurityDetail(null);
     setClassification(null);
+    setDataCoverage(null);
+    setExpectedOutcome(null);
+    setReadinessNotes([]);
     setClassificationError(null);
     setReportState({ kind: "idle" });
     setSelectedMatch(match);
@@ -133,9 +142,15 @@ export function ResearchWorkspace() {
     setClassificationError(null);
     void (async () => {
       try {
-        const cls = await getCompanyClassification(selectedMatch.company_id, controller.signal);
+        const profile = await getCompanyResearchProfile(
+          selectedMatch.company_id,
+          controller.signal,
+        );
         if (seq === coord.getSelectionSeq()) {
-          setClassification(cls);
+          setClassification(profile.classification);
+          setDataCoverage(profile.data_coverage);
+          setExpectedOutcome(profile.expected_report_outcome);
+          setReadinessNotes(profile.report_readiness_notes);
         }
       } catch (err) {
         if (err instanceof DOMException && err.name === "AbortError") {
@@ -234,6 +249,9 @@ export function ResearchWorkspace() {
           <div className="spacer-md" />
           <CompanyOnboardingPanel
             classification={classification}
+            dataCoverage={dataCoverage}
+            expectedOutcome={expectedOutcome}
+            readinessNotes={readinessNotes}
             loading={classificationLoading}
             errorMessage={classificationError}
             onClassificationUpdated={(next) => {

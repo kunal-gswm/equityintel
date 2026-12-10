@@ -8,10 +8,17 @@ import {
   reviewCompanyClassification,
   upsertCompanyClassification,
 } from "@/lib/api/research";
-import type { CompanyClassificationRead, OnboardingState } from "@/types/research";
+import type {
+  CompanyClassificationRead,
+  CompanyDataCoverageRead,
+  OnboardingState,
+} from "@/types/research";
 
 interface CompanyOnboardingPanelProps {
   classification: CompanyClassificationRead | null;
+  dataCoverage?: CompanyDataCoverageRead | null;
+  expectedOutcome?: "complete_eligible" | "partial_eligible" | "blocked" | null;
+  readinessNotes?: string[];
   loading: boolean;
   errorMessage: string | null;
   onClassificationUpdated: (next: CompanyClassificationRead) => void;
@@ -36,6 +43,9 @@ const ONBOARDING_LABELS: Record<OnboardingState, { label: string; cls: string }>
 
 export function CompanyOnboardingPanel({
   classification,
+  dataCoverage,
+  expectedOutcome,
+  readinessNotes = [],
   loading,
   errorMessage,
   onClassificationUpdated,
@@ -177,6 +187,47 @@ export function CompanyOnboardingPanel({
           </span>
         </div>
       </div>
+
+      {dataCoverage && (
+        <div className="surface-inset selected-summary-box" aria-label="Company data coverage">
+          <div className="meta-grid">
+            <span>
+              <strong>Financial Periods:</strong>{" "}
+              <span className="mono">
+                {dataCoverage.financial_periods_count}
+                {dataCoverage.latest_period_end ? ` (latest ${dataCoverage.latest_period_end})` : ""}
+              </span>
+            </span>
+            <span>
+              <strong>Market Observations:</strong>{" "}
+              <span className="mono">
+                {dataCoverage.market_observations_count}
+                {dataCoverage.latest_trading_date
+                  ? ` (latest ${dataCoverage.latest_trading_date})`
+                  : ""}
+              </span>
+            </span>
+            <span>
+              <strong>Ratios / Valuations:</strong>{" "}
+              <span className="mono">
+                {dataCoverage.ratio_results_count} / {dataCoverage.eligible_valuation_runs_count}{" "}
+                calculated
+              </span>
+            </span>
+            {expectedOutcome && (
+              <span>
+                <strong>Report Availability:</strong>{" "}
+                <span className="mono">{expectedOutcome}</span>
+              </span>
+            )}
+          </div>
+          {readinessNotes.length > 0 && classification.onboarding_state === "research_ready" && (
+            <p className="muted-text">
+              <strong>Partial-Data Notes:</strong> {readinessNotes.join(" ")}
+            </p>
+          )}
+        </div>
+      )}
 
       {classification.onboarding_state !== "research_ready" && (
         <div className="alert-box alert-warn" role="status">

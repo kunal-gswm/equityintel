@@ -18,8 +18,10 @@ from app.securities.schemas import (
     CompanyClassificationUpsertRequest,
     CompanyCreate,
     CompanyRead,
+    CompanyResearchProfileRead,
     EnrichmentPreviewResponse,
     ExchangeCode,
+    ResearchCoverageReportRead,
     SecurityCreate,
     SecurityDetailRead,
     SecurityMasterCoverageRead,
@@ -66,6 +68,12 @@ def get_security_coverage(db: DbSession) -> SecurityMasterCoverageRead:
 def get_classification_coverage_endpoint(db: DbSession) -> ClassificationCoverageRead:
     """Return aggregate company classification and research-readiness coverage counts."""
     return enrichment.get_classification_coverage(db)
+
+
+@router.get("/research-coverage-report", response_model=ResearchCoverageReportRead)
+def get_research_coverage_report_endpoint(db: DbSession) -> ResearchCoverageReportRead:
+    """Return reproducible end-to-end research coverage report across the security master."""
+    return enrichment.get_research_coverage_report(db)
 
 
 @router.get("/enrichment/preview", response_model=EnrichmentPreviewResponse)
@@ -152,6 +160,21 @@ def get_company_classification_endpoint(
     """Return company classification, provenance, and template onboarding status."""
     try:
         return classification.get_company_classification(db, company_id)
+    except service.DomainError as exc:
+        _raise_http(exc)
+
+
+@router.get(
+    "/companies/{company_id}/research-profile",
+    response_model=CompanyResearchProfileRead,
+)
+def get_company_research_profile_endpoint(
+    company_id: UUID,
+    db: DbSession,
+) -> CompanyResearchProfileRead:
+    """Return unified company classification, data coverage, and report-readiness profile."""
+    try:
+        return enrichment.get_company_research_profile(db, company_id)
     except service.DomainError as exc:
         _raise_http(exc)
 

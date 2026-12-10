@@ -251,5 +251,29 @@ export interface ClassificationCoverageRead {
   unsupported_classifications: number;
   ambiguous_classifications: number;
   active_template_assignments: number;
+  valid_template_assignments?: number;
   research_ready_companies: number;
+}
+
+export interface CompanyDataCoverageRead {
+  financial_periods_count: number;
+  latest_period_end: string | null;
+  reporting_bases: string[];
+  market_observations_count: number;
+  latest_trading_date: string | null;
+  ratio_results_count: number;
+  growth_results_count: number;
+  technical_indicators_count: number;
+  valuation_runs_count: number;
+  eligible_valuation_runs_count: number;
+  risk_assessment_runs_count: number;
+  framework_assessment_runs_count: number;
+  research_report_runs_count: number;
+}
+
+export interface CompanyResearchProfileRead {
+  classification: CompanyClassificationRead;
+  data_coverage: CompanyDataCoverageRead;
+  expected_report_outcome: "complete_eligible" | "partial_eligible" | "blocked";
+  report_readiness_notes: string[];
 }
