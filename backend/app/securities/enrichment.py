@@ -14,7 +14,6 @@ from app.provenance.models import DataSource, NormalizedRecord, RawPayload, Sour
 from app.provenance.service import compute_sha256
 from app.sector_templates.models import SectorTemplateAssignment
 from app.securities.classification import (
-    ANALYST_CLASSIFICATION_SOURCE,
     _deactivate_current_assignments,
     _match_exact_templates,
     _validate_source_licensing,
@@ -303,14 +302,10 @@ def _resolve_classification_source_for_batch(
         if source is None:
             raise NotFoundError(f"data_source {data_source_id} not found")
         _validate_source_licensing(source)
-        if source.provider_name == ANALYST_CLASSIFICATION_SOURCE or source.source_type not in {
-            "REFERENCE_MASTER",
-            "EXCHANGE_FILING",
-            "OTHER",
-        }:
+        if source.provider_name != BATCH_IMPORT_SOURCE_NAME:
             raise ValidationDomainError(
-                f"data_source '{source.provider_name}' (source_type='{source.source_type}') "
-                "is not compatible with controlled classification batch import"
+                f"data_source '{source.provider_name}' cannot be used for controlled batch "
+                f"import; expected '{BATCH_IMPORT_SOURCE_NAME}'"
             )
         return source
 

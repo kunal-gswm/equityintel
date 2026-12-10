@@ -735,3 +735,117 @@ def test_t27_r2_analyst_label_in_batch_requires_review_and_dry_run_is_readonly(
     assert approved_gamma.json()["applicable_template_id"] == "non_financial_operating_company"
 
 
+def test_t27_r4_batch_datasource_identity_enforcement(
+    db_and_client: tuple[Session, TestClient],
+) -> None:
+    db, client = db_and_client
+    from app.provenance.models import NormalizedRecord, RawPayload
+    from app.securities.classification import (
+        ANALYST_CLASSIFICATION_SOURCE,
+        DISCLOSURE_CLASSIFICATION_SOURCE,
+    )
+    from app.securities.enrichment import BATCH_IMPORT_SOURCE_NAME
+    from app.securities.models import Company
+
+    csv_master = (
+        "SYMBOL,NAME OF COMPANY, SERIES, DATE OF LISTING, ISIN NUMBER\n"
+        "DELTA,Delta Power Limited,EQ,01-JAN-2020,INE444A01014\n"
+    )
+    ingest_security_master(db, SecurityMasterIngestRequest(exchange="NSE", csv_content=csv_master))
+    delta_id = client.get("/api/v1/securities/search", params={"q": "DELTA"}).json()["matches"][0][
+        "company_id"
+    ]
+
+    # Pre-register incompatible sources
+    official_src = DataSource(
+        provider_name=DISCLOSURE_CLASSIFICATION_SOURCE,
+        source_type="REFERENCE_MASTER",
+        licensing_status="restricted",
+    )
+    analyst_src = DataSource(
+        provider_name=ANALYST_CLASSIFICATION_SOURCE,
+        source_type="REFERENCE_MASTER",
+        licensing_status="permitted",
+    )
+    unrelated_ref = DataSource(
+        provider_name="Unrelated Reference Master",
+        source_type="REFERENCE_MASTER",
+        licensing_status="permitted",
+    )
+    market_src = DataSource(
+        provider_name="Unrelated Market Data",
+        source_type="MARKET_DATA",
+        licensing_status="permitted",
+    )
+    db.add_all([official_src, analyst_src, unrelated_ref, market_src])
+    db.commit()
+
+    before_retrievals = len(db.scalars(select(SourceRetrieval)).all())
+    before_payloads = len(db.scalars(select(RawPayload)).all())
+    before_norms = len(db.scalars(select(NormalizedRecord)).all())
+
+    for bad_src in (official_src, analyst_src, unrelated_ref, market_src):
+        resp = client.post(
+            "/api/v1/securities/enrichment/batches",
+            json={
+                "data_source_id": str(bad_src.id),
+                "records": [
+                    {
+                        "isin": "INE444A01014",
+                        "sector": "Utilities",
+                        "industry": "Power",
+                        "classification_source": "exchange_disclosure",
+                        "source_reference": "bad-source-test",
+                    }
+                ],
+            },
+        )
+        assert resp.status_code == 422
+
+    # No retrievals, payloads, normalized records, or company edits occurred
+    assert len(db.scalars(select(SourceRetrieval)).all()) == before_retrievals
+    assert len(db.scalars(select(RawPayload)).all()) == before_payloads
+    assert len(db.scalars(select(NormalizedRecord)).all()) == before_norms
+    delta_co = db.get(Company, UUID(delta_id))
+    assert delta_co is not None and delta_co.sector is None
+
+    # Omitting data_source_id uses/creates BATCH_IMPORT_SOURCE_NAME
+    ok1 = client.post(
+        "/api/v1/securities/enrichment/batches",
+        json={
+            "records": [
+                {
+                    "isin": "INE444A01014",
+                    "sector": "Utilities",
+                    "industry": "Power",
+                    "classification_source": "exchange_disclosure",
+                    "source_reference": "batch-1",
+                }
+            ]
+        },
+    )
+    assert ok1.status_code == 201
+    batch_src_id = ok1.json()["data_source_id"]
+    batch_src = db.get(DataSource, UUID(batch_src_id))
+    assert batch_src is not None and batch_src.provider_name == BATCH_IMPORT_SOURCE_NAME
+
+    # Supplying exact batch-import DataSource ID succeeds
+    ok2 = client.post(
+        "/api/v1/securities/enrichment/batches",
+        json={
+            "data_source_id": batch_src_id,
+            "records": [
+                {
+                    "isin": "INE444A01014",
+                    "sector": "Utilities",
+                    "industry": "Power",
+                    "classification_source": "exchange_disclosure",
+                    "source_reference": "batch-2",
+                }
+            ],
+        },
+    )
+    assert ok2.status_code == 201
+    assert ok2.json()["data_source_id"] == batch_src_id
+
+
