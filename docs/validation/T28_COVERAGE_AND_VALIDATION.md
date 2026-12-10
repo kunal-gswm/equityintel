@@ -77,6 +77,19 @@ Measured directly against `backend/equityintel.db` (`2026-12-10`):
 5. **Full Valuation Compatibility:** Verifies `company_id`, `security_id`, `financial_period_id`, `template_id`, active `template_assignment_id`, suitable `method_id` (excluding `unsuitable` methods for the template), `status == "calculated"`, `valuation_date <= as_of_date` (<= 365 days), `published_at <= as_of_date`, and `price_date` (`<= valuation_date`, `<= as_of_date`, <= 10 days stale, and matching an unadjusted `MarketObservation` on `price_date`).
 6. **Targeted Validation (`test_t28_r1_r1_complete_evidence_validation_gaps`):** Verifies all 14 gap scenarios across both `/research-profile` and `/research-coverage-report`.
 
+---
+
+## T28-R1-R2 — Active Assignment & Valuation Price-Policy Integrity (`2026-12-10`)
+
+1. **Mandatory Active Template Assignment:** `_evaluate_company_readiness()` now requires exactly one current `SectorTemplateAssignment` (`is_current == True`) matching `template_id` (`missing_template_assignment`, `ambiguous_template_assignment`, or `mismatched_template_assignment` -> `blocked`), and requires `ValuationRun.template_assignment_id == active_assignment.id` (`incompatible_valuation_template_or_method` -> `partial_eligible`). `get_research_coverage_report()` now increments `legitimately_blocked_companies` when `_evaluate_company_readiness()` returns `"blocked"`.
+2. **Valuation Price-Policy Integrity:** `_evaluate_company_readiness()` now requires `ValuationRun.adjustment_policy == "unadjusted"` alongside matching `price_date` against an unadjusted `MarketObservation` within the 10-day freshness window (`incompatible_valuation_adjustment_policy` -> `partial_eligible`).
+3. **Focused Tests (`test_t28_r1_r2_assignment_and_valuation_price_policy`):** Covers missing active assignment, wrong-template assignment, stale/different valuation assignment, `split_bonus_adjusted` valuation, `total_return_adjusted` valuation, and valid active assignment + unadjusted valuation across both `/research-profile` and `/research-coverage-report` aggregate counts.
+4. **Live Database Coverage (`backend/equityintel.db`, `as_of_date=2026-12-10`):**
+   - **Total searchable companies / securities:** `2,641` / `2,644`
+   - **Complete-report-eligible:** `0`
+   - **Partial-report-eligible:** `2` (`IRFC`, `RVNL` — have active `SectorTemplateAssignment`s)
+   - **Legitimately blocked:** `2,639` (`2,637` `classification_pending` + `2` legacy pilot companies without a persisted `SectorTemplateAssignment`)
+
 
 ---
 
@@ -131,6 +144,19 @@ Both `GET /api/v1/securities/companies/{company_id}/research-profile` and `GET /
 4. **Complete `fin_quality.v1` Coverage:** Checks `quality_rules.REQUIRED_PERIOD_RULE_IDS` (`STR_PERIOD_DURATION`, `STR_LINE_ITEMS_PRESENT`, `FIN_IS_TOTAL_INCOME`, `FIN_IS_PROFIT_BEFORE_TAX`, `FIN_BS_ACCOUNTING_IDENTITY`, `FIN_CF_NET_CHANGE`, `PRV_LICENSING_STATUS`, `PRV_PUBLICATION_DATE`, `PRV_RETRIEVAL_STATUS`) scoped to `(rule_set_id, entity_type='financial_period', entity_id, financial_period_id, company_id)`. Rejects missing rules, any error-severity non-passing rule, or any required rule with `failed` or `insufficient_data`.
 5. **Full Valuation Compatibility:** Verifies `company_id`, `security_id`, `financial_period_id`, `template_id`, active `template_assignment_id`, suitable `method_id` (excluding `unsuitable` methods for the template), `status == "calculated"`, `valuation_date <= as_of_date` (<= 365 days), `published_at <= as_of_date`, and `price_date` (`<= valuation_date`, `<= as_of_date`, <= 10 days stale, and matching an unadjusted `MarketObservation` on `price_date`).
 6. **Targeted Validation (`test_t28_r1_r1_complete_evidence_validation_gaps`):** Verifies all 14 gap scenarios across both `/research-profile` and `/research-coverage-report`.
+
+---
+
+## T28-R1-R2 — Active Assignment & Valuation Price-Policy Integrity (`2026-12-10`)
+
+1. **Mandatory Active Template Assignment:** `_evaluate_company_readiness()` now requires exactly one current `SectorTemplateAssignment` (`is_current == True`) matching `template_id` (`missing_template_assignment`, `ambiguous_template_assignment`, or `mismatched_template_assignment` -> `blocked`), and requires `ValuationRun.template_assignment_id == active_assignment.id` (`incompatible_valuation_template_or_method` -> `partial_eligible`). `get_research_coverage_report()` now increments `legitimately_blocked_companies` when `_evaluate_company_readiness()` returns `"blocked"`.
+2. **Valuation Price-Policy Integrity:** `_evaluate_company_readiness()` now requires `ValuationRun.adjustment_policy == "unadjusted"` alongside matching `price_date` against an unadjusted `MarketObservation` within the 10-day freshness window (`incompatible_valuation_adjustment_policy` -> `partial_eligible`).
+3. **Focused Tests (`test_t28_r1_r2_assignment_and_valuation_price_policy`):** Covers missing active assignment, wrong-template assignment, stale/different valuation assignment, `split_bonus_adjusted` valuation, `total_return_adjusted` valuation, and valid active assignment + unadjusted valuation across both `/research-profile` and `/research-coverage-report` aggregate counts.
+4. **Live Database Coverage (`backend/equityintel.db`, `as_of_date=2026-12-10`):**
+   - **Total searchable companies / securities:** `2,641` / `2,644`
+   - **Complete-report-eligible:** `0`
+   - **Partial-report-eligible:** `2` (`IRFC`, `RVNL` — have active `SectorTemplateAssignment`s)
+   - **Legitimately blocked:** `2,639` (`2,637` `classification_pending` + `2` legacy pilot companies without a persisted `SectorTemplateAssignment`)
 
 
 

@@ -863,6 +863,29 @@ def _evaluate_company_readiness(
         ]
 
     defn = TEMPLATE_CATALOGUE[template_id]
+    current_assignments = list(
+        db.scalars(
+            select(SectorTemplateAssignment).where(
+                SectorTemplateAssignment.company_id == company.id,
+                SectorTemplateAssignment.is_current.is_(True),
+            )
+        ).all()
+    )
+    if not current_assignments:
+        return "blocked", [
+            "missing_template_assignment: Company has no active sector template assignment."
+        ]
+    if len(current_assignments) > 1:
+        return "blocked", [
+            "ambiguous_template_assignment: Company has multiple active sector template "
+            "assignments."
+        ]
+    active_assignment = current_assignments[0]
+    if active_assignment.template_id != template_id:
+        return "blocked", [
+            "mismatched_template_assignment: Active template assignment "
+            f"'{active_assignment.template_id}' does not match resolved template '{template_id}'."
+        ]
     reasons: list[str] = []
 
     # 1. Target security resolution (must belong to company)
@@ -1098,12 +1121,6 @@ def _evaluate_company_readiness(
         )
     else:
         expected_sec_id = target_security_id or latest_obs.security_id
-        active_assignment = db.scalars(
-            select(SectorTemplateAssignment).where(
-                SectorTemplateAssignment.company_id == company.id,
-                SectorTemplateAssignment.is_current.is_(True),
-            )
-        ).first()
         allowed_methods = {
             m.method_id for m in defn.valuation_methods if m.suitability != "unsuitable"
         }
@@ -1130,7 +1147,7 @@ def _evaluate_company_readiness(
             v
             for v in val_runs
             if v.template_id == template_id
-            and (active_assignment is None or v.template_assignment_id == active_assignment.id)
+            and v.template_assignment_id == active_assignment.id
             and v.method_id in allowed_methods
             and v.suitability_tier != "unsuitable"
         ]
@@ -1142,9 +1159,10 @@ def _evaluate_company_readiness(
             and v.published_at is not None
             and v.published_at.date() <= resolved_date
         ]
+        policy_ok = [v for v in pub_ok if v.adjustment_policy == "unadjusted"]
         price_ok = [
             v
-            for v in pub_ok
+            for v in policy_ok
             if v.price_date is not None
             and v.price_date <= v.valuation_date
             and v.price_date <= resolved_date
@@ -1165,6 +1183,11 @@ def _evaluate_company_readiness(
             reasons.append(
                 "invalid_valuation_publication_date: Valuation run has missing or future "
                 "published_at relative to as_of_date."
+            )
+        elif not policy_ok:
+            reasons.append(
+                "incompatible_valuation_adjustment_policy: Valuation run must use 'unadjusted' "
+                "adjustment_policy to match unadjusted market observations."
             )
         elif not price_ok:
             reasons.append(
@@ -1403,8 +1426,10 @@ def get_research_coverage_report(
             )
             if outcome == "complete_eligible":
                 complete_eligible += 1
-            else:
+            elif outcome == "partial_eligible":
                 partial_eligible += 1
+            else:
+                blocked += 1
         else:
             blocked += 1
 

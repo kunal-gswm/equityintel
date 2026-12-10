@@ -942,3 +942,212 @@ def test_t28_r1_r1_complete_evidence_validation_gaps(
     assert cov["complete_report_eligible_companies"] == 4
     assert cov["partial_report_eligible_companies"] == 10
     assert cov["legitimately_blocked_companies"] == 0
+
+
+def test_t28_r1_r2_assignment_and_valuation_price_policy(
+    db_and_client: tuple[Session, TestClient],
+) -> None:
+    """Verify T28-R1-R2 active assignment and unadjusted valuation price-policy integrity."""
+    from sqlalchemy import select
+
+    from app.sector_templates.models import SectorTemplateAssignment
+    from app.securities.models import Company
+    from app.valuations.models import ValuationRun
+
+    db, client = db_and_client
+    symbols = ["POL01", "POL02", "POL03", "POL04", "POL05", "POL06"]
+    nse_lines = ["SYMBOL,NAME OF COMPANY, SERIES, DATE OF LISTING, ISIN NUMBER"]
+    for idx, sym in enumerate(symbols, start=1):
+        nse_lines.append(f"{sym},Policy Test Co {idx} Limited,EQ,01-JAN-2020,INE3{idx:02d}A01011")
+    ingest_security_master(
+        db, SecurityMasterIngestRequest(exchange="NSE", csv_content="\n".join(nse_lines))
+    )
+
+    def _ids(sym: str) -> tuple[UUID, UUID]:
+        m = client.get("/api/v1/securities/search", params={"q": sym}).json()["matches"][0]
+        return UUID(m["company_id"]), UUID(m["security_id"])
+
+    cos = {sym: _ids(sym) for sym in symbols}
+
+    # Classify POL02..POL06 via analyst review + auto_assign_template
+    # Leave POL01 as a legacy exact-match company with NO SectorTemplateAssignment
+    p1_c, p1_s = cos["POL01"]
+    db.get(Company, p1_c).sector = "Information Technology"
+    db.get(Company, p1_c).industry = "IT Services"
+    db.commit()
+
+    for sym in ("POL02", "POL03", "POL04", "POL05", "POL06"):
+        cid, _ = cos[sym]
+        r = client.post(
+            f"/api/v1/securities/companies/{cid}/classification",
+            json={
+                "sector": "Information Technology",
+                "industry": "IT Services",
+                "classification_source": "analyst_reviewed",
+                "effective_date": "2026-01-01",
+                "auto_assign_template": True,
+            },
+        )
+        assert r.status_code == 201
+
+    op_items = [
+        ("income_statement", "revenue_from_operations", Decimal("10000"), "crores"),
+        ("income_statement", "other_income", Decimal("200"), "crores"),
+        ("income_statement", "total_income", Decimal("10200"), "crores"),
+        ("income_statement", "total_expenses", Decimal("7600"), "crores"),
+        ("income_statement", "ebit", Decimal("2500"), "crores"),
+        ("income_statement", "profit_before_tax", Decimal("2600"), "crores"),
+        ("income_statement", "profit_after_tax", Decimal("2000"), "crores"),
+        ("income_statement", "weighted_average_diluted_shares", Decimal("100"), "crores"),
+        ("balance_sheet", "total_assets", Decimal("12000"), "crores"),
+        ("balance_sheet", "total_liabilities", Decimal("4000"), "crores"),
+        ("balance_sheet", "total_equity", Decimal("8000"), "crores"),
+        ("balance_sheet", "total_equity_and_liabilities", Decimal("12000"), "crores"),
+        ("balance_sheet", "total_debt", Decimal("500"), "crores"),
+        ("balance_sheet", "closing_diluted_shares", Decimal("100"), "crores"),
+        ("cash_flow", "operating_cash_flow", Decimal("2100"), "crores"),
+        ("cash_flow", "investing_cash_flow", Decimal("-900"), "crores"),
+        ("cash_flow", "financing_cash_flow", Decimal("-900"), "crores"),
+        ("cash_flow", "net_change_in_cash", Decimal("300"), "crores"),
+    ]
+    src_ok, ret_ok, norm_ok = _seed_provenance(db, "T28-R1-R2 Permitted Source")
+
+    def _seed_full(sym: str) -> tuple[UUID, UUID, UUID]:
+        cid, sid = cos[sym]
+        _seed_market_bar(
+            db, security_id=sid, src=src_ok, ret=ret_ok, norm=norm_ok, close_price=Decimal("500")
+        )
+        pid = _seed_financials(
+            db, company_id=cid, src=src_ok, ret=ret_ok, norm=norm_ok, items=op_items
+        )
+        assert client.post(f"/api/v1/quality/financial-periods/{pid}/validate").status_code == 200
+        assert client.post(f"/api/v1/ratios/financial-periods/{pid}/calculate").status_code == 200
+        val = client.post(
+            f"/api/v1/valuations/companies/{cid}/calculate",
+            json={"method_id": "pe", "valuation_date": "2026-03-31", "security_id": str(sid)},
+        )
+        assert val.status_code == 201
+        assert val.json()["status"] == "calculated"
+        return cid, sid, pid
+
+    # 1. Missing active assignment (POL01)
+    # 2. Assignment references wrong template (POL02)
+    c2, s2, _ = _seed_full("POL02")
+    a2 = db.scalars(
+        select(SectorTemplateAssignment).where(
+            SectorTemplateAssignment.company_id == c2,
+            SectorTemplateAssignment.is_current.is_(True),
+        )
+    ).first()
+    a2.template_id = "lender_nbfc"
+    db.commit()
+
+    # 3. Valuation references stale/different assignment (POL03)
+    c3, s3, _ = _seed_full("POL03")
+    a3_old = db.scalars(
+        select(SectorTemplateAssignment).where(
+            SectorTemplateAssignment.company_id == c3,
+            SectorTemplateAssignment.is_current.is_(True),
+        )
+    ).first()
+    a3_old.is_current = False
+    db.flush()
+    a3_new = SectorTemplateAssignment(
+        company_id=c3,
+        template_id="non_financial_operating_company",
+        template_definition_version=a3_old.template_definition_version,
+        template_revision=a3_old.template_revision,
+        template_snapshot_json=a3_old.template_snapshot_json,
+        assignment_reason="Reassigned for T28-R1-R2 test",
+        effective_date=date(2026, 2, 1),
+        assigned_by="analyst",
+        assignment_source="manual",
+        is_current=True,
+    )
+    db.add(a3_new)
+    db.commit()
+
+    # 4. Valuation uses split_bonus_adjusted policy (POL04)
+    c4, s4, _ = _seed_full("POL04")
+    v4 = db.scalars(select(ValuationRun).where(ValuationRun.company_id == c4)).first()
+    v4.adjustment_policy = "split_bonus_adjusted"
+    db.commit()
+
+    # 5. Valuation uses total_return_adjusted policy (POL05)
+    c5, s5, _ = _seed_full("POL05")
+    v5 = db.scalars(select(ValuationRun).where(ValuationRun.company_id == c5)).first()
+    v5.adjustment_policy = "total_return_adjusted"
+    db.commit()
+
+    # 6. Valid active assignment and unadjusted valuation (POL06)
+    c6, s6, _ = _seed_full("POL06")
+
+    # Verify /research-profile outcomes and reasons
+    p1 = client.get(
+        f"/api/v1/securities/companies/{p1_c}/research-profile",
+        params={"security_id": str(p1_s), "as_of_date": "2026-03-31"},
+    ).json()
+    assert p1["expected_report_outcome"] == "blocked"
+    assert any(
+        "missing_template_assignment" in n or "template_assignment_pending" in n
+        for n in p1["report_readiness_notes"]
+    )
+
+    p2 = client.get(
+        f"/api/v1/securities/companies/{c2}/research-profile",
+        params={"security_id": str(s2), "as_of_date": "2026-03-31"},
+    ).json()
+    assert p2["expected_report_outcome"] == "blocked"
+    assert any(
+        "mismatched_template_assignment" in n or "template assignment" in n.lower()
+        for n in p2["report_readiness_notes"]
+    )
+    from app.securities.enrichment import _evaluate_company_readiness
+
+    c2_outcome, c2_reasons = _evaluate_company_readiness(
+        db,
+        company=db.get(Company, c2),
+        onboarding_state="research_ready",
+        template_id="non_financial_operating_company",
+        blocking_reason=None,
+        target_security_id=s2,
+        as_of_date=date(2026, 3, 31),
+    )
+    assert c2_outcome == "blocked"
+    assert any("mismatched_template_assignment" in n for n in c2_reasons)
+
+    p3 = client.get(
+        f"/api/v1/securities/companies/{c3}/research-profile",
+        params={"security_id": str(s3), "as_of_date": "2026-03-31"},
+    ).json()
+    assert p3["expected_report_outcome"] == "partial_eligible"
+    assert any(
+        "incompatible_valuation_template_or_method" in n for n in p3["report_readiness_notes"]
+    )
+
+    for cx, sx in ((c4, s4), (c5, s5)):
+        px = client.get(
+            f"/api/v1/securities/companies/{cx}/research-profile",
+            params={"security_id": str(sx), "as_of_date": "2026-03-31"},
+        ).json()
+        assert px["expected_report_outcome"] == "partial_eligible"
+        assert any(
+            "incompatible_valuation_adjustment_policy" in n for n in px["report_readiness_notes"]
+        )
+
+    p6 = client.get(
+        f"/api/v1/securities/companies/{c6}/research-profile",
+        params={"security_id": str(s6), "as_of_date": "2026-03-31"},
+    ).json()
+    assert p6["expected_report_outcome"] == "complete_eligible"
+    assert p6["report_readiness_notes"] == []
+
+    # Verify /research-coverage-report aggregate counts:
+    # Complete = POL06 (1), Partial = POL03, POL04, POL05 (3), Blocked = POL01, POL02 (2)
+    cov = client.get(
+        "/api/v1/securities/research-coverage-report",
+        params={"as_of_date": "2026-03-31"},
+    ).json()
+    assert cov["complete_report_eligible_companies"] == 1
+    assert cov["partial_report_eligible_companies"] == 3
+    assert cov["legitimately_blocked_companies"] == 2
