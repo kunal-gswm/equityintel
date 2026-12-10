@@ -86,10 +86,16 @@ export async function getCompanyClassification(
 
 export async function getCompanyResearchProfile(
   companyId: string,
+  securityId?: string | null,
   signal?: AbortSignal,
 ): Promise<CompanyResearchProfileRead> {
+  const params = new URLSearchParams();
+  if (securityId) {
+    params.set("security_id", securityId);
+  }
+  const qs = params.toString();
   return apiRequestJson<CompanyResearchProfileRead>(
-    `/api/v1/securities/companies/${encodeURIComponent(companyId)}/research-profile`,
+    `/api/v1/securities/companies/${encodeURIComponent(companyId)}/research-profile${qs ? `?${qs}` : ""}`,
     { signal },
   );
 }

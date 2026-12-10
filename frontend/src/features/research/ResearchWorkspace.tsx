@@ -144,6 +144,7 @@ export function ResearchWorkspace() {
       try {
         const profile = await getCompanyResearchProfile(
           selectedMatch.company_id,
+          selectedMatch.security_id,
           controller.signal,
         );
         if (seq === coord.getSelectionSeq()) {

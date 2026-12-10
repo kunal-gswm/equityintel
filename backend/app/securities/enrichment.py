@@ -831,7 +831,209 @@ def get_enrichment_batch(db: Session, batch_id: UUID) -> BatchEnrichmentReport:
     raise NotFoundError(f"enrichment batch {batch_id} not found")
 
 
-def get_company_research_profile(db: Session, company_id: UUID) -> CompanyResearchProfileRead:
+def _evaluate_company_readiness(
+    db: Session,
+    *,
+    company: Company,
+    onboarding_state: OnboardingState,
+    template_id: str | None,
+    blocking_reason: str | None,
+    target_security_id: UUID | None = None,
+    as_of_date: date | None = None,
+) -> tuple[str, list[str]]:
+    """Shared evidence-based readiness evaluator for profile and universe coverage endpoints."""
+    from app.financials.models import FinancialPeriod
+    from app.market_data.models import MarketObservation
+    from app.quality import rules as quality_rules
+    from app.quality.models import ValidationResult
+    from app.ratios.models import RatioResult
+    from app.sector_templates.catalogue import METRIC_REGISTRY, TEMPLATE_CATALOGUE
+    from app.valuations.models import ValuationRun
+
+    resolved_date = as_of_date or datetime.now(UTC).date()
+    if (
+        onboarding_state != "research_ready"
+        or not template_id
+        or template_id not in TEMPLATE_CATALOGUE
+    ):
+        return "blocked", [
+            blocking_reason
+            or "classification_gate: Company classification and template assignment are not ready."
+        ]
+
+    defn = TEMPLATE_CATALOGUE[template_id]
+    reasons: list[str] = []
+
+    # 1. Target security resolution (must belong to company)
+    company_sec_ids = list(
+        db.scalars(select(Security.id).where(Security.company_id == company.id)).all()
+    )
+    if target_security_id is not None:
+        if target_security_id not in company_sec_ids:
+            raise NotFoundError(
+                f"security {target_security_id} does not belong to company {company.id}"
+            )
+        scoped_sec_ids = [target_security_id]
+    else:
+        scoped_sec_ids = company_sec_ids
+
+    # 2. Eligible financial period on or before as_of_date
+    periods = list(
+        db.scalars(
+            select(FinancialPeriod)
+            .where(FinancialPeriod.company_id == company.id)
+            .order_by(FinancialPeriod.period_end.desc(), FinancialPeriod.created_at.desc())
+        ).all()
+    )
+    eligible_period: FinancialPeriod | None = None
+    for p in periods:
+        if p.period_end <= resolved_date and (
+            p.published_at is None or p.published_at.date() <= resolved_date
+        ):
+            eligible_period = p
+            break
+
+    if eligible_period is None:
+        reasons.append(
+            "missing_financial_period: No eligible financial period on or before as_of_date."
+        )
+    else:
+        # 3. Provenance check on financial period
+        fin_src = db.get(DataSource, eligible_period.data_source_id)
+        fin_ret = db.get(SourceRetrieval, eligible_period.retrieval_id)
+        if (fin_src and fin_src.licensing_status == "prohibited") or (
+            fin_ret and fin_ret.retrieval_status == "failed"
+        ):
+            reasons.append(
+                "invalid_financial_provenance: Financial period source is prohibited or "
+                "retrieval failed."
+            )
+
+        # 4. Required template line items
+        present_items = {
+            (li.statement_type, li.metric_key)
+            for li in eligible_period.line_items
+            if li.reported_value is not None
+        }
+        missing_items: list[str] = []
+        for metric_id in defn.required_metrics:
+            spec = METRIC_REGISTRY.get(metric_id)
+            if spec and spec.source_kind == "line_item":
+                for stmt_type, key in spec.required_line_items:
+                    if (stmt_type, key) not in present_items:
+                        missing_items.append(f"{stmt_type}.{key}")
+        if missing_items:
+            reasons.append(
+                "missing_required_line_items: Missing template line items: "
+                + ", ".join(sorted(missing_items))
+            )
+
+        # 5. Financial quality validation (fin_quality.v1)
+        val_results = list(
+            db.scalars(
+                select(ValidationResult).where(
+                    ValidationResult.rule_set_id == quality_rules.RULE_SET_ID,
+                    ValidationResult.entity_type == "financial_period",
+                    ValidationResult.entity_id == eligible_period.id,
+                    ValidationResult.financial_period_id == eligible_period.id,
+                    ValidationResult.company_id == company.id,
+                )
+            ).all()
+        )
+        if not val_results:
+            reasons.append(
+                "missing_quality_validation: T10 fin_quality.v1 validation has not been executed "
+                "for the financial period."
+            )
+        elif any(r.severity == "error" and r.status == "failed" for r in val_results):
+            reasons.append(
+                "failed_quality_validation: Financial period has failed T10 error-level "
+                "quality checks."
+            )
+
+        # 6. Calculated ratio results
+        calc_ratios = (
+            db.scalar(
+                select(func.count(RatioResult.id)).where(
+                    RatioResult.financial_period_id == eligible_period.id,
+                    RatioResult.status == "calculated",
+                )
+            )
+            or 0
+        )
+        if calc_ratios == 0:
+            reasons.append(
+                "missing_ratio_results: No calculated fundamental ratios for the financial period."
+            )
+
+    # 7. Market data & freshness (strictly scoped to company/target security)
+    latest_obs: MarketObservation | None = None
+    if not scoped_sec_ids:
+        reasons.append("missing_market_observations: Company has no registered securities.")
+    else:
+        latest_obs = db.scalars(
+            select(MarketObservation)
+            .where(
+                MarketObservation.security_id.in_(scoped_sec_ids),
+                MarketObservation.adjustment_policy == "unadjusted",
+                MarketObservation.trading_date <= resolved_date,
+            )
+            .order_by(MarketObservation.trading_date.desc())
+        ).first()
+        if latest_obs is None:
+            reasons.append(
+                "missing_market_observations: No unadjusted market observations on or before "
+                "as_of_date for the target security."
+            )
+        elif (resolved_date - latest_obs.trading_date).days > 10:
+            reasons.append(
+                f"stale_market_observations: Latest market observation ({latest_obs.trading_date}) "
+                f"is more than 10 days older than as_of_date ({resolved_date})."
+            )
+
+    # 8. Compatible calculated valuation run (company + security + period + date)
+    if eligible_period is None or latest_obs is None:
+        reasons.append(
+            "missing_compatible_valuation: Cannot verify valuation without eligible financial "
+            "period and market observations."
+        )
+    else:
+        expected_sec_id = target_security_id or latest_obs.security_id
+        val_runs = list(
+            db.scalars(
+                select(ValuationRun).where(
+                    ValuationRun.company_id == company.id,
+                    ValuationRun.status == "calculated",
+                    ValuationRun.financial_period_id == eligible_period.id,
+                    ValuationRun.security_id == expected_sec_id,
+                    ValuationRun.valuation_date <= resolved_date,
+                )
+            ).all()
+        )
+        fresh_vals = [
+            v
+            for v in val_runs
+            if (resolved_date - v.valuation_date).days <= 365
+            and (v.published_at is None or v.published_at.date() <= resolved_date)
+        ]
+        if not fresh_vals:
+            reasons.append(
+                "missing_compatible_valuation: No calculated valuation run matching the target "
+                "security, financial period, and valuation date."
+            )
+
+    if reasons:
+        return "partial_eligible", reasons
+    return "complete_eligible", []
+
+
+def get_company_research_profile(
+    db: Session,
+    company_id: UUID,
+    *,
+    security_id: UUID | None = None,
+    as_of_date: date | None = None,
+) -> CompanyResearchProfileRead:
     """Return unified company classification, upstream data coverage, and report readiness."""
     from app.financials.models import FinancialPeriod
     from app.frameworks.models import FrameworkAssessmentRun
@@ -844,6 +1046,9 @@ def get_company_research_profile(db: Session, company_id: UUID) -> CompanyResear
     from app.technicals.models import TechnicalIndicatorResult
     from app.valuations.models import ValuationRun
 
+    company = db.get(Company, company_id)
+    if company is None:
+        raise NotFoundError(f"company {company_id} not found")
     cls_read = get_company_classification(db, company_id)
 
     periods = list(
@@ -855,24 +1060,25 @@ def get_company_research_profile(db: Session, company_id: UUID) -> CompanyResear
     security_ids = list(
         db.scalars(select(Security.id).where(Security.company_id == company_id)).all()
     )
-    if security_ids:
+    scoped_sec_ids = [security_id] if security_id is not None else security_ids
+    if scoped_sec_ids:
         obs_count = (
             db.scalar(
                 select(func.count(MarketObservation.id)).where(
-                    MarketObservation.security_id.in_(security_ids)
+                    MarketObservation.security_id.in_(scoped_sec_ids)
                 )
             )
             or 0
         )
         latest_trading_date = db.scalar(
             select(func.max(MarketObservation.trading_date)).where(
-                MarketObservation.security_id.in_(security_ids)
+                MarketObservation.security_id.in_(scoped_sec_ids)
             )
         )
         tech_count = (
             db.scalar(
                 select(func.count(TechnicalIndicatorResult.id)).where(
-                    TechnicalIndicatorResult.security_id.in_(security_ids)
+                    TechnicalIndicatorResult.security_id.in_(scoped_sec_ids)
                 )
             )
             or 0
@@ -942,43 +1148,34 @@ def get_company_research_profile(db: Session, company_id: UUID) -> CompanyResear
         research_report_runs_count=report_count,
     )
 
-    notes: list[str] = []
-    if cls_read.onboarding_state != "research_ready":
-        expected_outcome: Any = "blocked"
-        if cls_read.blocking_reason:
-            notes.append(cls_read.blocking_reason)
-    else:
-        if len(periods) == 0:
-            notes.append("No financial periods ingested; report will be partial.")
-        if obs_count == 0:
-            notes.append(
-                "No market observations ingested; technicals and price context unavailable."
-            )
-        if eligible_val_count == 0:
-            notes.append(
-                "No calculated valuation runs available; valuation section will disclose missing "
-                "or insufficient inputs."
-            )
-        expected_outcome = (
-            "complete_eligible"
-            if len(periods) > 0 and obs_count > 0 and eligible_val_count > 0
-            else "partial_eligible"
-        )
+    expected_outcome, notes = _evaluate_company_readiness(
+        db,
+        company=company,
+        onboarding_state=cls_read.onboarding_state,
+        template_id=cls_read.applicable_template_id,
+        blocking_reason=cls_read.blocking_reason,
+        target_security_id=security_id,
+        as_of_date=as_of_date,
+    )
 
     return CompanyResearchProfileRead(
         classification=cls_read,
         data_coverage=data_cov,
-        expected_report_outcome=expected_outcome,
+        expected_report_outcome=expected_outcome,  # type: ignore[arg-type]
         report_readiness_notes=notes,
     )
 
 
-def get_research_coverage_report(db: Session) -> ResearchCoverageReportRead:
+def get_research_coverage_report(
+    db: Session,
+    *,
+    as_of_date: date | None = None,
+) -> ResearchCoverageReportRead:
     """Generate a reproducible coverage report across the entire persisted security master."""
     from app.financials.models import FinancialPeriod
     from app.market_data.models import MarketObservation
-    from app.valuations.models import ValuationRun
 
+    resolved_date = as_of_date or datetime.now(UTC).date()
     companies = list(db.scalars(select(Company)).all())
     total_securities = db.scalar(select(func.count(Security.id))) or 0
     resolved_company_ids = set(db.scalars(select(IsinIssuer.company_id).distinct()).all())
@@ -988,13 +1185,6 @@ def get_research_coverage_report(db: Session) -> ResearchCoverageReportRead:
             select(Security.company_id)
             .distinct()
             .join(MarketObservation, MarketObservation.security_id == Security.id)
-        ).all()
-    )
-    calc_val_company_ids = set(
-        db.scalars(
-            select(ValuationRun.company_id)
-            .distinct()
-            .where(ValuationRun.status == "calculated")
         ).all()
     )
 
@@ -1043,16 +1233,23 @@ def get_research_coverage_report(db: Session) -> ResearchCoverageReportRead:
             },
         )
         bucket["companies_count"] += 1
-        has_fin = company.id in fin_company_ids
-        has_mkt = company.id in mkt_company_ids
-        if has_fin:
+        if company.id in fin_company_ids:
             bucket["with_financials_count"] += 1
-        if has_mkt:
+        if company.id in mkt_company_ids:
             bucket["with_market_data_count"] += 1
 
         if onboarding_state == "research_ready":
             bucket["research_ready_count"] += 1
-            if has_fin and has_mkt and company.id in calc_val_company_ids:
+            outcome, _ = _evaluate_company_readiness(
+                db,
+                company=company,
+                onboarding_state=onboarding_state,
+                template_id=template_key if template_key != "unassigned" else None,
+                blocking_reason=None,
+                target_security_id=None,
+                as_of_date=resolved_date,
+            )
+            if outcome == "complete_eligible":
                 complete_eligible += 1
             else:
                 partial_eligible += 1

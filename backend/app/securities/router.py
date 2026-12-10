@@ -1,5 +1,6 @@
 """API routes for company and security master operations."""
 
+from datetime import date
 from typing import Annotated
 from uuid import UUID
 
@@ -71,9 +72,12 @@ def get_classification_coverage_endpoint(db: DbSession) -> ClassificationCoverag
 
 
 @router.get("/research-coverage-report", response_model=ResearchCoverageReportRead)
-def get_research_coverage_report_endpoint(db: DbSession) -> ResearchCoverageReportRead:
+def get_research_coverage_report_endpoint(
+    db: DbSession,
+    as_of_date: Annotated[date | None, Query()] = None,
+) -> ResearchCoverageReportRead:
     """Return reproducible end-to-end research coverage report across the security master."""
-    return enrichment.get_research_coverage_report(db)
+    return enrichment.get_research_coverage_report(db, as_of_date=as_of_date)
 
 
 @router.get("/enrichment/preview", response_model=EnrichmentPreviewResponse)
@@ -171,10 +175,14 @@ def get_company_classification_endpoint(
 def get_company_research_profile_endpoint(
     company_id: UUID,
     db: DbSession,
+    security_id: Annotated[UUID | None, Query()] = None,
+    as_of_date: Annotated[date | None, Query()] = None,
 ) -> CompanyResearchProfileRead:
     """Return unified company classification, data coverage, and report-readiness profile."""
     try:
-        return enrichment.get_company_research_profile(db, company_id)
+        return enrichment.get_company_research_profile(
+            db, company_id, security_id=security_id, as_of_date=as_of_date
+        )
     except service.DomainError as exc:
         _raise_http(exc)
 

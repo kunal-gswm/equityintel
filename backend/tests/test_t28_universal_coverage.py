@@ -321,7 +321,10 @@ def test_t28_nine_company_end_to_end_coverage_matrix(
         ("UNCLASS", unclass_c, unclass_s, "BLOCKED"),
         ("CONFLICTCO", conflict_c, conflict_s, "BLOCKED"),
     ):
-        prof = client.get(f"/api/v1/securities/companies/{cid}/research-profile")
+        prof = client.get(
+            f"/api/v1/securities/companies/{cid}/research-profile",
+            params={"security_id": str(sid), "as_of_date": "2026-03-31"},
+        )
         assert prof.status_code == 200, label
         pdata = prof.json()
         rep = client.post(
@@ -349,7 +352,10 @@ def test_t28_nine_company_end_to_end_coverage_matrix(
 
     assert outcomes == {"COMPLETE": 4, "PARTIAL": 3, "BLOCKED": 2}
 
-    cov_rep = client.get("/api/v1/securities/research-coverage-report")
+    cov_rep = client.get(
+        "/api/v1/securities/research-coverage-report",
+        params={"as_of_date": "2026-03-31"},
+    )
     assert cov_rep.status_code == 200
     cdata = cov_rep.json()
     assert cdata["total_searchable_companies"] == 9
@@ -357,3 +363,246 @@ def test_t28_nine_company_end_to_end_coverage_matrix(
     assert cdata["complete_report_eligible_companies"] == 4
     assert cdata["partial_report_eligible_companies"] == 3
     assert cdata["legitimately_blocked_companies"] == 2
+
+
+def test_t28_r1_evidence_based_readiness_edge_cases(
+    db_and_client: tuple[Session, TestClient],
+) -> None:
+    from app.quality import rules as quality_rules
+    from app.quality.models import ValidationResult
+
+    db, client = db_and_client
+    nse_csv = (
+        "SYMBOL,NAME OF COMPANY, SERIES, DATE OF LISTING, ISIN NUMBER\n"
+        "VALIDCO,Valid Complete Limited,EQ,01-JAN-2020,INE101A01011\n"
+        "STALECO,Stale Market Limited,EQ,01-JAN-2020,INE102A01012\n"
+        "UNRELVAL,Unrelated Valuation Limited,EQ,01-JAN-2020,INE103A01013\n"
+        "FAILQUAL,Failed Quality Limited,EQ,01-JAN-2020,INE104A01014\n"
+        "FUTPER,Future Period Limited,EQ,01-JAN-2020,INE105A01015\n"
+        "UNSUPCO,Unsupported Sector Limited,EQ,01-JAN-2020,INE106A01016\n"
+        "UNCLASSCO,Unclassified Co Limited,EQ,01-JAN-2020,INE107A01017\n"
+        "AMBIGCO,Ambiguous Co Limited,EQ,01-JAN-2020,INE108A01018\n"
+    )
+    bse_csv = (
+        "Security Code,Security Id,Issuer Name,Group,ISIN No,Status,Listing Date\n"
+        "500999,UNRELVAL,Unrelated Valuation Limited,A,INE103A01013,Active,2020-01-01\n"
+    )
+    ingest_security_master(db, SecurityMasterIngestRequest(exchange="NSE", csv_content=nse_csv))
+    ingest_security_master(db, SecurityMasterIngestRequest(exchange="BSE", csv_content=bse_csv))
+
+    def _ids(sym: str) -> tuple[UUID, UUID]:
+        m = client.get("/api/v1/securities/search", params={"q": sym}).json()["matches"][0]
+        return UUID(m["company_id"]), UUID(m["security_id"])
+
+    valid_c, valid_s = _ids("VALIDCO")
+    stale_c, stale_s = _ids("STALECO")
+    unrel_matches = client.get("/api/v1/securities/search", params={"q": "UNRELVAL"}).json()[
+        "matches"
+    ]
+    unrel_c = UUID(unrel_matches[0]["company_id"])
+    unrel_nse_s = UUID(next(m["security_id"] for m in unrel_matches if m["exchange"] == "NSE"))
+    unrel_bse_s = UUID(next(m["security_id"] for m in unrel_matches if m["exchange"] == "BSE"))
+    failq_c, failq_s = _ids("FAILQUAL")
+    fut_c, fut_s = _ids("FUTPER")
+    unsup_c, _ = _ids("UNSUPCO")
+    unclass_c, _ = _ids("UNCLASSCO")
+    ambig_c, _ = _ids("AMBIGCO")
+
+    for cid in (valid_c, stale_c, unrel_c, failq_c, fut_c):
+        assert (
+            client.post(
+                f"/api/v1/securities/companies/{cid}/classification",
+                json={
+                    "sector": "Information Technology",
+                    "industry": "IT Services",
+                    "classification_source": "analyst_reviewed",
+                    "effective_date": "2026-01-01",
+                    "auto_assign_template": True,
+                },
+            ).status_code
+            == 201
+        )
+
+    assert (
+        client.post(
+            f"/api/v1/securities/companies/{unsup_c}/classification",
+            json={
+                "sector": "Media & Entertainment",
+                "industry": "Broadcasting",
+                "classification_source": "analyst_reviewed",
+            },
+        ).json()["onboarding_state"]
+        == "unsupported_classification"
+    )
+    assert (
+        client.post(
+            f"/api/v1/securities/companies/{ambig_c}/classification",
+            json={
+                "sector": "Information Technology",
+                "industry": "NBFC",
+                "classification_source": "external_filing",
+                "source_reference": "ambig",
+            },
+        ).json()["onboarding_state"]
+        == "classification_awaiting_review"
+    )
+
+    src, ret, norm = _seed_provenance(db, "T28-R1 Edge Case Filings")
+    op_items = [
+        ("income_statement", "revenue_from_operations", Decimal("10000"), "crores"),
+        ("income_statement", "total_income", Decimal("10200"), "crores"),
+        ("income_statement", "ebit", Decimal("2500"), "crores"),
+        ("income_statement", "profit_before_tax", Decimal("2600"), "crores"),
+        ("income_statement", "profit_after_tax", Decimal("2000"), "crores"),
+        ("income_statement", "weighted_average_diluted_shares", Decimal("100"), "crores"),
+        ("balance_sheet", "total_assets", Decimal("12000"), "crores"),
+        ("balance_sheet", "total_liabilities", Decimal("4000"), "crores"),
+        ("balance_sheet", "total_equity", Decimal("8000"), "crores"),
+        ("balance_sheet", "total_debt", Decimal("500"), "crores"),
+        ("balance_sheet", "closing_diluted_shares", Decimal("100"), "crores"),
+        ("cash_flow", "operating_cash_flow", Decimal("2100"), "crores"),
+        ("cash_flow", "net_change_in_cash", Decimal("300"), "crores"),
+    ]
+
+    # 1. Valid complete company
+    _seed_market_bar(
+        db, security_id=valid_s, src=src, ret=ret, norm=norm, close_price=Decimal("500")
+    )
+    v_pid = _seed_financials(db, company_id=valid_c, src=src, ret=ret, norm=norm, items=op_items)
+    assert client.post(f"/api/v1/quality/financial-periods/{v_pid}/validate").status_code == 200
+    assert client.post(f"/api/v1/ratios/financial-periods/{v_pid}/calculate").status_code == 200
+    assert (
+        client.post(
+            f"/api/v1/valuations/companies/{valid_c}/calculate",
+            json={"method_id": "pe", "valuation_date": "2026-03-31", "security_id": str(valid_s)},
+        ).json()["status"]
+        == "calculated"
+    )
+    assert (
+        client.get(
+            f"/api/v1/securities/companies/{valid_c}/research-profile",
+            params={"security_id": str(valid_s), "as_of_date": "2026-03-31"},
+        ).json()["expected_report_outcome"]
+        == "complete_eligible"
+    )
+
+    # 2. Stale market observation (2026-01-01 vs as_of_date 2026-03-31)
+    db.add(
+        MarketObservation(
+            security_id=stale_s,
+            data_source_id=src.id,
+            retrieval_id=ret.id,
+            normalized_record_id=norm.id,
+            trading_date=date(2026, 1, 1),
+            open=Decimal("100"),
+            high=Decimal("100"),
+            low=Decimal("100"),
+            close=Decimal("100"),
+            volume=1000,
+            adjustment_policy="unadjusted",
+            currency="INR",
+            retrieved_at=ret.retrieved_at,
+        )
+    )
+    s_pid = _seed_financials(db, company_id=stale_c, src=src, ret=ret, norm=norm, items=op_items)
+    client.post(f"/api/v1/quality/financial-periods/{s_pid}/validate")
+    client.post(f"/api/v1/ratios/financial-periods/{s_pid}/calculate")
+    client.post(
+        f"/api/v1/valuations/companies/{stale_c}/calculate",
+        json={"method_id": "pe", "valuation_date": "2026-03-31", "security_id": str(stale_s)},
+    )
+    stale_prof = client.get(
+        f"/api/v1/securities/companies/{stale_c}/research-profile",
+        params={"security_id": str(stale_s), "as_of_date": "2026-03-31"},
+    ).json()
+    assert stale_prof["expected_report_outcome"] == "partial_eligible"
+    assert any("stale_market_observations" in r for r in stale_prof["report_readiness_notes"])
+
+    # 3. Unrelated security's market observation + calculated valuation (BSE has bar, NSE does not)
+    _seed_market_bar(
+        db, security_id=unrel_bse_s, src=src, ret=ret, norm=norm, close_price=Decimal("250")
+    )
+    u_pid = _seed_financials(db, company_id=unrel_c, src=src, ret=ret, norm=norm, items=op_items)
+    client.post(f"/api/v1/quality/financial-periods/{u_pid}/validate")
+    client.post(f"/api/v1/ratios/financial-periods/{u_pid}/calculate")
+    client.post(
+        f"/api/v1/valuations/companies/{unrel_c}/calculate",
+        json={"method_id": "pe", "valuation_date": "2026-03-31", "security_id": str(unrel_bse_s)},
+    )
+    unrel_nse_prof = client.get(
+        f"/api/v1/securities/companies/{unrel_c}/research-profile",
+        params={"security_id": str(unrel_nse_s), "as_of_date": "2026-03-31"},
+    ).json()
+    assert unrel_nse_prof["expected_report_outcome"] == "partial_eligible"
+    assert any("missing_market_observations" in r for r in unrel_nse_prof["report_readiness_notes"])
+
+    # 4. Failed financial quality validation
+    _seed_market_bar(
+        db, security_id=failq_s, src=src, ret=ret, norm=norm, close_price=Decimal("300")
+    )
+    fq_pid = _seed_financials(db, company_id=failq_c, src=src, ret=ret, norm=norm, items=op_items)
+    db.add(
+        ValidationResult(
+            rule_set_id=quality_rules.RULE_SET_ID,
+            rule_id=quality_rules.FIN_IS_PROFIT_BEFORE_TAX,
+            entity_type="financial_period",
+            entity_id=fq_pid,
+            company_id=failq_c,
+            financial_period_id=fq_pid,
+            status="failed",
+            severity="error",
+            explanation="Simulated quality failure",
+        )
+    )
+    db.commit()
+    fq_prof = client.get(
+        f"/api/v1/securities/companies/{failq_c}/research-profile",
+        params={"security_id": str(failq_s), "as_of_date": "2026-03-31"},
+    ).json()
+    assert fq_prof["expected_report_outcome"] == "partial_eligible"
+    assert any("failed_quality_validation" in r for r in fq_prof["report_readiness_notes"])
+
+    # 5. Incompatible reporting period (published after as_of_date)
+    _seed_market_bar(db, security_id=fut_s, src=src, ret=ret, norm=norm, close_price=Decimal("400"))
+    fut_period = FinancialPeriod(
+        company_id=fut_c,
+        period_start=date(2025, 4, 1),
+        period_end=date(2026, 3, 31),
+        fiscal_year="FY2025-26",
+        reporting_frequency="annual",
+        reporting_basis="consolidated",
+        published_at=datetime(2026, 5, 1, tzinfo=UTC),
+        currency="INR",
+        data_source_id=src.id,
+        retrieval_id=ret.id,
+        normalized_record_id=norm.id,
+    )
+    db.add(fut_period)
+    db.commit()
+    fut_prof = client.get(
+        f"/api/v1/securities/companies/{fut_c}/research-profile",
+        params={"security_id": str(fut_s), "as_of_date": "2026-03-31"},
+    ).json()
+    assert fut_prof["expected_report_outcome"] == "partial_eligible"
+    assert any("missing_financial_period" in r for r in fut_prof["report_readiness_notes"])
+
+    # 6. Blocked states: unclassified, ambiguous, unsupported
+    for bc in (unclass_c, ambig_c, unsup_c):
+        assert (
+            client.get(
+                f"/api/v1/securities/companies/{bc}/research-profile",
+                params={"as_of_date": "2026-03-31"},
+            ).json()["expected_report_outcome"]
+            == "blocked"
+        )
+
+    # 7. Universe coverage report uses the exact same shared readiness evaluator
+    # Complete = VALIDCO + UNRELVAL (at company level UNRELVAL's BSE bar/val is valid) = 2
+    cov = client.get(
+        "/api/v1/securities/research-coverage-report",
+        params={"as_of_date": "2026-03-31"},
+    ).json()
+    assert cov["complete_report_eligible_companies"] == 2
+    assert cov["partial_report_eligible_companies"] == 3
+    assert cov["legitimately_blocked_companies"] == 3
+

@@ -64,3 +64,45 @@ Measured directly against `backend/equityintel.db` (`2026-12-10`):
 - **Partial-report-eligible companies:** `4` (`INFY`, `IREDA`, `IRFC`, `RVNL`)
 - **Legitimately blocked companies:** `2,637` (`classification_pending`)
 
+---
+
+## T28-R1 — Evidence-Based Readiness & Live Source Audit (`2026-12-10`)
+
+### 1. Evidence-Based Readiness Rules (`_evaluate_company_readiness`)
+
+Both `GET /api/v1/securities/companies/{company_id}/research-profile` and `GET /api/v1/securities/research-coverage-report` share `_evaluate_company_readiness()`, which classifies a company into `complete_eligible`, `partial_eligible`, or `blocked`:
+
+1. **Classification & Template Gate:** Must resolve to a verified, supported `sector_template` with an active template assignment (`non_financial_operating_company` or `lender_nbfc`). Otherwise `blocked` (`classification_pending`, `classification_awaiting_review`, `unsupported_classification`, or `template_assignment_pending`).
+2. **Complete-Report Eligibility (`complete_eligible`):** Requires all of:
+   - An eligible latest financial period (`period_end <= as_of_date`, `published_at IS NOT NULL`, `published_at <= as_of_date`, matching the template's required reporting basis or accepted consolidated/standalone scope) with non-prohibited provenance (`source_licensing_status != "prohibited"`).
+   - Required template financial line items present for that period.
+   - Complete passing `fin_quality.v1` validation results (`error`-severity checks must pass; all required period checks present).
+   - Persisted `ratios.v1` results for that period.
+   - Security-scoped unadjusted market observations (`security_id` matched when selected) with the latest bar on or before `as_of_date` within the 10-day freshness window (`<= 10` calendar days stale).
+   - At least one `calculated` valuation run matching `(company_id, security_id, financial_period_id)` with `valuation_date <= as_of_date` and `published_at IS NOT NULL` (`published_at <= as_of_date`).
+3. **Partial-Report Eligibility (`partial_eligible`):** Assigned when the classification/template gate passes, but one or more evidence gates above are incomplete or missing.
+
+### 2. Source Acquisition Audit (Live Probe on `2026-12-10`)
+
+| Source | Endpoint / Artifact | HTTP / Access Result | Usable Scope & Policy Constraint |
+| :--- | :--- | :--- | :--- |
+| NSE Equity Master | `https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv` | `200 OK` (`186,915` bytes) | Security master only (`2,644` NSE securities); contains no sector or industry column. |
+| NSE Nifty 500 Index List | `https://nsearchives.nseindia.com/content/indices/ind_nifty500list.csv` | `200 OK` (`32,711` bytes) | Contains `Company Name,Industry,Symbol,Series,ISIN Code` under `restricted` NSE archive terms; `Industry` is macro-level (e.g. `Financial Services`) and cannot auto-assign `lender_nbfc` vs `non_financial_operating_company` without analyst review. |
+| NSE Quote API | `https://www.nseindia.com/api/quote-equity?symbol=TCS` | `403 Access Denied` | Blocked without unauthorized scraping/cookie workarounds; not used. |
+| BSE Scrip List API | `https://api.bseindia.com/BseIndiaAPI/api/ListofScripData/w?Group=&Scripcode=&industry=&segment=Equity&status=Active` | `403 Access Denied` | Blocked without unauthorized scraping/session workarounds; not used. |
+| T22 Pilot Filings & TejHQ | SEC 6-K (`INFY`), PIB releases (`IREDA`), TejHQ OHLCV/actions (`INFY`, `IREDA`) | Already ingested | Only `INFY` and `IREDA` have ingested financial statements and market observations in `backend/equityintel.db`. |
+
+### 3. Synthetic Fixture vs. Live Persisted Database Separation
+
+- **Synthetic / Isolated SQLite Validation (`backend/tests/test_t28_universal_coverage.py`):**
+  - `test_t28_nine_company_end_to_end_coverage_matrix`: `COMPLETE: 4`, `PARTIAL: 3`, `BLOCKED: 2`, `FAILED: 0` (uses synthetic seeded fixtures with explicit `as_of_date="2026-03-31"`).
+  - `test_t28_r1_evidence_based_readiness_edge_cases`: verifies consistent `research-profile` vs `research-coverage-report` outcomes across valid complete, missing financial inputs, stale market observations, unrelated security market observations, unrelated calculated valuation runs, failed `fin_quality.v1` checks, future `published_at > as_of_date`, unclassified, ambiguous, and unsupported-sector cases.
+- **Live Persisted Database (`backend/equityintel.db`, measured `2026-12-10` with `as_of_date=2026-12-10`):**
+  - **Total searchable companies / securities:** `2,641` / `2,644`
+  - **Classified / template-assigned companies:** `4` (`INFY`, `IREDA`, `IRFC`, `RVNL`)
+  - **Companies with financial / market data:** `2` / `2` (`INFY`, `IREDA`)
+  - **Complete-report-eligible companies:** `0` (`INFY` and `IREDA` lack complete Stage-1 valuation inputs and fresh market bars relative to `2026-12-10`)
+  - **Partial-report-eligible companies:** `4` (`INFY`, `IREDA`, `IRFC`, `RVNL`)
+  - **Legitimately blocked companies:** `2,637` (`classification_pending`)
+
+
