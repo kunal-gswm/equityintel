@@ -12,7 +12,7 @@
 | Company & Security Identity | `GET /api/v1/securities/{security_id}` | Resolves `Security` → `IsinIssuer` → `Company`. | None |
 | Company Classification | `GET/POST /api/v1/securities/companies/{id}/classification` | Tracks sector, industry, provenance, review status (`pending`, `awaiting_review`, `verified`, `ambiguous`, `unsupported`). | **Missing data source / Review requirement:** `EQUITY_L.csv` contains no sector/industry; live NSE/BSE bulk sector APIs return `HTTP 403`. `2,637` NSE companies remain `classification_pending`. |
 | Sector Template Assignment | `GET/POST /api/v1/sector-templates/...` | Supports `non_financial_operating_company` and `lender_nbfc` via exact matching and analyst-reviewed assignment. | **Unsupported valuation / classification:** Companies outside these two templates remain unassigned (`unsupported_classification`). |
-| Research Profile & Data Coverage | Missing unified profile endpoint | Frontend displays classification/onboarding status, but lacks a unified company data-coverage summary (periods, market bars, ratios, valuations, expected report outcome). | **Missing implementation (addressed in T28 Phase B/F).** |
+| Research Profile & Data Coverage | `GET /api/v1/securities/companies/{id}/research-profile` | Exposes company classification, data coverage summary, and shared `_evaluate_company_readiness()` outcome. | **Implemented in T28 and hardened in T28-R1 / R1-R1 / R1-R2.** |
 | Financial Statements & Quality | `financials/`, `quality/` | Supports standalone & consolidated periods, units, provenance, and `fin_quality.v1`. | **Missing company data:** Only T22 pilot companies (`INFY`, `IREDA`) have ingested financial statements in `equityintel.db`. |
 | Market Data & Corporate Actions | `market_data/`, `corporate_actions/` | Supports unadjusted & split/bonus/dividend-adjusted OHLCV bars. | **Missing company data:** Only `INFY` and `IREDA` (`1,458` total bars) have ingested market observations in `equityintel.db`. |
 | Ratios, Growth, Technicals | `ratios/`, `growth/`, `technicals/` | Quality-gated `Decimal` calculations (`ratios.v1`, `growth.v1`, `technicals.v1`). | **Missing company data** for non-pilot companies. |
@@ -48,9 +48,9 @@ Matrix totals: `COMPLETE: 4`, `PARTIAL: 3`, `BLOCKED: 2`, `FAILED: 0`.
 
 ---
 
-## Phase H — Live Local SQLite Coverage (`GET /api/v1/securities/research-coverage-report`)
+## Phase H — Historical Baseline Live SQLite Coverage (Initial T28, `2026-12-10`, Pre-Remediation)
 
-Measured directly against `backend/equityintel.db` (`2026-12-10`):
+Historical measurement against `backend/equityintel.db` on `2026-12-10` under the initial T28 / T28-R1 rules (before T28-R1-R2 required a persisted active `SectorTemplateAssignment` for legacy pilot records):
 
 - **Total searchable companies:** `2,641`
 - **Total searchable securities:** `2,644` (NSE `EQUITY_L.csv`)
@@ -60,54 +60,30 @@ Measured directly against `backend/equityintel.db` (`2026-12-10`):
 - **Companies with applicable template:** `4` (`2` `lender_nbfc`, `2` `non_financial_operating_company`)
 - **Companies with financial data:** `2` (`INFY` consolidated FY24–FY25 SEC 6-K; `IREDA` standalone FY24–FY25 PIB)
 - **Companies with market data:** `2` (`INFY`, `IREDA`, `729` TejHQ bars each)
-- **Complete-report-eligible companies:** `0` (pilot filings lack diluted share counts and lender NPA/CAR fields, so Stage-1 valuations return `insufficient_data`)
-- **Partial-report-eligible companies:** `4` (`INFY`, `IREDA`, `IRFC`, `RVNL`)
-- **Legitimately blocked companies:** `2,637` (`classification_pending`)
+- **Historical complete-report-eligible companies (Initial T28):** `0`
+- **Historical partial-report-eligible companies (Initial T28):** `4` (`INFY`, `IREDA`, `IRFC`, `RVNL`)
+- **Historical blocked companies (Initial T28):** `2,637` (`classification_pending`)
 
----
-
-## T28-R1-R1 — Complete Evidence Validation Closure (`2026-12-10`)
-
-`_evaluate_company_readiness()` was hardened to close all remaining evidence-validation gaps:
-
-1. **Complete Financial Provenance:** Requires registered `DataSource` (`licensing_status == "permitted"`), matching `SourceRetrieval` (`data_source_id == fin_src.id`, `retrieval_status == "succeeded"`), `RawPayload`, and consistent `NormalizedRecord` (`normalization_status == "normalized"`, matching `data_source_id`, `retrieval_id`, and `raw_payload_id`).
-2. **Non-Null Publication Timestamps:** Requires non-null `published_at <= as_of_date` on both the selected `FinancialPeriod` and the qualifying `ValuationRun`.
-3. **Reporting-Basis Compatibility:** Filters temporally eligible periods by `defn.supported_reporting_bases` (and optional `reporting_basis` query parameter) before selecting the latest period, preferring `defn.preferred_reporting_basis` (`consolidated`) when unspecified, and returning `incompatible_reporting_basis` if no compatible period exists.
-4. **Complete `fin_quality.v1` Coverage:** Checks `quality_rules.REQUIRED_PERIOD_RULE_IDS` (`STR_PERIOD_DURATION`, `STR_LINE_ITEMS_PRESENT`, `FIN_IS_TOTAL_INCOME`, `FIN_IS_PROFIT_BEFORE_TAX`, `FIN_BS_ACCOUNTING_IDENTITY`, `FIN_CF_NET_CHANGE`, `PRV_LICENSING_STATUS`, `PRV_PUBLICATION_DATE`, `PRV_RETRIEVAL_STATUS`) scoped to `(rule_set_id, entity_type='financial_period', entity_id, financial_period_id, company_id)`. Rejects missing rules, any error-severity non-passing rule, or any required rule with `failed` or `insufficient_data`.
-5. **Full Valuation Compatibility:** Verifies `company_id`, `security_id`, `financial_period_id`, `template_id`, active `template_assignment_id`, suitable `method_id` (excluding `unsuitable` methods for the template), `status == "calculated"`, `valuation_date <= as_of_date` (<= 365 days), `published_at <= as_of_date`, and `price_date` (`<= valuation_date`, `<= as_of_date`, <= 10 days stale, and matching an unadjusted `MarketObservation` on `price_date`).
-6. **Targeted Validation (`test_t28_r1_r1_complete_evidence_validation_gaps`):** Verifies all 14 gap scenarios across both `/research-profile` and `/research-coverage-report`.
-
----
-
-## T28-R1-R2 — Active Assignment & Valuation Price-Policy Integrity (`2026-12-10`)
-
-1. **Mandatory Active Template Assignment:** `_evaluate_company_readiness()` now requires exactly one current `SectorTemplateAssignment` (`is_current == True`) matching `template_id` (`missing_template_assignment`, `ambiguous_template_assignment`, or `mismatched_template_assignment` -> `blocked`), and requires `ValuationRun.template_assignment_id == active_assignment.id` (`incompatible_valuation_template_or_method` -> `partial_eligible`). `get_research_coverage_report()` now increments `legitimately_blocked_companies` when `_evaluate_company_readiness()` returns `"blocked"`.
-2. **Valuation Price-Policy Integrity:** `_evaluate_company_readiness()` now requires `ValuationRun.adjustment_policy == "unadjusted"` alongside matching `price_date` against an unadjusted `MarketObservation` within the 10-day freshness window (`incompatible_valuation_adjustment_policy` -> `partial_eligible`).
-3. **Focused Tests (`test_t28_r1_r2_assignment_and_valuation_price_policy`):** Covers missing active assignment, wrong-template assignment, stale/different valuation assignment, `split_bonus_adjusted` valuation, `total_return_adjusted` valuation, and valid active assignment + unadjusted valuation across both `/research-profile` and `/research-coverage-report` aggregate counts.
-4. **Live Database Coverage (`backend/equityintel.db`, `as_of_date=2026-12-10`):**
-   - **Total searchable companies / securities:** `2,641` / `2,644`
-   - **Complete-report-eligible:** `0`
-   - **Partial-report-eligible:** `2` (`IRFC`, `RVNL` — have active `SectorTemplateAssignment`s)
-   - **Legitimately blocked:** `2,639` (`2,637` `classification_pending` + `2` legacy pilot companies without a persisted `SectorTemplateAssignment`)
-
+*(See **T28-R1-R2** below for the current canonical live SQLite counts.)*
 
 ---
 
 ## T28-R1 — Evidence-Based Readiness & Live Source Audit (`2026-12-10`)
 
-### 1. Evidence-Based Readiness Rules (`_evaluate_company_readiness`)
+### 1. Canonical Evidence-Based Readiness Rules (`_evaluate_company_readiness`)
 
 Both `GET /api/v1/securities/companies/{company_id}/research-profile` and `GET /api/v1/securities/research-coverage-report` share `_evaluate_company_readiness()`, which classifies a company into `complete_eligible`, `partial_eligible`, or `blocked`:
 
-1. **Classification & Template Gate:** Must resolve to a verified, supported `sector_template` with an active template assignment (`non_financial_operating_company` or `lender_nbfc`). Otherwise `blocked` (`classification_pending`, `classification_awaiting_review`, `unsupported_classification`, or `template_assignment_pending`).
+1. **Classification & Active Assignment Gate:** Must resolve to a verified, supported `sector_template` (`non_financial_operating_company` or `lender_nbfc`) AND have exactly one current `SectorTemplateAssignment` (`is_current == True`) matching `template_id`. Missing, ambiguous, or mismatched assignments return `blocked` (`classification_pending`, `classification_awaiting_review`, `unsupported_classification`, `template_assignment_pending`, `missing_template_assignment`, `ambiguous_template_assignment`, or `mismatched_template_assignment`).
 2. **Complete-Report Eligibility (`complete_eligible`):** Requires all of:
-   - An eligible latest financial period (`period_end <= as_of_date`, `published_at IS NOT NULL`, `published_at <= as_of_date`, matching the template's required reporting basis or accepted consolidated/standalone scope) with non-prohibited provenance (`source_licensing_status != "prohibited"`).
+   - An eligible latest financial period (`period_end <= as_of_date`, non-null `published_at <= as_of_date`) filtered first by reporting-basis compatibility (`defn.supported_reporting_bases` and optional `reporting_basis` query parameter, preferring `defn.preferred_reporting_basis` = `consolidated` when unspecified; otherwise `incompatible_reporting_basis`).
+   - Complete financial provenance: registered `DataSource` with `licensing_status == "permitted"`, matching `SourceRetrieval` (`data_source_id == fin_src.id`, `retrieval_status == "succeeded"`), `RawPayload`, and consistent `NormalizedRecord` (`normalization_status == "normalized"`, matching `data_source_id`, `retrieval_id`, and `raw_payload_id`).
    - Required template financial line items present for that period.
-   - Complete passing `fin_quality.v1` validation results (`error`-severity checks must pass; all required period checks present).
-   - Persisted `ratios.v1` results for that period.
-   - Security-scoped unadjusted market observations (`security_id` matched when selected) with the latest bar on or before `as_of_date` within the 10-day freshness window (`<= 10` calendar days stale).
-   - At least one `calculated` valuation run matching `(company_id, security_id, financial_period_id)` with `valuation_date <= as_of_date` and `published_at IS NOT NULL` (`published_at <= as_of_date`).
-3. **Partial-Report Eligibility (`partial_eligible`):** Assigned when the classification/template gate passes, but one or more evidence gates above are incomplete or missing.
+   - Complete `fin_quality.v1` validation coverage across all `quality_rules.REQUIRED_PERIOD_RULE_IDS` scoped to `(rule_set_id, entity_type='financial_period', entity_id, financial_period_id, company_id)`, with no missing rules, no non-passing error-severity rules, and no required rules in `failed` or `insufficient_data` status.
+   - Persisted `ratios.v1` (`status == "calculated"`) results for that period.
+   - Security-scoped unadjusted `MarketObservation` (`security_id` matched when selected) with the latest bar on or before `as_of_date` within the 10-day freshness window (`<= 10` calendar days stale).
+   - At least one `calculated` `ValuationRun` matching `(company_id, security_id, financial_period_id)`, `template_id`, active `template_assignment_id`, suitable `method_id` (excluding `unsuitable` methods for the template), `valuation_date <= as_of_date` (`<= 365` days), non-null `published_at <= as_of_date`, `adjustment_policy == "unadjusted"`, and `price_date` (`<= valuation_date`, `<= as_of_date`, `<= 10` days stale, matching an unadjusted `MarketObservation` on `price_date`).
+3. **Partial-Report Eligibility (`partial_eligible`):** Assigned when the classification and active-assignment gates pass, but one or more evidence gates above are incomplete, incompatible, stale, or missing.
 
 ### 2. Source Acquisition Audit (Live Probe on `2026-12-10`)
 
@@ -122,41 +98,33 @@ Both `GET /api/v1/securities/companies/{company_id}/research-profile` and `GET /
 ### 3. Synthetic Fixture vs. Live Persisted Database Separation
 
 - **Synthetic / Isolated SQLite Validation (`backend/tests/test_t28_universal_coverage.py`):**
-  - `test_t28_nine_company_end_to_end_coverage_matrix`: `COMPLETE: 4`, `PARTIAL: 3`, `BLOCKED: 2`, `FAILED: 0` (uses synthetic seeded fixtures with explicit `as_of_date="2026-03-31"`).
+  - `test_t28_nine_company_end_to_end_coverage_matrix`: `COMPLETE: 4`, `PARTIAL: 3`, `BLOCKED: 2`, `FAILED: 0` (synthetic seeded fixtures with explicit `as_of_date="2026-03-31"`).
   - `test_t28_r1_evidence_based_readiness_edge_cases`: verifies consistent `research-profile` vs `research-coverage-report` outcomes across valid complete, missing financial inputs, stale market observations, unrelated security market observations, unrelated calculated valuation runs, failed `fin_quality.v1` checks, future `published_at > as_of_date`, unclassified, ambiguous, and unsupported-sector cases.
-- **Live Persisted Database (`backend/equityintel.db`, measured `2026-12-10` with `as_of_date=2026-12-10`):**
-  - **Total searchable companies / securities:** `2,641` / `2,644`
-  - **Classified / template-assigned companies:** `4` (`INFY`, `IREDA`, `IRFC`, `RVNL`)
-  - **Companies with financial / market data:** `2` / `2` (`INFY`, `IREDA`)
-  - **Complete-report-eligible companies:** `0` (`INFY` and `IREDA` lack complete Stage-1 valuation inputs and fresh market bars relative to `2026-12-10`)
-  - **Partial-report-eligible companies:** `4` (`INFY`, `IREDA`, `IRFC`, `RVNL`)
-  - **Legitimately blocked companies:** `2,637` (`classification_pending`)
+- **Historical Live Database Snapshot (`backend/equityintel.db`, `2026-12-10`, T28-R1 pre-R1-R2):**
+  - Under T28-R1 (before mandatory active `SectorTemplateAssignment` enforcement), live counts were `0` complete, `4` partial (`INFY`, `IREDA`, `IRFC`, `RVNL`), and `2,637` blocked. See **T28-R1-R2** below for the current canonical counts.
 
 ---
 
 ## T28-R1-R1 — Complete Evidence Validation Closure (`2026-12-10`)
 
-`_evaluate_company_readiness()` was hardened to close all remaining evidence-validation gaps:
+`_evaluate_company_readiness()` was hardened to close evidence-validation gaps:
 
 1. **Complete Financial Provenance:** Requires registered `DataSource` (`licensing_status == "permitted"`), matching `SourceRetrieval` (`data_source_id == fin_src.id`, `retrieval_status == "succeeded"`), `RawPayload`, and consistent `NormalizedRecord` (`normalization_status == "normalized"`, matching `data_source_id`, `retrieval_id`, and `raw_payload_id`).
 2. **Non-Null Publication Timestamps:** Requires non-null `published_at <= as_of_date` on both the selected `FinancialPeriod` and the qualifying `ValuationRun`.
 3. **Reporting-Basis Compatibility:** Filters temporally eligible periods by `defn.supported_reporting_bases` (and optional `reporting_basis` query parameter) before selecting the latest period, preferring `defn.preferred_reporting_basis` (`consolidated`) when unspecified, and returning `incompatible_reporting_basis` if no compatible period exists.
 4. **Complete `fin_quality.v1` Coverage:** Checks `quality_rules.REQUIRED_PERIOD_RULE_IDS` (`STR_PERIOD_DURATION`, `STR_LINE_ITEMS_PRESENT`, `FIN_IS_TOTAL_INCOME`, `FIN_IS_PROFIT_BEFORE_TAX`, `FIN_BS_ACCOUNTING_IDENTITY`, `FIN_CF_NET_CHANGE`, `PRV_LICENSING_STATUS`, `PRV_PUBLICATION_DATE`, `PRV_RETRIEVAL_STATUS`) scoped to `(rule_set_id, entity_type='financial_period', entity_id, financial_period_id, company_id)`. Rejects missing rules, any error-severity non-passing rule, or any required rule with `failed` or `insufficient_data`.
-5. **Full Valuation Compatibility:** Verifies `company_id`, `security_id`, `financial_period_id`, `template_id`, active `template_assignment_id`, suitable `method_id` (excluding `unsuitable` methods for the template), `status == "calculated"`, `valuation_date <= as_of_date` (<= 365 days), `published_at <= as_of_date`, and `price_date` (`<= valuation_date`, `<= as_of_date`, <= 10 days stale, and matching an unadjusted `MarketObservation` on `price_date`).
+5. **Full Valuation Compatibility:** Verifies `company_id`, `security_id`, `financial_period_id`, `template_id`, active `template_assignment_id`, suitable `method_id` (excluding `unsuitable` methods for the template), `status == "calculated"`, `valuation_date <= as_of_date` (`<= 365` days), `published_at <= as_of_date`, and `price_date` (`<= valuation_date`, `<= as_of_date`, `<= 10` days stale, and matching an unadjusted `MarketObservation` on `price_date`).
 6. **Targeted Validation (`test_t28_r1_r1_complete_evidence_validation_gaps`):** Verifies all 14 gap scenarios across both `/research-profile` and `/research-coverage-report`.
 
 ---
 
 ## T28-R1-R2 — Active Assignment & Valuation Price-Policy Integrity (`2026-12-10`)
 
-1. **Mandatory Active Template Assignment:** `_evaluate_company_readiness()` now requires exactly one current `SectorTemplateAssignment` (`is_current == True`) matching `template_id` (`missing_template_assignment`, `ambiguous_template_assignment`, or `mismatched_template_assignment` -> `blocked`), and requires `ValuationRun.template_assignment_id == active_assignment.id` (`incompatible_valuation_template_or_method` -> `partial_eligible`). `get_research_coverage_report()` now increments `legitimately_blocked_companies` when `_evaluate_company_readiness()` returns `"blocked"`.
-2. **Valuation Price-Policy Integrity:** `_evaluate_company_readiness()` now requires `ValuationRun.adjustment_policy == "unadjusted"` alongside matching `price_date` against an unadjusted `MarketObservation` within the 10-day freshness window (`incompatible_valuation_adjustment_policy` -> `partial_eligible`).
+1. **Mandatory Active Template Assignment:** `_evaluate_company_readiness()` requires exactly one current `SectorTemplateAssignment` (`is_current == True`) matching `template_id` (`missing_template_assignment`, `ambiguous_template_assignment`, or `mismatched_template_assignment` → `blocked`), and requires `ValuationRun.template_assignment_id == active_assignment.id` (`incompatible_valuation_template_or_method` → `partial_eligible`). `get_research_coverage_report()` increments `legitimately_blocked_companies` when `_evaluate_company_readiness()` returns `"blocked"`.
+2. **Valuation Price-Policy Integrity:** `_evaluate_company_readiness()` requires `ValuationRun.adjustment_policy == "unadjusted"` alongside matching `price_date` against an unadjusted `MarketObservation` within the 10-day freshness window (`incompatible_valuation_adjustment_policy` → `partial_eligible`).
 3. **Focused Tests (`test_t28_r1_r2_assignment_and_valuation_price_policy`):** Covers missing active assignment, wrong-template assignment, stale/different valuation assignment, `split_bonus_adjusted` valuation, `total_return_adjusted` valuation, and valid active assignment + unadjusted valuation across both `/research-profile` and `/research-coverage-report` aggregate counts.
-4. **Live Database Coverage (`backend/equityintel.db`, `as_of_date=2026-12-10`):**
+4. **Current Canonical Live Database Coverage (`backend/equityintel.db`, measured `2026-12-10`, `as_of_date=2026-12-10`):**
    - **Total searchable companies / securities:** `2,641` / `2,644`
    - **Complete-report-eligible:** `0`
-   - **Partial-report-eligible:** `2` (`IRFC`, `RVNL` — have active `SectorTemplateAssignment`s)
-   - **Legitimately blocked:** `2,639` (`2,637` `classification_pending` + `2` legacy pilot companies without a persisted `SectorTemplateAssignment`)
-
-
-
+   - **Partial-report-eligible:** `2` (`IRFC`, `RVNL` — have persisted active `SectorTemplateAssignment`s)
+   - **Legitimately blocked:** `2,639` (`2,637` `classification_pending` + `2` legacy pilot companies without a persisted active `SectorTemplateAssignment`)
