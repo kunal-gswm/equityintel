@@ -520,12 +520,19 @@ def test_t27_r1_external_import_cannot_bypass_review_and_isolates_row_evidence(
         == 422
     )
 
-    # Record-level raw evidence isolation: ALPHA must not see BETA's row
+    # Record-level raw evidence isolation: ALPHA must see its complete submitted CSV row,
+    # and must NOT see BETA's row
     alpha_cls = client.get(f"/api/v1/securities/companies/{alpha_id}/classification").json()
     beta_cls = client.get(f"/api/v1/securities/companies/{beta_id}/classification").json()
-    assert alpha_cls["raw_reported_text"] == "ALPHA_ONLY_ROW"
+    assert alpha_cls["classification_source"] == "batch_import"
+    assert alpha_cls["source_classification_text"] == "ALPHA_ONLY_ROW"
+    assert alpha_cls["submitted_record"]["ISIN"] == "INE111A01011"
+    assert alpha_cls["submitted_record"]["SOURCE_REFERENCE"] == "csv-row-1"
+    assert "ALPHA_ONLY_ROW" in (alpha_cls["raw_reported_text"] or "")
+    assert "INE111A01011" in (alpha_cls["raw_reported_text"] or "")
     assert "BETA_ONLY_ROW" not in (alpha_cls["raw_reported_text"] or "")
-    assert beta_cls["raw_reported_text"] == "BETA_ONLY_ROW"
+    assert beta_cls["submitted_record"]["ISIN"] == "INE222A01012"
+    assert "BETA_ONLY_ROW" in (beta_cls["raw_reported_text"] or "")
     assert "ALPHA_ONLY_ROW" not in (beta_cls["raw_reported_text"] or "")
 
     # Analyst approval unlocks research_ready and report generation
@@ -668,13 +675,63 @@ def test_t27_r2_analyst_label_in_batch_requires_review_and_dry_run_is_readonly(
         == 422
     )
 
-    # JSON submitted_record is preserved accurately on NormalizedRecord
+    # JSON submitted_record is preserved accurately on NormalizedRecord and batch source
+    # is NOT attributed to Analyst Reviewed Classification
+    from app.securities.enrichment import BATCH_IMPORT_SOURCE_NAME
+
     norm_rec = db.scalars(
         select(NormalizedRecord).where(NormalizedRecord.record_domain == "company_classification")
     ).first()
     assert norm_rec is not None
+    batch_source = db.get(DataSource, norm_rec.data_source_id)
+    assert batch_source is not None
+    assert batch_source.provider_name == BATCH_IMPORT_SOURCE_NAME
+    assert norm_rec.normalized_data_json["classification_source"] == "batch_import"
+    assert norm_rec.normalized_data_json["submitted_classification_source"] == "analyst_reviewed"
     assert norm_rec.normalized_data_json["source_input_format"] == "json"
     assert norm_rec.normalized_data_json["submitted_record"]["isin"] == "INE333A01013"
     assert norm_rec.normalized_data_json["review_status"] == "pending_review"
+
+    # Incompatible data_source_id (e.g. MARKET_DATA or Analyst Reviewed Classification)
+    # is rejected before any persistent writes
+    incompat_src = DataSource(
+        provider_name="Incompatible Market Feed",
+        source_type="MARKET_DATA",
+        licensing_status="permitted",
+    )
+    db.add(incompat_src)
+    db.commit()
+    incompat_resp = client.post(
+        "/api/v1/securities/enrichment/batches",
+        json={
+            "data_source_id": str(incompat_src.id),
+            "records": [
+                {
+                    "isin": "INE333A01013",
+                    "sector": "Industrials",
+                    "industry": "Manufacturing",
+                    "classification_source": "exchange_disclosure",
+                    "source_reference": "incompat",
+                }
+            ],
+        },
+    )
+    assert incompat_resp.status_code == 422
+
+    # Explicit analyst review records reviewer and creates matching assignment
+    approved_gamma = client.post(
+        f"/api/v1/securities/companies/{gamma_id}/classification/review",
+        json={
+            "decision": "approve",
+            "reviewed_by": "senior_analyst",
+            "effective_date": "2026-03-01",
+            "assign_template": True,
+        },
+    )
+    assert approved_gamma.status_code == 200
+    assert approved_gamma.json()["reviewed_by"] == "senior_analyst"
+    assert approved_gamma.json()["classification_source"] == "analyst_reviewed"
+    assert approved_gamma.json()["onboarding_state"] == "research_ready"
+    assert approved_gamma.json()["applicable_template_id"] == "non_financial_operating_company"
 
 

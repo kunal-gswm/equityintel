@@ -2,7 +2,7 @@
 
 import re
 from datetime import date, datetime
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -280,6 +280,7 @@ ClassificationSourceKind = Literal[
     "external_filing",
     "exchange_disclosure",
     "analyst_reviewed",
+    "batch_import",
     "legacy_company_record",
 ]
 OnboardingState = Literal[
@@ -379,6 +380,8 @@ class CompanyClassificationRead(BaseModel):
     reviewed_by: str | None
     review_notes: str | None
     raw_reported_text: str | None = None
+    submitted_record: dict[str, Any] | None = None
+    source_classification_text: str | None = None
     applicable_template_id: str | None
     applicable_template_name: str | None
     assignment_status: AssignmentStatus

@@ -213,9 +213,15 @@ export function CompanyOnboardingPanel({
               <span className="mono">{classification.review_status}</span>
             </span>
           </div>
+          {classification.source_classification_text && (
+            <p className="muted-text">
+              <strong>Source Classification Text:</strong>{" "}
+              <span className="mono">{classification.source_classification_text}</span>
+            </p>
+          )}
           {classification.raw_reported_text && (
             <p className="muted-text">
-              <strong>Reported Classification:</strong>{" "}
+              <strong>Submitted Record Evidence:</strong>{" "}
               <span className="mono">{classification.raw_reported_text}</span>
             </p>
           )}

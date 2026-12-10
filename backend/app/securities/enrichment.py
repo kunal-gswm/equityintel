@@ -15,9 +15,7 @@ from app.provenance.service import compute_sha256
 from app.sector_templates.models import SectorTemplateAssignment
 from app.securities.classification import (
     ANALYST_CLASSIFICATION_SOURCE,
-    DISCLOSURE_CLASSIFICATION_SOURCE,
     _deactivate_current_assignments,
-    _get_or_create_classification_source,
     _match_exact_templates,
     _validate_source_licensing,
 )
@@ -35,6 +33,8 @@ from app.securities.schemas import (
     OnboardingState,
 )
 from app.securities.service import NotFoundError, ValidationDomainError
+
+BATCH_IMPORT_SOURCE_NAME = "Controlled Classification Batch Import"
 
 
 def _latest_classification_map(db: Session) -> dict[UUID, dict[str, Any]]:
@@ -295,7 +295,6 @@ def _parse_enrichment_csv(
 def _resolve_classification_source_for_batch(
     db: Session,
     *,
-    classification_source: str,
     data_source_id: UUID | None,
     dry_run: bool,
 ) -> DataSource | None:
@@ -304,25 +303,43 @@ def _resolve_classification_source_for_batch(
         if source is None:
             raise NotFoundError(f"data_source {data_source_id} not found")
         _validate_source_licensing(source)
+        if source.provider_name == ANALYST_CLASSIFICATION_SOURCE or source.source_type not in {
+            "REFERENCE_MASTER",
+            "EXCHANGE_FILING",
+            "OTHER",
+        }:
+            raise ValidationDomainError(
+                f"data_source '{source.provider_name}' (source_type='{source.source_type}') "
+                "is not compatible with controlled classification batch import"
+            )
         return source
 
-    if dry_run:
-        is_analyst = classification_source == "analyst_reviewed"
-        provider_name = (
-            ANALYST_CLASSIFICATION_SOURCE if is_analyst else DISCLOSURE_CLASSIFICATION_SOURCE
-        )
-        existing = db.scalars(
-            select(DataSource).where(DataSource.provider_name == provider_name)
-        ).first()
-        if existing is not None:
-            _validate_source_licensing(existing)
+    existing = db.scalars(
+        select(DataSource).where(DataSource.provider_name == BATCH_IMPORT_SOURCE_NAME)
+    ).first()
+    if existing is not None:
+        _validate_source_licensing(existing)
         return existing
 
-    return _get_or_create_classification_source(
-        db,
-        classification_source=classification_source,
-        data_source_id=None,
+    if dry_run:
+        return None
+
+    source = DataSource(
+        provider_name=BATCH_IMPORT_SOURCE_NAME,
+        source_type="REFERENCE_MASTER",
+        licensing_status="restricted",
+        terms_reference=(
+            "Caller-supplied classification batch import; unverified until explicit analyst review."
+        ),
+        description=(
+            "Source registry entry for controlled CSV/JSON company classification batch imports."
+        ),
+        is_active=True,
     )
+    db.add(source)
+    db.commit()
+    db.refresh(source)
+    return source
 
 
 def run_batch_enrichment(
@@ -350,10 +367,8 @@ def run_batch_enrichment(
             f"got {sorted(distinct_sources)}"
         )
 
-    dominant_source_kind = next(iter(distinct_sources))
     source = _resolve_classification_source_for_batch(
         db,
-        classification_source=dominant_source_kind,
         data_source_id=payload.data_source_id,
         dry_run=payload.dry_run,
     )
@@ -660,19 +675,19 @@ def run_batch_enrichment(
         ):
             company.sector = sector
             company.industry = industry
-            row_raw_evidence = rec.source_classification_text or json.dumps(
-                submitted_row, sort_keys=True
-            )
+            row_raw_evidence = json.dumps(submitted_row, sort_keys=True)
             norm_data = {
                 "company_id": str(cid),
                 "sector": sector,
                 "industry": industry,
                 "classification_status": cls_status,
                 "review_status": rev_status,
-                "classification_source": rec.classification_source,
+                "classification_source": "batch_import",
+                "submitted_classification_source": rec.classification_source,
                 "effective_date": eff_date.isoformat(),
                 "reviewed_by": None,
                 "review_notes": rec.source_classification_text,
+                "source_classification_text": rec.source_classification_text,
                 "source_input_format": input_format,
                 "source_row_number": idx,
                 "submitted_record": submitted_row,

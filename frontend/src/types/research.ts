@@ -164,6 +164,7 @@ export type ClassificationSourceKind =
   | "external_filing"
   | "exchange_disclosure"
   | "analyst_reviewed"
+  | "batch_import"
   | "legacy_company_record";
 
 export type OnboardingState =
@@ -198,6 +199,7 @@ export interface CompanyClassificationRead {
   reviewed_by: string | null;
   review_notes: string | null;
   raw_reported_text?: string | null;
+  source_classification_text?: string | null;
   applicable_template_id: string | null;
   applicable_template_name: string | null;
   assignment_status: AssignmentStatus;

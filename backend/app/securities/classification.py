@@ -153,6 +153,16 @@ def _build_classification_read(
         else:
             raw_payload_obj = db.get(RawPayload, raw_payload_id) if raw_payload_id else None
             raw_reported_text = raw_payload_obj.raw_content if raw_payload_obj else None
+        submitted_record = (
+            data.get("submitted_record")
+            if isinstance(data.get("submitted_record"), dict)
+            else None
+        )
+        source_classification_text = (
+            data.get("source_classification_text")
+            if isinstance(data.get("source_classification_text"), str)
+            else None
+        )
         norm_id = latest_rec.id
     else:
         source_ref = None
@@ -161,6 +171,8 @@ def _build_classification_read(
         retrieval_id = None
         raw_payload_id = None
         raw_reported_text = None
+        submitted_record = None
+        source_classification_text = None
         norm_id = None
         reviewed_by = None
         review_notes = None
@@ -262,6 +274,8 @@ def _build_classification_read(
         reviewed_by=reviewed_by,
         review_notes=review_notes,
         raw_reported_text=raw_reported_text,
+        submitted_record=submitted_record,
+        source_classification_text=source_classification_text,
         applicable_template_id=applicable_id,
         applicable_template_name=applicable_name,
         assignment_status=assignment_status,
