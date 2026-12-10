@@ -247,20 +247,31 @@ def test_t28_nine_company_end_to_end_coverage_matrix(
     src, ret, norm = _seed_provenance(db, "T28 Pilot & Fixture Exchange Filings")
 
     lender_items = [
+        ("income_statement", "revenue_from_operations", Decimal("9000"), "crores"),
+        ("income_statement", "other_income", Decimal("500"), "crores"),
+        ("income_statement", "total_income", Decimal("9500"), "crores"),
+        ("income_statement", "total_expenses", Decimal("6500"), "crores"),
         ("income_statement", "net_interest_income", Decimal("5000"), "crores"),
         ("income_statement", "profit_before_tax", Decimal("3000"), "crores"),
         ("income_statement", "profit_after_tax", Decimal("2250"), "crores"),
         ("balance_sheet", "total_assets", Decimal("120000"), "crores"),
         ("balance_sheet", "total_liabilities", Decimal("100000"), "crores"),
         ("balance_sheet", "total_equity", Decimal("20000"), "crores"),
+        ("balance_sheet", "total_equity_and_liabilities", Decimal("120000"), "crores"),
         ("balance_sheet", "closing_diluted_shares", Decimal("200"), "crores"),
         ("balance_sheet", "gross_npa", Decimal("1.5"), "percentage"),
         ("balance_sheet", "net_npa", Decimal("0.6"), "percentage"),
         ("balance_sheet", "capital_adequacy_ratio", Decimal("18.5"), "percentage"),
+        ("cash_flow", "operating_cash_flow", Decimal("4000"), "crores"),
+        ("cash_flow", "investing_cash_flow", Decimal("-1500"), "crores"),
+        ("cash_flow", "financing_cash_flow", Decimal("-1500"), "crores"),
+        ("cash_flow", "net_change_in_cash", Decimal("1000"), "crores"),
     ]
     operating_items = [
         ("income_statement", "revenue_from_operations", Decimal("150000"), "crores"),
+        ("income_statement", "other_income", Decimal("2000"), "crores"),
         ("income_statement", "total_income", Decimal("152000"), "crores"),
+        ("income_statement", "total_expenses", Decimal("113000"), "crores"),
         ("income_statement", "ebit", Decimal("38000"), "crores"),
         ("income_statement", "profit_before_tax", Decimal("39000"), "crores"),
         ("income_statement", "profit_after_tax", Decimal("29000"), "crores"),
@@ -268,9 +279,12 @@ def test_t28_nine_company_end_to_end_coverage_matrix(
         ("balance_sheet", "total_assets", Decimal("130000"), "crores"),
         ("balance_sheet", "total_liabilities", Decimal("45000"), "crores"),
         ("balance_sheet", "total_equity", Decimal("85000"), "crores"),
+        ("balance_sheet", "total_equity_and_liabilities", Decimal("130000"), "crores"),
         ("balance_sheet", "total_debt", Decimal("5000"), "crores"),
         ("balance_sheet", "closing_diluted_shares", Decimal("400"), "crores"),
         ("cash_flow", "operating_cash_flow", Decimal("32000"), "crores"),
+        ("cash_flow", "investing_cash_flow", Decimal("-14500"), "crores"),
+        ("cash_flow", "financing_cash_flow", Decimal("-15000"), "crores"),
         ("cash_flow", "net_change_in_cash", Decimal("2500"), "crores"),
     ]
 
@@ -450,7 +464,9 @@ def test_t28_r1_evidence_based_readiness_edge_cases(
     src, ret, norm = _seed_provenance(db, "T28-R1 Edge Case Filings")
     op_items = [
         ("income_statement", "revenue_from_operations", Decimal("10000"), "crores"),
+        ("income_statement", "other_income", Decimal("200"), "crores"),
         ("income_statement", "total_income", Decimal("10200"), "crores"),
+        ("income_statement", "total_expenses", Decimal("7600"), "crores"),
         ("income_statement", "ebit", Decimal("2500"), "crores"),
         ("income_statement", "profit_before_tax", Decimal("2600"), "crores"),
         ("income_statement", "profit_after_tax", Decimal("2000"), "crores"),
@@ -458,9 +474,12 @@ def test_t28_r1_evidence_based_readiness_edge_cases(
         ("balance_sheet", "total_assets", Decimal("12000"), "crores"),
         ("balance_sheet", "total_liabilities", Decimal("4000"), "crores"),
         ("balance_sheet", "total_equity", Decimal("8000"), "crores"),
+        ("balance_sheet", "total_equity_and_liabilities", Decimal("12000"), "crores"),
         ("balance_sheet", "total_debt", Decimal("500"), "crores"),
         ("balance_sheet", "closing_diluted_shares", Decimal("100"), "crores"),
         ("cash_flow", "operating_cash_flow", Decimal("2100"), "crores"),
+        ("cash_flow", "investing_cash_flow", Decimal("-900"), "crores"),
+        ("cash_flow", "financing_cash_flow", Decimal("-900"), "crores"),
         ("cash_flow", "net_change_in_cash", Decimal("300"), "crores"),
     ]
 
@@ -584,7 +603,7 @@ def test_t28_r1_evidence_based_readiness_edge_cases(
         params={"security_id": str(fut_s), "as_of_date": "2026-03-31"},
     ).json()
     assert fut_prof["expected_report_outcome"] == "partial_eligible"
-    assert any("missing_financial_period" in r for r in fut_prof["report_readiness_notes"])
+    assert any("future_financial_publication_date" in r for r in fut_prof["report_readiness_notes"])
 
     # 6. Blocked states: unclassified, ambiguous, unsupported
     for bc in (unclass_c, ambig_c, unsup_c):
@@ -606,3 +625,320 @@ def test_t28_r1_evidence_based_readiness_edge_cases(
     assert cov["partial_report_eligible_companies"] == 3
     assert cov["legitimately_blocked_companies"] == 3
 
+
+def test_t28_r1_r1_complete_evidence_validation_gaps(
+    db_and_client: tuple[Session, TestClient],
+    monkeypatch,
+) -> None:
+    """Verify all 14 T28-R1-R1 evidence-validation gaps across profile & coverage endpoints."""
+    from sqlalchemy import delete, select
+
+    from app.quality import rules as quality_rules
+    from app.quality.models import ValidationResult
+    from app.valuations.models import ValuationRun
+
+    db, client = db_and_client
+
+    # Register 14 isolated test companies (13 operating + 1 lender for incompatible-method test)
+    symbols = [f"GAP{i:02d}" for i in range(1, 15)]
+    nse_lines = ["SYMBOL,NAME OF COMPANY, SERIES, DATE OF LISTING, ISIN NUMBER"]
+    for idx, sym in enumerate(symbols, start=1):
+        nse_lines.append(f"{sym},Gap Test Co {idx} Limited,EQ,01-JAN-2020,INE2{idx:02d}A01011")
+    ingest_security_master(
+        db, SecurityMasterIngestRequest(exchange="NSE", csv_content="\n".join(nse_lines))
+    )
+
+    def _ids(sym: str) -> tuple[UUID, UUID]:
+        m = client.get("/api/v1/securities/search", params={"q": sym}).json()["matches"][0]
+        return UUID(m["company_id"]), UUID(m["security_id"])
+
+    cos = {sym: _ids(sym) for sym in symbols}
+    for sym, (cid, _) in cos.items():
+        sec, ind = (
+            ("Financial Services", "NBFC")
+            if sym == "GAP12"
+            else ("Information Technology", "IT Services")
+        )
+        r = client.post(
+            f"/api/v1/securities/companies/{cid}/classification",
+            json={
+                "sector": sec,
+                "industry": ind,
+                "classification_source": "analyst_reviewed",
+                "effective_date": "2026-01-01",
+                "auto_assign_template": True,
+            },
+        )
+        assert r.status_code == 201
+
+    op_items = [
+        ("income_statement", "revenue_from_operations", Decimal("10000"), "crores"),
+        ("income_statement", "other_income", Decimal("200"), "crores"),
+        ("income_statement", "total_income", Decimal("10200"), "crores"),
+        ("income_statement", "total_expenses", Decimal("7600"), "crores"),
+        ("income_statement", "ebit", Decimal("2500"), "crores"),
+        ("income_statement", "profit_before_tax", Decimal("2600"), "crores"),
+        ("income_statement", "profit_after_tax", Decimal("2000"), "crores"),
+        ("income_statement", "weighted_average_diluted_shares", Decimal("100"), "crores"),
+        ("balance_sheet", "total_assets", Decimal("12000"), "crores"),
+        ("balance_sheet", "total_liabilities", Decimal("4000"), "crores"),
+        ("balance_sheet", "total_equity", Decimal("8000"), "crores"),
+        ("balance_sheet", "total_equity_and_liabilities", Decimal("12000"), "crores"),
+        ("balance_sheet", "total_debt", Decimal("500"), "crores"),
+        ("balance_sheet", "closing_diluted_shares", Decimal("100"), "crores"),
+        ("cash_flow", "operating_cash_flow", Decimal("2100"), "crores"),
+        ("cash_flow", "investing_cash_flow", Decimal("-900"), "crores"),
+        ("cash_flow", "financing_cash_flow", Decimal("-900"), "crores"),
+        ("cash_flow", "net_change_in_cash", Decimal("300"), "crores"),
+    ]
+    lender_items = [
+        ("income_statement", "revenue_from_operations", Decimal("9000"), "crores"),
+        ("income_statement", "other_income", Decimal("500"), "crores"),
+        ("income_statement", "total_income", Decimal("9500"), "crores"),
+        ("income_statement", "total_expenses", Decimal("6500"), "crores"),
+        ("income_statement", "net_interest_income", Decimal("5000"), "crores"),
+        ("income_statement", "profit_before_tax", Decimal("3000"), "crores"),
+        ("income_statement", "profit_after_tax", Decimal("2250"), "crores"),
+        ("balance_sheet", "total_assets", Decimal("120000"), "crores"),
+        ("balance_sheet", "total_liabilities", Decimal("100000"), "crores"),
+        ("balance_sheet", "total_equity", Decimal("20000"), "crores"),
+        ("balance_sheet", "total_equity_and_liabilities", Decimal("120000"), "crores"),
+        ("balance_sheet", "closing_diluted_shares", Decimal("200"), "crores"),
+        ("balance_sheet", "gross_npa", Decimal("1.5"), "percentage"),
+        ("balance_sheet", "net_npa", Decimal("0.6"), "percentage"),
+        ("balance_sheet", "capital_adequacy_ratio", Decimal("18.5"), "percentage"),
+        ("cash_flow", "operating_cash_flow", Decimal("4000"), "crores"),
+        ("cash_flow", "investing_cash_flow", Decimal("-1500"), "crores"),
+        ("cash_flow", "financing_cash_flow", Decimal("-1500"), "crores"),
+        ("cash_flow", "net_change_in_cash", Decimal("1000"), "crores"),
+    ]
+
+    src_ok, ret_ok, norm_ok = _seed_provenance(db, "T28-R1-R1 Permitted Source")
+
+    def _seed_complete_baseline(
+        sym: str, *, items=op_items, method="pe"
+    ) -> tuple[UUID, UUID, UUID]:
+        cid, sid = cos[sym]
+        _seed_market_bar(
+            db, security_id=sid, src=src_ok, ret=ret_ok, norm=norm_ok, close_price=Decimal("500")
+        )
+        pid = _seed_financials(
+            db, company_id=cid, src=src_ok, ret=ret_ok, norm=norm_ok, items=items
+        )
+        assert client.post(f"/api/v1/quality/financial-periods/{pid}/validate").status_code == 200
+        assert client.post(f"/api/v1/ratios/financial-periods/{pid}/calculate").status_code == 200
+        val = client.post(
+            f"/api/v1/valuations/companies/{cid}/calculate",
+            json={"method_id": method, "valuation_date": "2026-03-31", "security_id": str(sid)},
+        )
+        assert val.status_code == 201
+        assert val.json()["status"] == "calculated"
+        return cid, sid, pid
+
+    # 14. Valid fully evidenced company (GAP14)
+    c14, s14, _ = _seed_complete_baseline("GAP14")
+
+    # 3. Retrieval linked to a different DataSource (GAP03)
+    src_other = DataSource(
+        provider_name="Other Source",
+        source_type="EXCHANGE_FILING",
+        licensing_status="permitted",
+        is_active=True,
+    )
+    db.add(src_other)
+    db.flush()
+    ret_other_src = SourceRetrieval(
+        data_source_id=src_other.id,
+        retrieved_at=datetime.now(UTC),
+        published_at=datetime(2026, 2, 15, tzinfo=UTC),
+        retrieval_status="succeeded",
+        source_reference="ref:other",
+        payload_checksum="b" * 64,
+    )
+    db.add(ret_other_src)
+    db.flush()
+    raw_other_src = RawPayload(
+        retrieval_id=ret_other_src.id,
+        content_type="application/json",
+        raw_content="{}",
+        payload_checksum="b" * 64,
+        byte_size=2,
+    )
+    db.add(raw_other_src)
+    db.flush()
+    norm_other_src = NormalizedRecord(
+        data_source_id=src_ok.id,
+        retrieval_id=ret_other_src.id,
+        raw_payload_id=raw_other_src.id,
+        record_domain="financial_statement",
+        transformation_id="t28.fixture.v1",
+        transformed_at=datetime.now(UTC),
+        normalization_status="normalized",
+        normalized_data_json={},
+    )
+    db.add(norm_other_src)
+    db.flush()
+    c3, s3 = cos["GAP03"]
+    _seed_market_bar(
+        db, security_id=s3, src=src_ok, ret=ret_ok, norm=norm_ok, close_price=Decimal("500")
+    )
+    p3 = _seed_financials(
+        db, company_id=c3, src=src_ok, ret=ret_other_src, norm=norm_other_src, items=op_items
+    )
+    client.post(f"/api/v1/quality/financial-periods/{p3}/validate")
+    client.post(f"/api/v1/ratios/financial-periods/{p3}/calculate")
+    client.post(
+        f"/api/v1/valuations/companies/{c3}/calculate",
+        json={"method_id": "pe", "valuation_date": "2026-03-31", "security_id": str(s3)},
+    )
+
+    # 4. Unknown licensing (GAP04) & 5. Prohibited licensing (GAP05)
+    for sym, lic in (("GAP04", "unknown"), ("GAP05", "prohibited")):
+        s_bad, r_bad, n_bad = _seed_provenance(db, f"Src-{sym}")
+        s_bad.licensing_status = lic
+        db.flush()
+        cx, sx = cos[sym]
+        _seed_market_bar(
+            db, security_id=sx, src=src_ok, ret=ret_ok, norm=norm_ok, close_price=Decimal("500")
+        )
+        px = _seed_financials(db, company_id=cx, src=s_bad, ret=r_bad, norm=n_bad, items=op_items)
+        client.post(f"/api/v1/quality/financial-periods/{px}/validate")
+        client.post(f"/api/v1/ratios/financial-periods/{px}/calculate")
+        client.post(
+            f"/api/v1/valuations/companies/{cx}/calculate",
+            json={"method_id": "pe", "valuation_date": "2026-03-31", "security_id": str(sx)},
+        )
+
+    # 6. Missing financial-period publication timestamp (GAP06)
+    c6, s6, p6 = _seed_complete_baseline("GAP06")
+    db.get(FinancialPeriod, p6).published_at = None
+    db.commit()
+
+    # 7. Missing valuation publication timestamp (GAP07)
+    c7, s7, p7 = _seed_complete_baseline("GAP07")
+    v7 = db.scalars(select(ValuationRun).where(ValuationRun.company_id == c7)).first()
+    v7.published_at = None
+    db.commit()
+
+    # 8. Future valuation publication timestamp (GAP08)
+    c8, s8, p8 = _seed_complete_baseline("GAP08")
+    v8 = db.scalars(select(ValuationRun).where(ValuationRun.company_id == c8)).first()
+    v8.published_at = datetime(2026, 4, 15, tzinfo=UTC)
+    db.commit()
+
+    # 9. Incompatible reporting basis (GAP09): standalone period exists, consolidated requested
+    c9, s9, p9 = _seed_complete_baseline("GAP09")
+    db.get(FinancialPeriod, p9).reporting_basis = "standalone"
+    db.commit()
+
+    # 10. Missing required quality rule result (GAP10)
+    c10, s10, p10 = _seed_complete_baseline("GAP10")
+    db.execute(
+        delete(ValidationResult).where(
+            ValidationResult.financial_period_id == p10,
+            ValidationResult.rule_id == quality_rules.FIN_CF_NET_CHANGE,
+        )
+    )
+    db.commit()
+
+    # 11. Required quality rule with insufficient_data (GAP11)
+    c11, s11, p11 = _seed_complete_baseline("GAP11")
+    vr11 = db.scalars(
+        select(ValidationResult).where(
+            ValidationResult.financial_period_id == p11,
+            ValidationResult.rule_id == quality_rules.FIN_CF_NET_CHANGE,
+        )
+    ).first()
+    vr11.status = "insufficient_data"
+    db.commit()
+
+    # 12. Valuation with incompatible template or method (GAP12): lender with mismatched template_id
+    c12, s12, p12 = _seed_complete_baseline("GAP12", items=lender_items, method="pb")
+    v12 = db.scalars(select(ValuationRun).where(ValuationRun.company_id == c12)).first()
+    v12.template_id = "non_financial_operating_company"
+    db.commit()
+
+    # 13. Valuation with stale/incompatible price_date (GAP13)
+    c13, s13, p13 = _seed_complete_baseline("GAP13")
+    v13 = db.scalars(select(ValuationRun).where(ValuationRun.company_id == c13)).first()
+    v13.price_date = date(2026, 1, 5)
+    db.commit()
+
+    # Check 3..13 via API
+    checks = [
+        (c3, s3, None, "mismatched_source_retrieval"),
+        (cos["GAP04"][0], cos["GAP04"][1], None, "unpermitted_licensing"),
+        (cos["GAP05"][0], cos["GAP05"][1], None, "prohibited_licensing"),
+        (c6, s6, None, "missing_financial_publication_date"),
+        (c7, s7, None, "invalid_valuation_publication_date"),
+        (c8, s8, None, "invalid_valuation_publication_date"),
+        (c9, s9, "consolidated", "incompatible_reporting_basis"),
+        (c10, s10, None, "missing_quality_validation"),
+        (c11, s11, None, "insufficient_quality_validation"),
+        (c12, s12, None, "incompatible_valuation_template_or_method"),
+        (c13, s13, None, "stale_or_incompatible_valuation_price_date"),
+    ]
+    for cid, sid, basis, expected_prefix in checks:
+        params = {"security_id": str(sid), "as_of_date": "2026-03-31"}
+        if basis is not None:
+            params["reporting_basis"] = basis
+        prof = client.get(
+            f"/api/v1/securities/companies/{cid}/research-profile",
+            params=params,
+        ).json()
+        assert prof["expected_report_outcome"] == "partial_eligible"
+        assert any(expected_prefix in note for note in prof["report_readiness_notes"]), (
+            f"Expected '{expected_prefix}' in {prof['report_readiness_notes']}"
+        )
+
+    # 14. Valid company remains complete_eligible
+    prof14 = client.get(
+        f"/api/v1/securities/companies/{c14}/research-profile",
+        params={"security_id": str(s14), "as_of_date": "2026-03-31"},
+    ).json()
+    assert prof14["expected_report_outcome"] == "complete_eligible"
+    assert prof14["report_readiness_notes"] == []
+
+    # 1 & 2. Missing DataSource (GAP01) & Missing SourceRetrieval (GAP02)
+    c1, s1, _ = _seed_complete_baseline("GAP01")
+    c2, s2, _ = _seed_complete_baseline("GAP02")
+    orig_get = Session.get
+
+    def _missing_ds_get(self, entity, ident, *args, **kwargs):
+        if entity is DataSource and ident == src_ok.id:
+            return None
+        return orig_get(self, entity, ident, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Session, "get", _missing_ds_get)
+        p_ds = client.get(
+            f"/api/v1/securities/companies/{c1}/research-profile",
+            params={"security_id": str(s1), "as_of_date": "2026-03-31"},
+        ).json()
+        assert p_ds["expected_report_outcome"] == "partial_eligible"
+        assert any("missing_data_source" in n for n in p_ds["report_readiness_notes"])
+
+    def _missing_ret_get(self, entity, ident, *args, **kwargs):
+        if entity is SourceRetrieval and ident == ret_ok.id:
+            return None
+        return orig_get(self, entity, ident, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Session, "get", _missing_ret_get)
+        p_ret = client.get(
+            f"/api/v1/securities/companies/{c2}/research-profile",
+            params={"security_id": str(s2), "as_of_date": "2026-03-31"},
+        ).json()
+        assert p_ret["expected_report_outcome"] == "partial_eligible"
+        assert any("missing_source_retrieval" in n for n in p_ret["report_readiness_notes"])
+
+    # Universe coverage report consistency:
+    # Complete = GAP01, GAP02, GAP09 (default basis allows standalone), GAP14 = 4
+    # Partial = GAP03, GAP04, GAP05, GAP06, GAP07, GAP08, GAP10, GAP11, GAP12, GAP13 = 10
+    cov = client.get(
+        "/api/v1/securities/research-coverage-report",
+        params={"as_of_date": "2026-03-31"},
+    ).json()
+    assert cov["complete_report_eligible_companies"] == 4
+    assert cov["partial_report_eligible_companies"] == 10
+    assert cov["legitimately_blocked_companies"] == 0

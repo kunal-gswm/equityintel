@@ -86,6 +86,8 @@ class SectorTemplateDefinition:
     required_input_data: tuple[str, ...]
     known_limitations: tuple[str, ...]
     change_history: tuple[TemplateChangeEntry, ...]
+    supported_reporting_bases: tuple[str, ...] = ("consolidated", "standalone")
+    preferred_reporting_basis: str = "consolidated"
 
 
 METRIC_REGISTRY: dict[str, TemplateMetricSpec] = {

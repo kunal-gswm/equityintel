@@ -840,6 +840,7 @@ def _evaluate_company_readiness(
     blocking_reason: str | None,
     target_security_id: UUID | None = None,
     as_of_date: date | None = None,
+    reporting_basis: str | None = None,
 ) -> tuple[str, list[str]]:
     """Shared evidence-based readiness evaluator for profile and universe coverage endpoints."""
     from app.financials.models import FinancialPeriod
@@ -877,7 +878,7 @@ def _evaluate_company_readiness(
     else:
         scoped_sec_ids = company_sec_ids
 
-    # 2. Eligible financial period on or before as_of_date
+    # 2. Eligible financial period on or before as_of_date with verified publication & basis
     periods = list(
         db.scalars(
             select(FinancialPeriod)
@@ -885,28 +886,108 @@ def _evaluate_company_readiness(
             .order_by(FinancialPeriod.period_end.desc(), FinancialPeriod.created_at.desc())
         ).all()
     )
-    eligible_period: FinancialPeriod | None = None
-    for p in periods:
-        if p.period_end <= resolved_date and (
-            p.published_at is None or p.published_at.date() <= resolved_date
-        ):
-            eligible_period = p
-            break
-
-    if eligible_period is None:
-        reasons.append(
-            "missing_financial_period: No eligible financial period on or before as_of_date."
+    temporally_eligible = [
+        p
+        for p in periods
+        if p.period_end <= resolved_date
+        and p.published_at is not None
+        and p.published_at.date() <= resolved_date
+    ]
+    if reporting_basis is not None:
+        allowed_bases = (
+            (reporting_basis,) if reporting_basis in defn.supported_reporting_bases else ()
         )
     else:
-        # 3. Provenance check on financial period
-        fin_src = db.get(DataSource, eligible_period.data_source_id)
-        fin_ret = db.get(SourceRetrieval, eligible_period.retrieval_id)
-        if (fin_src and fin_src.licensing_status == "prohibited") or (
-            fin_ret and fin_ret.retrieval_status == "failed"
+        allowed_bases = defn.supported_reporting_bases
+
+    basis_compatible = [p for p in temporally_eligible if p.reporting_basis in allowed_bases]
+    eligible_period: FinancialPeriod | None = None
+    if basis_compatible:
+        if reporting_basis is None:
+            preferred = [
+                p for p in basis_compatible if p.reporting_basis == defn.preferred_reporting_basis
+            ]
+            eligible_period = preferred[0] if preferred else basis_compatible[0]
+        else:
+            eligible_period = basis_compatible[0]
+
+    if eligible_period is None:
+        if temporally_eligible:
+            reasons.append(
+                "incompatible_reporting_basis: No eligible financial period matches the "
+                "required reporting basis."
+            )
+        elif any(p.period_end <= resolved_date and p.published_at is None for p in periods):
+            reasons.append(
+                "missing_financial_publication_date: Financial period published_at is missing."
+            )
+        elif any(
+            p.period_end <= resolved_date
+            and p.published_at is not None
+            and p.published_at.date() > resolved_date
+            for p in periods
         ):
             reasons.append(
-                "invalid_financial_provenance: Financial period source is prohibited or "
-                "retrieval failed."
+                "future_financial_publication_date: Financial period published_at is after "
+                "as_of_date."
+            )
+        else:
+            reasons.append(
+                "missing_financial_period: No eligible financial period on or before as_of_date."
+            )
+    else:
+        # 3. Complete provenance check on financial period
+        fin_src = db.get(DataSource, eligible_period.data_source_id)
+        fin_ret = db.get(SourceRetrieval, eligible_period.retrieval_id)
+        fin_raw = db.scalar(
+            select(RawPayload).where(RawPayload.retrieval_id == eligible_period.retrieval_id)
+        )
+        fin_norm = db.get(NormalizedRecord, eligible_period.normalized_record_id)
+
+        if fin_src is None:
+            reasons.append(
+                "missing_data_source: Financial period DataSource record is missing."
+            )
+        elif fin_src.licensing_status == "prohibited":
+            reasons.append(
+                "prohibited_licensing: Financial period DataSource licensing is prohibited."
+            )
+        elif fin_src.licensing_status != "permitted":
+            reasons.append(
+                "unpermitted_licensing: Financial period DataSource licensing is "
+                f"'{fin_src.licensing_status}', expected 'permitted'."
+            )
+
+        if fin_ret is None:
+            reasons.append(
+                "missing_source_retrieval: Financial period SourceRetrieval record is missing."
+            )
+        else:
+            if fin_src is not None and fin_ret.data_source_id != fin_src.id:
+                reasons.append(
+                    "mismatched_source_retrieval: Financial period retrieval belongs to a "
+                    "different DataSource."
+                )
+            if fin_ret.retrieval_status != "succeeded":
+                reasons.append(
+                    "failed_source_retrieval: Financial period retrieval status is "
+                    f"'{fin_ret.retrieval_status}'."
+                )
+
+        if fin_raw is None or fin_norm is None:
+            reasons.append(
+                "missing_evidence_records: Financial period RawPayload or NormalizedRecord "
+                "is missing."
+            )
+        elif fin_src is not None and fin_ret is not None and (
+            fin_norm.data_source_id != fin_src.id
+            or fin_norm.retrieval_id != fin_ret.id
+            or fin_norm.raw_payload_id != fin_raw.id
+            or fin_norm.normalization_status != "normalized"
+        ):
+            reasons.append(
+                "inconsistent_evidence_records: Financial period NormalizedRecord does not "
+                "match its DataSource, SourceRetrieval, and RawPayload."
             )
 
         # 4. Required template line items
@@ -928,7 +1009,7 @@ def _evaluate_company_readiness(
                 + ", ".join(sorted(missing_items))
             )
 
-        # 5. Financial quality validation (fin_quality.v1)
+        # 5. Complete financial quality validation (fin_quality.v1)
         val_results = list(
             db.scalars(
                 select(ValidationResult).where(
@@ -940,15 +1021,33 @@ def _evaluate_company_readiness(
                 )
             ).all()
         )
-        if not val_results:
+        by_rule = {r.rule_id: r for r in val_results}
+        missing_rules = [
+            rid for rid in quality_rules.REQUIRED_PERIOD_RULE_IDS if rid not in by_rule
+        ]
+        if any(r.severity == "error" and r.status != "passed" for r in val_results):
             reasons.append(
-                "missing_quality_validation: T10 fin_quality.v1 validation has not been executed "
-                "for the financial period."
-            )
-        elif any(r.severity == "error" and r.status == "failed" for r in val_results):
-            reasons.append(
-                "failed_quality_validation: Financial period has failed T10 error-level "
+                "failed_quality_validation: Financial period has non-passing T10 error-level "
                 "quality checks."
+            )
+        if missing_rules:
+            reasons.append(
+                "missing_quality_validation: Incomplete T10 fin_quality.v1 coverage; missing "
+                "required rules: " + ", ".join(missing_rules)
+            )
+        req_statuses = [
+            by_rule[rid].status
+            for rid in quality_rules.REQUIRED_PERIOD_RULE_IDS
+            if rid in by_rule
+        ]
+        if any(s == "failed" for s in req_statuses):
+            reasons.append(
+                "failed_quality_validation: Required T10 fin_quality.v1 rule failed."
+            )
+        elif any(s == "insufficient_data" for s in req_statuses):
+            reasons.append(
+                "insufficient_quality_validation: Required T10 fin_quality.v1 rule has "
+                "insufficient_data."
             )
 
         # 6. Calculated ratio results
@@ -991,7 +1090,7 @@ def _evaluate_company_readiness(
                 f"is more than 10 days older than as_of_date ({resolved_date})."
             )
 
-    # 8. Compatible calculated valuation run (company + security + period + date)
+    # 8. Compatible calculated valuation run (company + security + period + template + price + pub)
     if eligible_period is None or latest_obs is None:
         reasons.append(
             "missing_compatible_valuation: Cannot verify valuation without eligible financial "
@@ -999,6 +1098,15 @@ def _evaluate_company_readiness(
         )
     else:
         expected_sec_id = target_security_id or latest_obs.security_id
+        active_assignment = db.scalars(
+            select(SectorTemplateAssignment).where(
+                SectorTemplateAssignment.company_id == company.id,
+                SectorTemplateAssignment.is_current.is_(True),
+            )
+        ).first()
+        allowed_methods = {
+            m.method_id for m in defn.valuation_methods if m.suitability != "unsuitable"
+        }
         val_runs = list(
             db.scalars(
                 select(ValuationRun).where(
@@ -1006,20 +1114,62 @@ def _evaluate_company_readiness(
                     ValuationRun.status == "calculated",
                     ValuationRun.financial_period_id == eligible_period.id,
                     ValuationRun.security_id == expected_sec_id,
-                    ValuationRun.valuation_date <= resolved_date,
                 )
             ).all()
         )
-        fresh_vals = [
+        obs_dates = set(
+            db.scalars(
+                select(MarketObservation.trading_date).where(
+                    MarketObservation.security_id == expected_sec_id,
+                    MarketObservation.adjustment_policy == "unadjusted",
+                    MarketObservation.trading_date <= resolved_date,
+                )
+            ).all()
+        )
+        tmpl_ok = [
             v
             for v in val_runs
-            if (resolved_date - v.valuation_date).days <= 365
-            and (v.published_at is None or v.published_at.date() <= resolved_date)
+            if v.template_id == template_id
+            and (active_assignment is None or v.template_assignment_id == active_assignment.id)
+            and v.method_id in allowed_methods
+            and v.suitability_tier != "unsuitable"
         ]
-        if not fresh_vals:
+        pub_ok = [
+            v
+            for v in tmpl_ok
+            if v.valuation_date <= resolved_date
+            and (resolved_date - v.valuation_date).days <= 365
+            and v.published_at is not None
+            and v.published_at.date() <= resolved_date
+        ]
+        price_ok = [
+            v
+            for v in pub_ok
+            if v.price_date is not None
+            and v.price_date <= v.valuation_date
+            and v.price_date <= resolved_date
+            and (resolved_date - v.price_date).days <= 10
+            and v.price_date in obs_dates
+        ]
+        if not val_runs:
             reasons.append(
                 "missing_compatible_valuation: No calculated valuation run matching the target "
-                "security, financial period, and valuation date."
+                "security and financial period."
+            )
+        elif not tmpl_ok:
+            reasons.append(
+                "incompatible_valuation_template_or_method: Valuation run does not match the "
+                "active sector template, assignment, or suitable valuation method."
+            )
+        elif not pub_ok:
+            reasons.append(
+                "invalid_valuation_publication_date: Valuation run has missing or future "
+                "published_at relative to as_of_date."
+            )
+        elif not price_ok:
+            reasons.append(
+                "stale_or_incompatible_valuation_price_date: Valuation run price_date is "
+                "missing, stale, future-dated, or lacks a matching unadjusted market observation."
             )
 
     if reasons:
@@ -1033,6 +1183,7 @@ def get_company_research_profile(
     *,
     security_id: UUID | None = None,
     as_of_date: date | None = None,
+    reporting_basis: str | None = None,
 ) -> CompanyResearchProfileRead:
     """Return unified company classification, upstream data coverage, and report readiness."""
     from app.financials.models import FinancialPeriod
@@ -1156,6 +1307,7 @@ def get_company_research_profile(
         blocking_reason=cls_read.blocking_reason,
         target_security_id=security_id,
         as_of_date=as_of_date,
+        reporting_basis=reporting_basis,
     )
 
     return CompanyResearchProfileRead(

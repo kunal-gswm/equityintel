@@ -1,7 +1,7 @@
 """API routes for company and security master operations."""
 
 from datetime import date
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -177,11 +177,16 @@ def get_company_research_profile_endpoint(
     db: DbSession,
     security_id: Annotated[UUID | None, Query()] = None,
     as_of_date: Annotated[date | None, Query()] = None,
+    reporting_basis: Annotated[Literal["standalone", "consolidated"] | None, Query()] = None,
 ) -> CompanyResearchProfileRead:
     """Return unified company classification, data coverage, and report-readiness profile."""
     try:
         return enrichment.get_company_research_profile(
-            db, company_id, security_id=security_id, as_of_date=as_of_date
+            db,
+            company_id,
+            security_id=security_id,
+            as_of_date=as_of_date,
+            reporting_basis=reporting_basis,
         )
     except service.DomainError as exc:
         _raise_http(exc)

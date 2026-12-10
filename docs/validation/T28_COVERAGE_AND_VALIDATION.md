@@ -66,6 +66,20 @@ Measured directly against `backend/equityintel.db` (`2026-12-10`):
 
 ---
 
+## T28-R1-R1 — Complete Evidence Validation Closure (`2026-12-10`)
+
+`_evaluate_company_readiness()` was hardened to close all remaining evidence-validation gaps:
+
+1. **Complete Financial Provenance:** Requires registered `DataSource` (`licensing_status == "permitted"`), matching `SourceRetrieval` (`data_source_id == fin_src.id`, `retrieval_status == "succeeded"`), `RawPayload`, and consistent `NormalizedRecord` (`normalization_status == "normalized"`, matching `data_source_id`, `retrieval_id`, and `raw_payload_id`).
+2. **Non-Null Publication Timestamps:** Requires non-null `published_at <= as_of_date` on both the selected `FinancialPeriod` and the qualifying `ValuationRun`.
+3. **Reporting-Basis Compatibility:** Filters temporally eligible periods by `defn.supported_reporting_bases` (and optional `reporting_basis` query parameter) before selecting the latest period, preferring `defn.preferred_reporting_basis` (`consolidated`) when unspecified, and returning `incompatible_reporting_basis` if no compatible period exists.
+4. **Complete `fin_quality.v1` Coverage:** Checks `quality_rules.REQUIRED_PERIOD_RULE_IDS` (`STR_PERIOD_DURATION`, `STR_LINE_ITEMS_PRESENT`, `FIN_IS_TOTAL_INCOME`, `FIN_IS_PROFIT_BEFORE_TAX`, `FIN_BS_ACCOUNTING_IDENTITY`, `FIN_CF_NET_CHANGE`, `PRV_LICENSING_STATUS`, `PRV_PUBLICATION_DATE`, `PRV_RETRIEVAL_STATUS`) scoped to `(rule_set_id, entity_type='financial_period', entity_id, financial_period_id, company_id)`. Rejects missing rules, any error-severity non-passing rule, or any required rule with `failed` or `insufficient_data`.
+5. **Full Valuation Compatibility:** Verifies `company_id`, `security_id`, `financial_period_id`, `template_id`, active `template_assignment_id`, suitable `method_id` (excluding `unsuitable` methods for the template), `status == "calculated"`, `valuation_date <= as_of_date` (<= 365 days), `published_at <= as_of_date`, and `price_date` (`<= valuation_date`, `<= as_of_date`, <= 10 days stale, and matching an unadjusted `MarketObservation` on `price_date`).
+6. **Targeted Validation (`test_t28_r1_r1_complete_evidence_validation_gaps`):** Verifies all 14 gap scenarios across both `/research-profile` and `/research-coverage-report`.
+
+
+---
+
 ## T28-R1 — Evidence-Based Readiness & Live Source Audit (`2026-12-10`)
 
 ### 1. Evidence-Based Readiness Rules (`_evaluate_company_readiness`)
@@ -104,5 +118,19 @@ Both `GET /api/v1/securities/companies/{company_id}/research-profile` and `GET /
   - **Complete-report-eligible companies:** `0` (`INFY` and `IREDA` lack complete Stage-1 valuation inputs and fresh market bars relative to `2026-12-10`)
   - **Partial-report-eligible companies:** `4` (`INFY`, `IREDA`, `IRFC`, `RVNL`)
   - **Legitimately blocked companies:** `2,637` (`classification_pending`)
+
+---
+
+## T28-R1-R1 — Complete Evidence Validation Closure (`2026-12-10`)
+
+`_evaluate_company_readiness()` was hardened to close all remaining evidence-validation gaps:
+
+1. **Complete Financial Provenance:** Requires registered `DataSource` (`licensing_status == "permitted"`), matching `SourceRetrieval` (`data_source_id == fin_src.id`, `retrieval_status == "succeeded"`), `RawPayload`, and consistent `NormalizedRecord` (`normalization_status == "normalized"`, matching `data_source_id`, `retrieval_id`, and `raw_payload_id`).
+2. **Non-Null Publication Timestamps:** Requires non-null `published_at <= as_of_date` on both the selected `FinancialPeriod` and the qualifying `ValuationRun`.
+3. **Reporting-Basis Compatibility:** Filters temporally eligible periods by `defn.supported_reporting_bases` (and optional `reporting_basis` query parameter) before selecting the latest period, preferring `defn.preferred_reporting_basis` (`consolidated`) when unspecified, and returning `incompatible_reporting_basis` if no compatible period exists.
+4. **Complete `fin_quality.v1` Coverage:** Checks `quality_rules.REQUIRED_PERIOD_RULE_IDS` (`STR_PERIOD_DURATION`, `STR_LINE_ITEMS_PRESENT`, `FIN_IS_TOTAL_INCOME`, `FIN_IS_PROFIT_BEFORE_TAX`, `FIN_BS_ACCOUNTING_IDENTITY`, `FIN_CF_NET_CHANGE`, `PRV_LICENSING_STATUS`, `PRV_PUBLICATION_DATE`, `PRV_RETRIEVAL_STATUS`) scoped to `(rule_set_id, entity_type='financial_period', entity_id, financial_period_id, company_id)`. Rejects missing rules, any error-severity non-passing rule, or any required rule with `failed` or `insufficient_data`.
+5. **Full Valuation Compatibility:** Verifies `company_id`, `security_id`, `financial_period_id`, `template_id`, active `template_assignment_id`, suitable `method_id` (excluding `unsuitable` methods for the template), `status == "calculated"`, `valuation_date <= as_of_date` (<= 365 days), `published_at <= as_of_date`, and `price_date` (`<= valuation_date`, `<= as_of_date`, <= 10 days stale, and matching an unadjusted `MarketObservation` on `price_date`).
+6. **Targeted Validation (`test_t28_r1_r1_complete_evidence_validation_gaps`):** Verifies all 14 gap scenarios across both `/research-profile` and `/research-coverage-report`.
+
 
 
