@@ -453,3 +453,168 @@ def test_t29_evidence_provenance_batch_spoofing_and_review_lifecycle(
     )
     assert outcome == "blocked"
     assert any("missing_template_assignment" in r for r in reasons)
+
+
+def test_t29_r1_sql_pagination_legacy_gate_and_assignment_consistency(
+    db_and_client: tuple[Session, TestClient],
+) -> None:
+    """Verify SQL-level pagination, legacy assignment rejection, and multi/mismatched state."""
+    from sqlalchemy import event, text
+
+    from app.sector_templates.catalogue import TEMPLATE_CATALOGUE
+    from app.sector_templates.service import serialize_template_definition
+
+    db, client = db_and_client
+    lines = ["SYMBOL,NAME OF COMPANY, SERIES, DATE OF LISTING, ISIN NUMBER"]
+    for idx in range(1, 31):
+        lines.append(f"PAG{idx:02d},Paginated Co {idx:02d} Ltd,EQ,01-JAN-2020,INE6{idx:02d}A01011")
+    ingest_security_master(
+        db, SecurityMasterIngestRequest(exchange="NSE", csv_content="\n".join(lines))
+    )
+
+    leg_c, _ = _resolve(client, "PAG01")
+    mult_c, _ = _resolve(client, "PAG02")
+    mism_c, _ = _resolve(client, "PAG03")
+
+    # 1. Legacy company with sector/industry but NO persisted classification record:
+    # - Cannot receive template assignment (422)
+    # - Never reported as research_ready in /classification or /classification-review-queue
+    leg_obj = db.get(Company, leg_c)
+    assert leg_obj is not None
+    leg_obj.sector = "Information Technology"
+    leg_obj.industry = "IT Services"
+    db.commit()
+
+    leg_assign = client.post(
+        f"/api/v1/sector-templates/companies/{leg_c}/assign",
+        json={
+            "template_id": "non_financial_operating_company",
+            "assignment_reason": "Legacy direct assignment attempt",
+            "effective_date": "2026-01-01",
+            "assigned_by": "analyst",
+            "assignment_source": "manual",
+        },
+    )
+    assert leg_assign.status_code == 422
+
+    leg_cls = client.get(f"/api/v1/securities/companies/{leg_c}/classification").json()
+    assert leg_cls["onboarding_state"] == "template_assignment_pending"
+    leg_q = client.get(
+        "/api/v1/securities/classification-review-queue",
+        params={"q": "PAG01", "filter": "needs_attention"},
+    ).json()
+    assert leg_q["total"] == 1
+    assert leg_q["items"][0]["onboarding_state"] == "template_assignment_pending"
+    assert leg_q["items"][0]["has_assignment_gap"] is True
+    assert "missing_active_assignment" in leg_q["items"][0]["attention_reasons"]
+    assert "legacy_classification_unreviewed" in leg_q["items"][0]["attention_reasons"]
+
+    # 2. Mismatched active assignment: consistent between /classification and queue
+    assert (
+        client.post(
+            f"/api/v1/securities/companies/{mism_c}/classification",
+            json={
+                "sector": "Information Technology",
+                "industry": "IT Services",
+                "classification_source": "analyst_reviewed",
+                "effective_date": "2026-01-01",
+                "auto_assign_template": True,
+                "notes": "Verified IT services",
+            },
+        ).status_code
+        == 201
+    )
+    mism_assign = db.scalars(
+        select(SectorTemplateAssignment).where(SectorTemplateAssignment.company_id == mism_c)
+    ).first()
+    assert mism_assign is not None
+    mism_assign.template_id = "lender_nbfc"
+    db.commit()
+
+    mism_cls = client.get(f"/api/v1/securities/companies/{mism_c}/classification").json()
+    assert mism_cls["onboarding_state"] == "template_assignment_pending"
+    mism_q = client.get(
+        "/api/v1/securities/classification-review-queue",
+        params={"q": "PAG03", "filter": "assignment_gap"},
+    ).json()
+    assert mism_q["total"] == 1
+    assert mism_q["items"][0]["onboarding_state"] == "template_assignment_pending"
+    assert mism_q["items"][0]["has_assignment_gap"] is True
+    assert "inconsistent_assignment" in mism_q["items"][0]["attention_reasons"]
+
+    # 3. Multiple active assignments: consistent between /classification and queue
+    assert (
+        client.post(
+            f"/api/v1/securities/companies/{mult_c}/classification",
+            json={
+                "sector": "Financial Services",
+                "industry": "NBFC",
+                "classification_source": "analyst_reviewed",
+                "effective_date": "2026-01-01",
+                "auto_assign_template": True,
+                "notes": "Verified NBFC",
+            },
+        ).status_code
+        == 201
+    )
+    db.execute(text("DROP INDEX IF EXISTS uq_sector_template_assignments_one_current"))
+    snap = serialize_template_definition(TEMPLATE_CATALOGUE["lender_nbfc"]).model_dump(mode="json")
+    db.add(
+        SectorTemplateAssignment(
+            company_id=mult_c,
+            template_id="lender_nbfc",
+            template_definition_version="sector_templates.v1",
+            template_revision="1.0.0",
+            template_snapshot_json=snap,
+            assignment_reason="Duplicate active assignment for test",
+            effective_date=date(2026, 2, 1),
+            assigned_by="analyst",
+            assignment_source="manual",
+            is_current=True,
+        )
+    )
+    db.commit()
+
+    mult_cls = client.get(f"/api/v1/securities/companies/{mult_c}/classification").json()
+    assert mult_cls["onboarding_state"] == "template_assignment_pending"
+    assert mult_cls["assignment_status"] == "unresolved"
+    mult_q = client.get(
+        "/api/v1/securities/classification-review-queue",
+        params={"q": "PAG02", "filter": "assignment_gap"},
+    ).json()
+    assert mult_q["total"] == 1
+    assert mult_q["items"][0]["onboarding_state"] == "template_assignment_pending"
+    assert mult_q["items"][0]["assignment_status"] == "unresolved"
+    assert mult_q["items"][0]["active_assignment_count"] == 2
+    assert mult_q["items"][0]["has_assignment_gap"] is True
+    assert "multiple_active_assignments" in mult_q["items"][0]["attention_reasons"]
+
+    # 4. SQL query instrumentation: constant query count & SQL LIMIT/OFFSET on page of 10
+    executed_sql: list[str] = []
+
+    def _capture_sql(conn, cursor, statement, parameters, context, executemany):
+        executed_sql.append(statement)
+
+    engine = db.get_bind()
+    event.listen(engine, "before_cursor_execute", _capture_sql)
+    try:
+        page1 = client.get(
+            "/api/v1/securities/classification-review-queue",
+            params={"filter": "all", "limit": 10, "offset": 0},
+        ).json()
+        page2 = client.get(
+            "/api/v1/securities/classification-review-queue",
+            params={"filter": "all", "limit": 10, "offset": 10},
+        ).json()
+    finally:
+        event.remove(engine, "before_cursor_execute", _capture_sql)
+
+    assert page1["total"] == 30
+    assert len(page1["items"]) == 10
+    assert len(page2["items"]) == 10
+    assert {i["company_id"] for i in page1["items"]}.isdisjoint(
+        {i["company_id"] for i in page2["items"]}
+    )
+    # Two requests total <= 16 SQL queries (constant O(1) queries per request)
+    assert len(executed_sql) <= 16
+    assert any("LIMIT ?" in sql.upper() and "OFFSET ?" in sql.upper() for sql in executed_sql)

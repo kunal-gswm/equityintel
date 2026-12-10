@@ -5,7 +5,7 @@ from datetime import UTC, date, datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import String, and_, case, cast, exists, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.provenance.models import DataSource, NormalizedRecord, RawPayload, SourceRetrieval
@@ -110,19 +110,25 @@ def _get_or_create_classification_source(
 
 
 def _latest_classification_record(db: Session, company_id: UUID) -> NormalizedRecord | None:
+    norm_cid_key = func.lower(
+        func.replace(NormalizedRecord.normalized_data_json["company_id"].as_string(), "-", "")
+    )
+    target_key = str(company_id).replace("-", "").lower()
     stmt = (
         select(NormalizedRecord)
         .where(
             NormalizedRecord.record_domain == "company_classification",
             NormalizedRecord.transformation_id == "company_classification.v1",
+            norm_cid_key == target_key,
         )
-        .order_by(NormalizedRecord.transformed_at.desc(), NormalizedRecord.created_at.desc())
+        .order_by(
+            NormalizedRecord.transformed_at.desc(),
+            NormalizedRecord.created_at.desc(),
+            NormalizedRecord.id.desc(),
+        )
+        .limit(1)
     )
-    for rec in db.scalars(stmt).all():
-        data = rec.normalized_data_json or {}
-        if data.get("company_id") == str(company_id):
-            return rec
-    return None
+    return db.scalars(stmt).first()
 
 
 def _build_classification_read(
@@ -206,8 +212,19 @@ def _build_classification_read(
         else None
     )
 
-    if active_assignment is not None:
-        assignment_status: AssignmentStatus = "assigned"
+    active_assignment_count = (
+        db.scalar(
+            select(func.count(SectorTemplateAssignment.id)).where(
+                SectorTemplateAssignment.company_id == company.id,
+                SectorTemplateAssignment.is_current.is_(True),
+            )
+        )
+        or 0
+    )
+    if active_assignment_count > 1:
+        assignment_status: AssignmentStatus = "unresolved"
+    elif active_assignment is not None:
+        assignment_status = "assigned"
     elif matched_id is not None:
         assignment_status = "exact_classification_match"
     elif cls_status in {"pending", "awaiting_review"}:
@@ -221,12 +238,13 @@ def _build_classification_read(
         cls_status == "verified" and is_review_ok and not is_ambiguous and matched_id is not None
     )
     has_matching_assignment = (
-        active_assignment is not None
+        active_assignment_count == 1
+        and active_assignment is not None
         and matched_id is not None
         and active_assignment.template_id == matched_id
     )
 
-    if is_verified_match and (has_matching_assignment or latest_rec is None):
+    if latest_rec is not None and is_verified_match and has_matching_assignment:
         onboarding_state: OnboardingState = "research_ready"
     elif cls_status == "pending":
         onboarding_state = "classification_pending"
@@ -252,10 +270,26 @@ def _build_classification_read(
         )
     else:
         onboarding_state = "template_assignment_pending"
-        blocking_reason = (
-            f"Classification is verified ({matched_id}), but no matching active sector-template "
-            "assignment is persisted."
-        )
+        if active_assignment_count > 1:
+            blocking_reason = (
+                "Company has multiple active sector-template assignments and requires "
+                "reconciliation."
+            )
+        elif latest_rec is None:
+            blocking_reason = (
+                "Legacy company classification has no persisted reviewed record; review "
+                "classification and assign a sector template."
+            )
+        elif active_assignment is not None and active_assignment.template_id != matched_id:
+            blocking_reason = (
+                f"Active sector-template assignment ({active_assignment.template_id}) does not "
+                f"match verified classification ({matched_id})."
+            )
+        else:
+            blocking_reason = (
+                f"Classification is verified ({matched_id}), but no matching active "
+                "sector-template assignment is persisted."
+            )
 
     return CompanyClassificationRead(
         company_id=company.id,
@@ -687,19 +721,229 @@ def list_classification_review_queue(
     limit: int = 20,
     offset: int = 0,
 ) -> ClassificationReviewQueueResponse:
-    """Return a searchable, paginated queue of companies for classification/assignment review."""
-    companies = list(db.scalars(select(Company).order_by(Company.legal_name.asc())).all())
-    securities = list(
-        db.scalars(select(Security).order_by(Security.exchange.asc(), Security.symbol.asc())).all()
+    """Return a SQL-filtered, SQL-paginated queue of companies for classification review."""
+    norm_cid_key = func.lower(
+        func.replace(NormalizedRecord.normalized_data_json["company_id"].as_string(), "-", "")
     )
+    cls_ranked = (
+        select(
+            NormalizedRecord.id.label("norm_id"),
+            norm_cid_key.label("cid_key"),
+            NormalizedRecord.normalized_data_json["classification_status"]
+            .as_string()
+            .label("cls_status"),
+            NormalizedRecord.normalized_data_json["review_status"]
+            .as_string()
+            .label("review_status"),
+            func.row_number()
+            .over(
+                partition_by=norm_cid_key,
+                order_by=(
+                    NormalizedRecord.transformed_at.desc(),
+                    NormalizedRecord.created_at.desc(),
+                    NormalizedRecord.id.desc(),
+                ),
+            )
+            .label("rn"),
+        )
+        .where(
+            NormalizedRecord.record_domain == "company_classification",
+            NormalizedRecord.transformation_id == "company_classification.v1",
+        )
+        .subquery()
+    )
+    latest_cls_sq = select(cls_ranked).where(cls_ranked.c.rn == 1).subquery()
+
+    assign_agg_sq = (
+        select(
+            SectorTemplateAssignment.company_id.label("company_id"),
+            func.count(SectorTemplateAssignment.id).label("active_count"),
+            func.min(SectorTemplateAssignment.template_id).label("active_template_id"),
+        )
+        .where(SectorTemplateAssignment.is_current.is_(True))
+        .group_by(SectorTemplateAssignment.company_id)
+        .subquery()
+    )
+
+    company_cid_key = func.lower(func.replace(cast(Company.id, String), "-", ""))
+    joined_from = Company.__table__.outerjoin(
+        latest_cls_sq, latest_cls_sq.c.cid_key == company_cid_key
+    ).outerjoin(assign_agg_sq, assign_agg_sq.c.company_id == Company.id)
+
+    sec_key = func.replace(
+        func.replace(func.lower(func.trim(func.coalesce(Company.sector, ""))), " ", "_"),
+        "-",
+        "_",
+    )
+    ind_key = func.replace(
+        func.replace(func.lower(func.trim(func.coalesce(Company.industry, ""))), " ", "_"),
+        "-",
+        "_",
+    )
+    sec_tmpl = case(EXACT_CLASSIFICATION_MAP, value=sec_key, else_=None)
+    ind_tmpl = case(EXACT_CLASSIFICATION_MAP, value=ind_key, else_=None)
+    is_ambiguous_expr = and_(
+        sec_tmpl.is_not(None),
+        ind_tmpl.is_not(None),
+        sec_tmpl != ind_tmpl,
+    )
+    matched_id_expr = case(
+        (is_ambiguous_expr, None),
+        (sec_tmpl.is_not(None), sec_tmpl),
+        else_=ind_tmpl,
+    )
+    has_text_expr = or_(
+        func.trim(func.coalesce(Company.sector, "")) != "",
+        func.trim(func.coalesce(Company.industry, "")) != "",
+    )
+    legacy_cls_status = case(
+        (func.not_(has_text_expr), "pending"),
+        (is_ambiguous_expr, "ambiguous"),
+        (matched_id_expr.is_not(None), "verified"),
+        else_="unsupported",
+    )
+    legacy_review_status = case(
+        (
+            or_(func.not_(has_text_expr), is_ambiguous_expr, matched_id_expr.is_(None)),
+            "pending_review",
+        ),
+        else_="not_required",
+    )
+    eff_cls_status = case(
+        (
+            latest_cls_sq.c.norm_id.is_not(None),
+            func.coalesce(latest_cls_sq.c.cls_status, "pending"),
+        ),
+        else_=legacy_cls_status,
+    )
+    eff_review_status = case(
+        (
+            latest_cls_sq.c.norm_id.is_not(None),
+            func.coalesce(latest_cls_sq.c.review_status, "not_required"),
+        ),
+        else_=legacy_review_status,
+    )
+
+    active_count_expr = func.coalesce(assign_agg_sq.c.active_count, 0)
+    has_assignment_gap_expr = or_(
+        and_(active_count_expr == 0, matched_id_expr.is_not(None)),
+        active_count_expr > 1,
+        and_(
+            active_count_expr == 1,
+            or_(
+                matched_id_expr.is_(None),
+                assign_agg_sq.c.active_template_id != matched_id_expr,
+                eff_cls_status != "verified",
+            ),
+        ),
+    )
+    is_legacy_unreviewed_expr = and_(
+        latest_cls_sq.c.norm_id.is_(None),
+        matched_id_expr.is_not(None),
+    )
+    needs_attention_expr = or_(
+        eff_cls_status.in_(["pending", "awaiting_review", "ambiguous", "unsupported"]),
+        eff_review_status == "pending_review",
+        has_assignment_gap_expr,
+        is_legacy_unreviewed_expr,
+    )
+
+    where_clauses: list[Any] = []
+    query_text = q.strip().lower() if q else ""
+    if query_text:
+        like_pat = f"%{query_text}%"
+        sec_match = exists(
+            select(1).where(
+                Security.company_id == Company.id,
+                or_(
+                    func.lower(Security.symbol).like(like_pat),
+                    func.lower(func.coalesce(Security.bse_security_code, "")).like(like_pat),
+                    func.lower(func.coalesce(Security.isin, "")).like(like_pat),
+                ),
+            )
+        )
+        where_clauses.append(
+            or_(
+                func.lower(Company.legal_name).like(like_pat),
+                func.lower(Company.common_name).like(like_pat),
+                sec_match,
+            )
+        )
+
+    if queue_filter == "needs_attention":
+        where_clauses.append(needs_attention_expr)
+    elif queue_filter == "pending":
+        where_clauses.append(eff_cls_status == "pending")
+    elif queue_filter == "awaiting_review":
+        where_clauses.append(
+            or_(eff_cls_status == "awaiting_review", eff_review_status == "pending_review")
+        )
+    elif queue_filter == "ambiguous":
+        where_clauses.append(eff_cls_status == "ambiguous")
+    elif queue_filter == "unsupported":
+        where_clauses.append(eff_cls_status == "unsupported")
+    elif queue_filter == "assignment_gap":
+        where_clauses.append(has_assignment_gap_expr)
+
+    priority_expr = case(
+        (
+            or_(
+                eff_cls_status.in_(["awaiting_review", "ambiguous"]),
+                eff_review_status == "pending_review",
+            ),
+            0,
+        ),
+        (or_(has_assignment_gap_expr, is_legacy_unreviewed_expr), 1),
+        (eff_cls_status == "unsupported", 2),
+        (needs_attention_expr, 3),
+        else_=4,
+    )
+
+    total = (
+        db.scalar(select(func.count(Company.id)).select_from(joined_from).where(*where_clauses))
+        or 0
+    )
+
+    page_rows = db.execute(
+        select(Company.id, latest_cls_sq.c.norm_id)
+        .select_from(joined_from)
+        .where(*where_clauses)
+        .order_by(priority_expr.asc(), func.lower(Company.legal_name).asc(), Company.id.asc())
+        .limit(limit)
+        .offset(offset)
+    ).all()
+
+    if not page_rows:
+        return ClassificationReviewQueueResponse(
+            total=total,
+            limit=limit,
+            offset=offset,
+            filter=queue_filter,
+            items=[],
+        )
+
+    page_company_ids = [row[0] for row in page_rows]
+    norm_id_by_company = {row[0]: row[1] for row in page_rows if row[1] is not None}
+    page_norm_ids = list(norm_id_by_company.values())
+
+    companies_by_id = {
+        c.id: c for c in db.scalars(select(Company).where(Company.id.in_(page_company_ids))).all()
+    }
     secs_by_company: dict[UUID, list[Security]] = {}
-    for sec in securities:
+    for sec in db.scalars(
+        select(Security)
+        .where(Security.company_id.in_(page_company_ids))
+        .order_by(Security.exchange.asc(), Security.symbol.asc())
+    ).all():
         secs_by_company.setdefault(sec.company_id, []).append(sec)
 
     current_assignments_by_company: dict[UUID, list[SectorTemplateAssignment]] = {}
     for assign in db.scalars(
         select(SectorTemplateAssignment)
-        .where(SectorTemplateAssignment.is_current.is_(True))
+        .where(
+            SectorTemplateAssignment.company_id.in_(page_company_ids),
+            SectorTemplateAssignment.is_current.is_(True),
+        )
         .order_by(
             SectorTemplateAssignment.effective_date.desc(),
             SectorTemplateAssignment.changed_at.desc(),
@@ -708,67 +952,50 @@ def list_classification_review_queue(
     ).all():
         current_assignments_by_company.setdefault(assign.company_id, []).append(assign)
 
-    latest_recs_by_company: dict[UUID, NormalizedRecord] = {}
-    for rec in db.scalars(
-        select(NormalizedRecord)
-        .where(
-            NormalizedRecord.record_domain == "company_classification",
-            NormalizedRecord.transformation_id == "company_classification.v1",
-        )
-        .order_by(NormalizedRecord.transformed_at.desc(), NormalizedRecord.created_at.desc())
-    ).all():
-        cid_raw = (rec.normalized_data_json or {}).get("company_id")
-        if isinstance(cid_raw, str):
-            try:
-                cid_val = UUID(cid_raw)
-            except ValueError:
-                continue
-            latest_recs_by_company.setdefault(cid_val, rec)
-
-    sources_by_id = {s.id: s for s in db.scalars(select(DataSource)).all()}
-    retrieval_ids = {rec.retrieval_id for rec in latest_recs_by_company.values()}
+    recs_by_id = (
+        {
+            r.id: r
+            for r in db.scalars(
+                select(NormalizedRecord).where(NormalizedRecord.id.in_(page_norm_ids))
+            ).all()
+        }
+        if page_norm_ids
+        else {}
+    )
+    src_ids = {r.data_source_id for r in recs_by_id.values()}
+    sources_by_id = (
+        {s.id: s for s in db.scalars(select(DataSource).where(DataSource.id.in_(src_ids))).all()}
+        if src_ids
+        else {}
+    )
+    ret_ids = {r.retrieval_id for r in recs_by_id.values()}
     retrievals_by_id = (
         {
             r.id: r
             for r in db.scalars(
-                select(SourceRetrieval).where(SourceRetrieval.id.in_(retrieval_ids))
+                select(SourceRetrieval).where(SourceRetrieval.id.in_(ret_ids))
             ).all()
         }
-        if retrieval_ids
+        if ret_ids
         else {}
     )
-    raw_ids = {
-        rec.raw_payload_id
-        for rec in latest_recs_by_company.values()
-        if rec.raw_payload_id is not None
-    }
+    raw_ids = {r.raw_payload_id for r in recs_by_id.values() if r.raw_payload_id is not None}
     raw_by_id = (
         {rp.id: rp for rp in db.scalars(select(RawPayload).where(RawPayload.id.in_(raw_ids))).all()}
         if raw_ids
         else {}
     )
 
-    query_text = q.strip().lower() if q else ""
-    matched_items: list[tuple[int, str, ClassificationQueueItemRead]] = []
-
-    for company in companies:
-        comp_secs = secs_by_company.get(company.id, [])
+    items: list[ClassificationQueueItemRead] = []
+    for cid in page_company_ids:
+        company = companies_by_id[cid]
+        comp_secs = secs_by_company.get(cid, [])
         isin_val = comp_secs[0].isin if comp_secs else None
-        if query_text:
-            haystack = [
-                company.legal_name.lower(),
-                company.common_name.lower(),
-                *(s.symbol.lower() for s in comp_secs),
-                *(s.bse_security_code.lower() for s in comp_secs if s.bse_security_code),
-                *(s.isin.lower() for s in comp_secs if s.isin),
-            ]
-            if not any(query_text in field for field in haystack):
-                continue
-
-        latest_rec = latest_recs_by_company.get(company.id)
+        norm_id = norm_id_by_company.get(cid)
+        latest_rec = recs_by_id.get(norm_id) if norm_id is not None else None
         data: dict[str, Any] = latest_rec.normalized_data_json if latest_rec else {}
         matched_id, is_ambiguous = _match_exact_templates(company.sector, company.industry)
-        active_list = current_assignments_by_company.get(company.id, [])
+        active_list = current_assignments_by_company.get(cid, [])
         active_assign = active_list[0] if active_list else None
         active_count = len(active_list)
 
@@ -824,8 +1051,10 @@ def list_classification_review_queue(
                 cls_source = "legacy_company_record"
 
         applicable_id = active_assign.template_id if active_assign else matched_id
-        if active_assign is not None:
-            assignment_status: AssignmentStatus = "assigned"
+        if active_count > 1:
+            assignment_status: AssignmentStatus = "unresolved"
+        elif active_assign is not None:
+            assignment_status = "assigned"
         elif matched_id is not None:
             assignment_status = "exact_classification_match"
         elif cls_status in {"pending", "awaiting_review"}:
@@ -841,12 +1070,13 @@ def list_classification_review_queue(
             and matched_id is not None
         )
         has_matching_assignment = (
-            active_assign is not None
+            active_count == 1
+            and active_assign is not None
             and matched_id is not None
             and active_assign.template_id == matched_id
         )
         blocking_reason: str | None = None
-        if is_verified_match and (has_matching_assignment or latest_rec is None):
+        if latest_rec is not None and is_verified_match and has_matching_assignment:
             onboarding_state: OnboardingState = "research_ready"
         elif cls_status == "pending":
             onboarding_state = "classification_pending"
@@ -862,7 +1092,25 @@ def list_classification_review_queue(
             blocking_reason = "Classification does not match a supported sector template."
         else:
             onboarding_state = "template_assignment_pending"
-            blocking_reason = "Verified classification is missing an active template assignment."
+            if active_count > 1:
+                blocking_reason = (
+                    "Company has multiple active sector-template assignments and requires "
+                    "reconciliation."
+                )
+            elif latest_rec is None:
+                blocking_reason = (
+                    "Legacy company classification has no persisted reviewed record; review "
+                    "classification and assign a sector template."
+                )
+            elif active_assign is not None and active_assign.template_id != matched_id:
+                blocking_reason = (
+                    f"Active sector-template assignment ({active_assign.template_id}) does not "
+                    f"match verified classification ({matched_id})."
+                )
+            else:
+                blocking_reason = (
+                    "Verified classification is missing an active template assignment."
+                )
 
         attention_reasons: list[str] = []
         if cls_status == "pending":
@@ -877,6 +1125,8 @@ def list_classification_review_queue(
             attention_reasons.append("ambiguous_classification")
         elif cls_status == "unsupported":
             attention_reasons.append("unsupported_classification")
+        elif latest_rec is None and matched_id is not None:
+            attention_reasons.append("legacy_classification_unreviewed")
 
         has_assignment_gap = False
         if active_count == 0 and matched_id is not None:
@@ -893,88 +1143,50 @@ def list_classification_review_queue(
             attention_reasons.append("inconsistent_assignment")
             has_assignment_gap = True
 
-        if queue_filter == "needs_attention" and not attention_reasons:
-            continue
-        if queue_filter == "pending" and cls_status != "pending":
-            continue
-        if queue_filter == "awaiting_review" and not (
-            cls_status == "awaiting_review" or review_status == "pending_review"
-        ):
-            continue
-        if queue_filter == "ambiguous" and cls_status != "ambiguous":
-            continue
-        if queue_filter == "unsupported" and cls_status != "unsupported":
-            continue
-        if queue_filter == "assignment_gap" and not has_assignment_gap:
-            continue
-
-        # Sort priority: awaiting_review/ambiguous (0), assignment_gap (1), unsupported (2),
-        # pending (3), clean/ready (4)
-        if (
-            "awaiting_review" in attention_reasons
-            or "ambiguous_classification" in attention_reasons
-        ):
-            priority = 0
-        elif has_assignment_gap:
-            priority = 1
-        elif "unsupported_classification" in attention_reasons:
-            priority = 2
-        elif attention_reasons:
-            priority = 3
-        else:
-            priority = 4
-
-        matched_items.append(
-            (
-                priority,
-                company.legal_name.lower(),
-                ClassificationQueueItemRead(
-                    company_id=company.id,
-                    legal_name=company.legal_name,
-                    common_name=company.common_name,
-                    isin=isin_val,
-                    symbols=[
-                        ClassificationQueueSymbolRead(
-                            security_id=s.id,
-                            exchange=s.exchange,  # type: ignore[arg-type]
-                            symbol=s.symbol,
-                            bse_security_code=s.bse_security_code,
-                            isin=s.isin,
-                        )
-                        for s in comp_secs
-                    ],
-                    sector=company.sector,
-                    industry=company.industry,
-                    classification_status=cls_status,
-                    review_status=review_status,
-                    classification_source=cls_source,
-                    onboarding_state=onboarding_state,
-                    assignment_status=assignment_status,
-                    applicable_template_id=applicable_id,
-                    active_assignment_id=active_assign.id if active_assign else None,
-                    active_assignment_count=active_count,
-                    has_assignment_gap=has_assignment_gap,
-                    source_provider_name=source_provider_name,
-                    source_licensing_status=source_licensing_status,
-                    source_reference=source_ref,
-                    raw_reported_text=raw_reported_text,
-                    submitted_record=submitted_record,
-                    reviewed_by=reviewed_by,
-                    review_notes=review_notes,
-                    effective_date=eff_date,
-                    blocking_reason=blocking_reason,
-                    attention_reasons=attention_reasons,
-                ),
+        items.append(
+            ClassificationQueueItemRead(
+                company_id=company.id,
+                legal_name=company.legal_name,
+                common_name=company.common_name,
+                isin=isin_val,
+                symbols=[
+                    ClassificationQueueSymbolRead(
+                        security_id=s.id,
+                        exchange=s.exchange,  # type: ignore[arg-type]
+                        symbol=s.symbol,
+                        bse_security_code=s.bse_security_code,
+                        isin=s.isin,
+                    )
+                    for s in comp_secs
+                ],
+                sector=company.sector,
+                industry=company.industry,
+                classification_status=cls_status,
+                review_status=review_status,
+                classification_source=cls_source,
+                onboarding_state=onboarding_state,
+                assignment_status=assignment_status,
+                applicable_template_id=applicable_id,
+                active_assignment_id=active_assign.id if active_assign else None,
+                active_assignment_count=active_count,
+                has_assignment_gap=has_assignment_gap,
+                source_provider_name=source_provider_name,
+                source_licensing_status=source_licensing_status,
+                source_reference=source_ref,
+                raw_reported_text=raw_reported_text,
+                submitted_record=submitted_record,
+                reviewed_by=reviewed_by,
+                review_notes=review_notes,
+                effective_date=eff_date,
+                blocking_reason=blocking_reason,
+                attention_reasons=attention_reasons,
             )
         )
 
-    matched_items.sort(key=lambda item: (item[0], item[1]))
-    total = len(matched_items)
-    page_items = [row[2] for row in matched_items[offset : offset + limit]]
     return ClassificationReviewQueueResponse(
         total=total,
         limit=limit,
         offset=offset,
         filter=queue_filter,
-        items=page_items,
+        items=items,
     )

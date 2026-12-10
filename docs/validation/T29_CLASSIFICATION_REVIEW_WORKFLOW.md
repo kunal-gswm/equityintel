@@ -30,3 +30,14 @@
   - `2,641` companies, `2,644` securities
   - `0` complete-report-eligible, `2` partial-report-eligible (`IRFC`, `RVNL`), `2,639` blocked (`2,637` `classification_pending` + `2` legacy pilot companies `INFY` and `IREDA` awaiting explicit `SectorTemplateAssignment` onboarding)
 - **Source Restrictions:** Live NSE quote and BSE scrip-list APIs return `HTTP 403`; restricted NSE index CSVs are never used for automatic classification. No unauthorized scraping or unlicensed data ingestion is used.
+
+## 5. T29-R1 — Database-Level Queue Pagination & Legacy Assignment Gate
+
+1. **Database-Level Pagination & Filtering (`list_classification_review_queue`):**
+   - Uses SQL window functions (`ROW_NUMBER() OVER (PARTITION BY company_id ...)`), `SectorTemplateAssignment` aggregation, and SQL `CASE` expressions to compute effective classification, assignment gaps, priority ordering, total count (`COUNT`), and `LIMIT`/`OFFSET` directly in the database.
+   - Search (`q` across `legal_name`, `common_name`, `symbol`, `bse_security_code`, `isin`) and all queue filters (`needs_attention`, `pending`, `awaiting_review`, `ambiguous`, `unsupported`, `assignment_gap`, `all`) execute in SQL before pagination.
+   - Evidence (`NormalizedRecord`, `DataSource`, `SourceRetrieval`, `RawPayload`) and `Security` listings are fetched only for the companies on the requested page, keeping query count constant (`O(1)`) regardless of total universe size (verified via SQLAlchemy `before_cursor_execute` instrumentation in `test_t29_r1_sql_pagination_legacy_gate_and_assignment_consistency`).
+2. **Mandatory Reviewed Classification Before Assignment (`assign_sector_template`):**
+   - Requires an existing latest `company_classification.v1` record (`422` if missing), `classification_status == "verified"`, reviewed status in `{"analyst_reviewed", "not_required"}`, and `applicable_template_id == template_id`. Legacy companies with `sector`/`industry` populated but no persisted classification record cannot receive a template assignment until reviewed.
+3. **Consistent Legacy & Assignment Readiness (`_build_classification_read` and Queue):**
+   - Companies without a persisted classification record, without exactly one current matching assignment, with multiple active assignments (`assignment_status="unresolved"`), or with a mismatched assignment are never reported as `research_ready`; both `/classification` and `/classification-review-queue` report `template_assignment_pending` consistently.

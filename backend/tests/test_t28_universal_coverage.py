@@ -1089,7 +1089,9 @@ def test_t28_r1_r2_assignment_and_valuation_price_policy(
     ).json()
     assert p1["expected_report_outcome"] == "blocked"
     assert any(
-        "missing_template_assignment" in n or "template_assignment_pending" in n
+        "missing_template_assignment" in n
+        or "template_assignment_pending" in n
+        or "persisted reviewed record" in n
         for n in p1["report_readiness_notes"]
     )
 

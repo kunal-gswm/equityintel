@@ -134,21 +134,25 @@ def assign_sector_template(
     defn = get_template_definition(payload.template_id)
 
     latest_rec = _latest_classification_record(db, company_id)
-    if latest_rec is not None:
-        data = latest_rec.normalized_data_json or {}
-        cls_status = data.get("classification_status")
-        review_status = data.get("review_status")
-        applicable = data.get("applicable_template_id")
-        if cls_status != "verified" or review_status not in {"not_required", "analyst_reviewed"}:
-            raise ValidationDomainError(
-                "Cannot assign sector template when latest company classification is not "
-                "verified and reviewed."
-            )
-        if applicable != defn.template_id:
-            raise ValidationDomainError(
-                f"Cannot assign template '{defn.template_id}'; verified classification requires "
-                f"'{applicable}'."
-            )
+    if latest_rec is None:
+        raise ValidationDomainError(
+            "Cannot assign sector template without an existing verified and reviewed "
+            "company classification record."
+        )
+    data = latest_rec.normalized_data_json or {}
+    cls_status = data.get("classification_status")
+    review_status = data.get("review_status")
+    applicable = data.get("applicable_template_id")
+    if cls_status != "verified" or review_status not in {"not_required", "analyst_reviewed"}:
+        raise ValidationDomainError(
+            "Cannot assign sector template when latest company classification is not "
+            "verified and reviewed."
+        )
+    if applicable != defn.template_id:
+        raise ValidationDomainError(
+            f"Cannot assign template '{defn.template_id}'; verified classification requires "
+            f"'{applicable}'."
+        )
 
     current_rows = list(
         db.scalars(
@@ -303,7 +307,8 @@ def _definition_from_assignment(
 
 
 def _latest_company_classification_data(
-    db: Session, company_id: UUID
+    db: Session,
+    company_id: UUID,
 ) -> dict[str, object] | None:
     from app.provenance.models import NormalizedRecord
 
@@ -357,7 +362,17 @@ def resolve_company_template(
 
     selected = get_current_assignment(db, company_id, as_of_date=as_of_date)
     if selected is not None:
-        if cls_data is not None and selected.template_id != cls_data.get("applicable_template_id"):
+        raw_eff = cls_data.get("effective_date") if cls_data else None
+        reclassified_after = (
+            as_of_date is not None
+            and isinstance(raw_eff, str)
+            and date.fromisoformat(raw_eff) > as_of_date
+        )
+        if (
+            cls_data is not None
+            and selected.template_id != cls_data.get("applicable_template_id")
+            and not reclassified_after
+        ):
             return TemplateResolution(
                 status="unresolved",
                 source="unresolved",

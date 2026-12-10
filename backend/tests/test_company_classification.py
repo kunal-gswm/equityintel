@@ -274,12 +274,12 @@ def test_pilot_companies_infosys_and_ireda_preserve_onboarding_and_licensing(
     infy_cls = client.get(f"/api/v1/securities/companies/{infy_id}/classification").json()
     assert infy_cls["classification_status"] == "verified"
     assert infy_cls["applicable_template_id"] == "non_financial_operating_company"
-    assert infy_cls["onboarding_state"] == "research_ready"
+    assert infy_cls["onboarding_state"] == "template_assignment_pending"
 
     ireda_cls = client.get(f"/api/v1/securities/companies/{ireda_id}/classification").json()
     assert ireda_cls["classification_status"] == "verified"
     assert ireda_cls["applicable_template_id"] == "lender_nbfc"
-    assert ireda_cls["onboarding_state"] == "research_ready"
+    assert ireda_cls["onboarding_state"] == "template_assignment_pending"
 
     # Unknown and prohibited data sources are rejected for classification
     unknown_src = DataSource(

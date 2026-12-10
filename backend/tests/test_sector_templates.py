@@ -431,7 +431,19 @@ def test_unresolved_classification_and_assignment_audit_history(
     )
     assert bad_assign.status_code == 422
 
-    # First valid assignment
+    # First valid assignment (after verified classification)
+    assert (
+        client.post(
+            f"/api/v1/securities/companies/{company_id}/classification",
+            json={
+                "sector": "Manufacturing",
+                "industry": "Industrials",
+                "classification_source": "analyst_reviewed",
+                "effective_date": "2026-04-01",
+            },
+        ).status_code
+        == 201
+    )
     first_resp = client.post(
         f"/api/v1/sector-templates/companies/{company_id}/assign",
         json={
@@ -449,17 +461,21 @@ def test_unresolved_classification_and_assignment_audit_history(
     assert first["template_definition_version"] == "sector_templates.v1"
 
     # Reassignment preserves historical row and sets previous_template_id
-    second_resp = client.post(
-        f"/api/v1/sector-templates/companies/{company_id}/assign",
+    reclass_resp = client.post(
+        f"/api/v1/securities/companies/{company_id}/classification",
         json={
-            "template_id": "lender_nbfc",
-            "assignment_reason": "RBI NBFC license became core business",
+            "sector": "Financial Services",
+            "industry": "NBFC",
+            "classification_source": "analyst_reviewed",
             "effective_date": date(2026, 10, 1).isoformat(),
+            "auto_assign_template": True,
             "assigned_by": "risk_committee",
-            "assignment_source": "manual",
+            "notes": "RBI NBFC license became core business",
         },
     )
-    assert second_resp.status_code == 201
+    assert reclass_resp.status_code == 201
+    second_resp = client.get(f"/api/v1/sector-templates/companies/{company_id}/assignment")
+    assert second_resp.status_code == 200
     second = second_resp.json()
     assert second["previous_template_id"] == "non_financial_operating_company"
     assert second["is_current"] is True
@@ -550,6 +566,18 @@ def test_required_metric_semantics_and_classification_controls(client: TestClien
     )
 
     # 4. Explicit assignment overrides exact classification
+    assert (
+        client.post(
+            f"/api/v1/securities/companies/{lender_id}/classification",
+            json={
+                "sector": "Information Technology",
+                "industry": "IT Services",
+                "classification_source": "analyst_reviewed",
+                "effective_date": "2026-04-01",
+            },
+        ).status_code
+        == 201
+    )
     override_resp = client.post(
         f"/api/v1/sector-templates/companies/{lender_id}/assign",
         json={
@@ -695,6 +723,18 @@ def test_assignment_history_backdating_as_of_date_uniqueness_and_immutability(
     company_id, _, _, _ = _seed_company_and_provenance(client, "History & Snapshot Co")
 
     # 1. Assign effective 2026-04-01
+    assert (
+        client.post(
+            f"/api/v1/securities/companies/{company_id}/classification",
+            json={
+                "sector": "Information Technology",
+                "industry": "IT Services",
+                "classification_source": "analyst_reviewed",
+                "effective_date": "2026-04-01",
+            },
+        ).status_code
+        == 201
+    )
     r1 = client.post(
         f"/api/v1/sector-templates/companies/{company_id}/assign",
         json={
@@ -710,6 +750,18 @@ def test_assignment_history_backdating_as_of_date_uniqueness_and_immutability(
     assert a1["template_snapshot_json"]["template_id"] == "non_financial_operating_company"
 
     # 2. Reassign effective 2026-10-01
+    assert (
+        client.post(
+            f"/api/v1/securities/companies/{company_id}/classification",
+            json={
+                "sector": "Financial Services",
+                "industry": "NBFC",
+                "classification_source": "analyst_reviewed",
+                "effective_date": "2026-10-01",
+            },
+        ).status_code
+        == 201
+    )
     r2 = client.post(
         f"/api/v1/sector-templates/companies/{company_id}/assign",
         json={
@@ -738,7 +790,7 @@ def test_assignment_history_backdating_as_of_date_uniqueness_and_immutability(
     backdated = client.post(
         f"/api/v1/sector-templates/companies/{company_id}/assign",
         json={
-            "template_id": "non_financial_operating_company",
+            "template_id": "lender_nbfc",
             "assignment_reason": "Backdated attempt",
             "effective_date": "2026-07-01",
             "assigned_by": "analyst_1",

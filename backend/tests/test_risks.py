@@ -488,7 +488,17 @@ def test_unresolved_company_duplicate_constraint_and_alembic_0014(
     assert bad.status_code == 422
     assert client.get(f"/api/v1/risks/entries/{uuid4()}").status_code == 404
 
-    # Assign template and run, then verify duplicate (assessment_run_id, rule_id) rejected
+    # Classify and assign template, then verify duplicate (assessment_run_id, rule_id) rejected
+    client.post(
+        f"/api/v1/securities/companies/{cid}/classification",
+        json={
+            "sector": "Information Technology",
+            "industry": "IT Services",
+            "classification_source": "analyst_reviewed",
+            "effective_date": "2026-04-01",
+            "auto_assign_template": False,
+        },
+    )
     client.post(
         f"/api/v1/sector-templates/companies/{cid}/assign",
         json={
