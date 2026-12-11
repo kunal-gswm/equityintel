@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { ApiClientError } from "@/lib/api/client";
 import {
   assignSectorTemplate,
@@ -55,6 +55,13 @@ export function CompanyOnboardingPanel({
   const [notesInput, setNotesInput] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSectorInput(classification?.sector ?? "");
+    setIndustryInput(classification?.industry ?? "");
+    setNotesInput("");
+    setActionError(null);
+  }, [classification?.company_id, classification?.sector, classification?.industry]);
 
   if (loading) {
     return (
@@ -144,7 +151,7 @@ export function CompanyOnboardingPanel({
         template_id: classification.applicable_template_id,
         assignment_reason: "Onboarded from verified company classification",
         effective_date: new Date().toISOString().slice(0, 10),
-        assignment_source: "exact_classification",
+        assignment_source: "manual",
       });
       const refreshed = await getCompanyClassification(classification.company_id);
       onClassificationUpdated(refreshed);
@@ -298,7 +305,8 @@ export function CompanyOnboardingPanel({
       )}
 
       {classification.onboarding_state === "template_assignment_pending" &&
-        classification.applicable_template_id && (
+        classification.applicable_template_id &&
+        classification.normalized_record_id && (
           <div className="form-actions">
             <button
               type="button"
@@ -312,7 +320,9 @@ export function CompanyOnboardingPanel({
         )}
 
       {(classification.onboarding_state === "classification_pending" ||
-        classification.onboarding_state === "unsupported_classification") && (
+        classification.onboarding_state === "unsupported_classification" ||
+        (classification.onboarding_state === "template_assignment_pending" &&
+          !classification.normalized_record_id)) && (
         <form
           className="surface-inset panel-stack"
           onSubmit={(e) => void handleSaveClassification(e)}

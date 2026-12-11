@@ -289,6 +289,21 @@ export function ResearchWorkspace() {
             onClassificationUpdated={(next) => {
               setClassification(next);
               setCoverageRefreshKey((k) => k + 1);
+              if (selectedMatch) {
+                void getCompanyResearchProfile(
+                  selectedMatch.company_id,
+                  selectedMatch.security_id,
+                )
+                  .then((profile) => {
+                    setClassification(profile.classification);
+                    setDataCoverage(profile.data_coverage);
+                    setExpectedOutcome(profile.expected_report_outcome);
+                    setReadinessNotes(profile.report_readiness_notes);
+                  })
+                  .catch(() => {
+                    // Keep updated classification state if profile refresh fails
+                  });
+              }
             }}
           />
           <div className="spacer-md" />

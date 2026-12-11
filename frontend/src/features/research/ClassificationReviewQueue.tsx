@@ -591,16 +591,18 @@ export function ClassificationReviewQueue({
               >
                 Reject Classification
               </button>
-              {selected.has_assignment_gap && selected.applicable_template_id && (
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  disabled={submitting}
-                  onClick={() => void handleAssignTemplate()}
-                >
-                  Assign {selected.applicable_template_id}
-                </button>
-              )}
+              {selected.has_assignment_gap &&
+                selected.applicable_template_id &&
+                !selected.attention_reasons.includes("legacy_classification_unreviewed") && (
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={submitting}
+                    onClick={() => void handleAssignTemplate()}
+                  >
+                    Assign {selected.applicable_template_id}
+                  </button>
+                )}
             </div>
           </form>
 
