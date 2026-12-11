@@ -11,6 +11,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
@@ -556,20 +557,10 @@ def parse_sec_edgar_companyfacts(
             "weighted_average_diluted_shares",
             [
                 ("us-gaap", "WeightedAverageNumberOfDilutedSharesOutstanding"),
-                ("ifrs-full", "WeightedAverageShares"),
+                ("ifrs-full", "DilutedWeightedAverageShares"),
             ],
             "shares",
             False,
-        ),
-        (
-            "balance_sheet",
-            "closing_diluted_shares",
-            [
-                ("dei", "EntityCommonStockSharesOutstanding"),
-                ("us-gaap", "CommonStockSharesOutstanding"),
-            ],
-            "shares",
-            True,
         ),
         (
             "balance_sheet",
@@ -758,24 +749,26 @@ def extract_metrics_from_pdf_bytes(
     reader = PdfReader(io.BytesIO(pdf_bytes))
     pages = reader.pages[:max_pages] if max_pages else reader.pages
 
+    label_paren = r"(?:\s*\([^)]*[A-Za-z][^)]*\))*"
     patterns: list[tuple[str, str, str]] = [
         (
             "income_statement",
             "revenue_from_operations",
-            r"^(?:I+\.\s*)?Revenue\s+from\s+operations\b",
+            r"^(?:I\.\s*)?Revenue\s+from\s+operations\b",
         ),
-        ("income_statement", "other_income", r"^(?:II+\.\s*)?Other\s+income\b"),
-        ("income_statement", "total_income", r"^(?:III+\.\s*)?Total\s+income\b"),
-        ("income_statement", "total_expenses", r"^(?:IV+\.\s*)?Total\s+expenses\b"),
+        ("income_statement", "other_income", r"^(?:II\.\s*)?Other\s+income\b"),
+        ("income_statement", "total_income", rf"^(?:III\.\s*)?Total\s+income{label_paren}"),
+        ("income_statement", "total_expenses", rf"^(?:IV\.\s*)?Total\s+expenses{label_paren}"),
         (
             "income_statement",
             "profit_before_tax",
-            r"^(?:VII+\.\s*|V+\.\s*)?Profit\s+before\s+tax\b",
+            rf"^(?:(?:VII|V)\.\s*)?Profit\s+before\s+tax{label_paren}",
         ),
         (
             "income_statement",
             "profit_after_tax",
-            r"^(?:IX+\.\s*|XIII+\.\s*)?Profit\s+(?:for\s+the\s+(?:year|period)|after\s+tax)\b",
+            rf"^(?:(?:IX|XIII)\.\s*)?Profit\s+(?:for\s+the\s+(?:year|period)|after\s+tax)"
+            rf"(?:\s+from\s+continuing\s+operations)?{label_paren}",
         ),
         ("balance_sheet", "total_assets", r"^Total\s+assets\b"),
         ("balance_sheet", "total_equity", r"^Total\s+equity\b"),
@@ -783,7 +776,8 @@ def extract_metrics_from_pdf_bytes(
         (
             "cash_flow",
             "operating_cash_flow",
-            r"^Net\s+cash\s+(?:flow/?\(used\)|generated\s+from|used\s+in)\s+(?:in\s+)?operating\s+activities\b",
+            rf"^Net\s+cash\s+(?:flow/?\(used\)|generated\s+from|used\s+in)\s+"
+            rf"(?:in\s+)?operating\s+activities{label_paren}",
         ),
     ]
 
@@ -1036,9 +1030,16 @@ def acquire_nse_xbrl_for_symbol(
     symbol: str,
     *,
     max_filings: int = 8,
+    authorized: bool = False,
     client: httpx.Client | None = None,
 ) -> dict[str, Any]:
-    """Discover, download, parse, and ingest NSE XBRL filings for a symbol."""
+    """Discover, download, parse, and ingest NSE XBRL filings only when explicitly authorized."""
+    if not authorized:
+        raise PermissionError(
+            "Automated NSE XBRL collection is disabled because NSE source licensing_status "
+            "is 'restricted' without documented authorization. Supply an official local XBRL "
+            "file via import_local_xbrl_filing() or pass authorized=True only with permission."
+        )
     sec = db.scalars(
         select(Security).where(Security.exchange == "NSE", Security.symbol == symbol)
     ).first()
@@ -1236,3 +1237,91 @@ def acquire_sec_edgar_for_symbol(
     finally:
         if own_client:
             http.close()
+
+
+def register_company_ir_source(
+    db: Session,
+    *,
+    provider_name: str = IR_PDF_SOURCE_NAME,
+    reference_url: str = "",
+    licensing_status: str = "unknown",
+    terms_reference: str = (
+        "Issuer investor-relations publication; verify issuer terms before redistribution."
+    ),
+    description: str = "Analyst-supplied or issuer-published investor relations financial PDF.",
+) -> DataSource:
+    """Register or update an issuer IR document source under COMPANY_FILING."""
+    return _get_or_create_source(
+        db,
+        provider_name=provider_name,
+        source_type="COMPANY_FILING",
+        licensing_status=licensing_status,
+        reference_url=reference_url,
+        terms_reference=terms_reference,
+        description=description,
+    )
+
+
+def import_local_xbrl_filing(
+    db: Session,
+    *,
+    symbol: str,
+    file_path: Path,
+    source_reference: str,
+    source_type: str = "EXCHANGE_FILING",
+    licensing_status: str = "restricted",
+    fallback_basis: str | None = None,
+    fallback_published_at: datetime | None = None,
+    run_analytics: bool = True,
+) -> dict[str, Any]:
+    """Import an analyst-supplied local XBRL XML filing with full checksum provenance."""
+    sec = db.scalars(
+        select(Security).where(Security.exchange == "NSE", Security.symbol == symbol)
+    ).first()
+    if sec is None:
+        raise ValueError(f"NSE security '{symbol}' not found.")
+    company = db.get(Company, sec.company_id)
+    assert company is not None
+
+    xml_bytes = file_path.read_bytes()
+    periods = parse_nse_xbrl_document(
+        xml_bytes,
+        filing_reference=source_reference,
+        fallback_basis=fallback_basis,
+        fallback_published_at=fallback_published_at,
+    )
+    if not periods:
+        raise ValueError(f"No valid reporting periods extracted from '{file_path}'.")
+
+    source = _get_or_create_source(
+        db,
+        provider_name=NSE_XBRL_SOURCE_NAME,
+        source_type=source_type,
+        licensing_status=licensing_status,
+        reference_url=(
+            "https://www.nseindia.com/companies-listing/corporate-filings-financial-results"
+        ),
+        terms_reference=(
+            "Analyst-supplied official XBRL filing; redistribution restricted without license."
+        ),
+        description="Official NSE corporate financial results and integrated XBRL filings.",
+    )
+    res = ingest_extracted_periods(
+        db,
+        company=company,
+        security=sec,
+        source=source,
+        raw_bytes=xml_bytes,
+        content_type="application/xml",
+        source_reference=source_reference,
+        transformation_id="nse_xbrl.local_import.v1",
+        periods=periods,
+        run_analytics=run_analytics,
+    )
+    return {
+        "symbol": symbol,
+        "source_reference": source_reference,
+        "payload_checksum": _compute_sha256_bytes(xml_bytes),
+        "periods_parsed": len(periods),
+        **res,
+    }

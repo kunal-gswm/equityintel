@@ -33,8 +33,9 @@ class DataSource(Base):
     __table_args__ = (
         UniqueConstraint("provider_name", name="uq_data_sources_provider_name"),
         CheckConstraint(
-            "source_type IN ('EXCHANGE_FILING', 'REGULATORY_FILING', 'MARKET_DATA', "
-            "'CORPORATE_ACTION', 'REFERENCE_MASTER', 'MACRO_OFFICIAL', 'NEWS', 'OTHER')",
+            "source_type IN ('EXCHANGE_FILING', 'REGULATORY_FILING', 'COMPANY_FILING', "
+            "'MARKET_DATA', 'CORPORATE_ACTION', 'REFERENCE_MASTER', 'MACRO_OFFICIAL', "
+            "'NEWS', 'OTHER')",
             name="ck_data_sources_type",
         ),
         CheckConstraint(

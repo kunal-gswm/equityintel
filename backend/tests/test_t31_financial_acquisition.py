@@ -29,9 +29,11 @@ from app.financials.acquisition import (
     acquire_sec_edgar_for_symbol,
     decode_raw_payload,
     extract_metrics_from_pdf_bytes,
+    import_local_xbrl_filing,
     ingest_extracted_periods,
     parse_nse_xbrl_document,
     parse_sec_edgar_companyfacts,
+    register_company_ir_source,
 )
 from app.main import create_app
 from app.market_data.models import MarketObservation
@@ -380,7 +382,9 @@ def test_idempotent_ingestion_and_failed_retrieval_provenance(
         return httpx.Response(500, text="Upstream error")
 
     with httpx.Client(transport=httpx.MockTransport(_failing_handler)) as mock_client:
-        res = acquire_nse_xbrl_for_symbol(db, "RVNL", max_filings=1, client=mock_client)
+        res = acquire_nse_xbrl_for_symbol(
+            db, "RVNL", max_filings=1, authorized=True, client=mock_client
+        )
     assert res["created_periods"] == 0
     failed_ret = db.scalar(
         select(SourceRetrieval).where(SourceRetrieval.retrieval_status == "failed")
@@ -447,7 +451,9 @@ def test_end_to_end_acquired_financials_to_quality_ratios_report_and_pdf(
         return httpx.Response(404)
 
     with httpx.Client(transport=httpx.MockTransport(_nse_handler)) as mock_client:
-        acq_res = acquire_nse_xbrl_for_symbol(db, "RVNL", max_filings=2, client=mock_client)
+        acq_res = acquire_nse_xbrl_for_symbol(
+            db, "RVNL", max_filings=2, authorized=True, client=mock_client
+        )
     assert acq_res["created_periods"] == 1
 
     # Verify quality + ratios populated automatically
@@ -709,8 +715,8 @@ def test_sec_edgar_supports_ifrs_and_dei_taxonomies() -> None:
     assert by_key["total_income"].reported_value == Decimal("160000.0000")
     assert by_key["eps"].reported_value == Decimal("64.5000")
     assert by_key["eps"].unit == "per_share"
-    assert by_key["closing_diluted_shares"].reported_value == Decimal("415.0000")
-    assert by_key["closing_diluted_shares"].unit == "crores"
+    # Ordinary DEI common shares must NEVER be mapped to closing_diluted_shares
+    assert "closing_diluted_shares" not in by_key
 
 
 def test_pdf_column_aware_extraction_ignores_notes_and_comparative_column() -> None:
@@ -884,9 +890,219 @@ def test_lossless_binary_raw_payload_and_source_licensing_separation(
         return httpx.Response(200, json={"data": []} if "integrated" in str(request.url) else [])
 
     with httpx.Client(transport=httpx.MockTransport(_nse_empty)) as mock_nse:
-        acquire_nse_xbrl_for_symbol(db, "HDFCBANK", max_filings=1, client=mock_nse)
+        acquire_nse_xbrl_for_symbol(db, "HDFCBANK", max_filings=1, authorized=True, client=mock_nse)
 
     nse_src = db.scalar(select(DataSource).where(DataSource.provider_name == NSE_XBRL_SOURCE_NAME))
     assert nse_src is not None
     assert nse_src.source_type == "EXCHANGE_FILING"
     assert nse_src.licensing_status == "restricted"
+
+
+def test_nse_automated_acquisition_blocked_without_authorization(
+    db_and_client: tuple[Session, TestClient],
+) -> None:
+    """Automated NSE acquisition must fail closed unless explicitly authorized."""
+    db, _ = db_and_client
+    called = False
+
+    def _never_called(request: httpx.Request) -> httpx.Response:
+        nonlocal called
+        called = True
+        return httpx.Response(200, json={"data": []})
+
+    with httpx.Client(transport=httpx.MockTransport(_never_called)) as mock_client:
+        with pytest.raises(PermissionError, match="restricted"):
+            acquire_nse_xbrl_for_symbol(db, "RVNL", client=mock_client)
+    assert called is False
+
+
+def test_manual_local_xbrl_import_and_company_filing_source(
+    db_and_client: tuple[Session, TestClient],
+    tmp_path: Path,
+) -> None:
+    """Manual local XBRL import records checksum provenance and is idempotent."""
+    db, _ = db_and_client
+    ingest_security_master(
+        db,
+        SecurityMasterIngestRequest(
+            exchange="NSE",
+            csv_content=(
+                "SYMBOL,NAME OF COMPANY, SERIES, DATE OF LISTING, ISIN NUMBER\n"
+                "IRFC,Indian Railway Finance Corporation Limited,EQ,29-JAN-2021,INE053F01010\n"
+            ),
+        ),
+    )
+    xml_bytes = _build_nse_xbrl_xml(basis="Standalone", include_quarterly=False)
+    xbrl_file = tmp_path / "irfc_fy25.xml"
+    xbrl_file.write_bytes(xml_bytes)
+    expected_sha = hashlib.sha256(xml_bytes).hexdigest()
+
+    first = import_local_xbrl_filing(
+        db,
+        symbol="IRFC",
+        file_path=xbrl_file,
+        source_reference="manual://irfc_fy25.xml",
+    )
+    assert first["payload_checksum"] == expected_sha
+    assert first["created_periods"] == 1
+    assert first["created_items"] > 0
+
+    second = import_local_xbrl_filing(
+        db,
+        symbol="IRFC",
+        file_path=xbrl_file,
+        source_reference="manual://irfc_fy25.xml",
+    )
+    assert second["created_periods"] == 0
+    assert second["created_items"] == 0
+
+    ir_src = register_company_ir_source(
+        db,
+        provider_name="IRFC Investor Relations PDF",
+        reference_url="https://irfc.co.in",
+    )
+    db.commit()
+    assert ir_src.source_type == "COMPANY_FILING"
+    assert ir_src.licensing_status == "unknown"
+
+
+def test_sec_ordinary_shares_never_enter_diluted_share_fields() -> None:
+    """Ordinary common shares and ambiguous basic/diluted concepts must not fill diluted fields."""
+    payload = {
+        "cik": 1144967,
+        "facts": {
+            "dei": {
+                "EntityCommonStockSharesOutstanding": {
+                    "units": {
+                        "shares": [
+                            {
+                                "end": "2025-03-31",
+                                "val": 7652221674,
+                                "form": "20-F",
+                                "filed": "2025-07-29",
+                            }
+                        ]
+                    }
+                }
+            },
+            "us-gaap": {
+                "CommonStockSharesOutstanding": {
+                    "units": {
+                        "shares": [
+                            {
+                                "end": "2025-03-31",
+                                "val": 7652221674,
+                                "form": "20-F",
+                                "filed": "2025-07-29",
+                            }
+                        ]
+                    }
+                }
+            },
+            "ifrs-full": {
+                "WeightedAverageShares": {
+                    "units": {
+                        "shares": [
+                            {
+                                "start": "2024-04-01",
+                                "end": "2025-03-31",
+                                "val": 7600000000,
+                                "form": "20-F",
+                                "filed": "2025-07-29",
+                            }
+                        ]
+                    }
+                }
+            },
+        },
+    }
+    periods = parse_sec_edgar_companyfacts(
+        json.dumps(payload).encode("utf-8"), cik="0001144967", target_years={2025}
+    )
+    assert periods == []
+
+
+def test_pdf_ignores_other_income_subline_and_handles_parenthetical_pat() -> None:
+    """Rolled-up Other Income without a total stays absent; parenthetical PAT is extracted."""
+    pdf_bytes = _make_sample_pdf_bytes(
+        [
+            "Statement of Profit and Loss (Amounts in INR Crores)",
+            "Particulars Notes Year Ended 31st March 2025 Year Ended 31st March 2024",
+            "II. Other Income",
+            "(I) Dividend Income 0.72 0.78",
+            "(II) Other Income 25 3.55 6.51",
+            "III. Total Income (I+II) 27,156.41 26,655.92",
+            "XIII. Profit for the Period "
+            "(From continuing & discontinuing operations) (IX+ XII) 6,502.00 6,412.11",
+        ]
+    )
+    extracted = extract_metrics_from_pdf_bytes(
+        pdf_bytes,
+        period_start=date(2024, 4, 1),
+        period_end=date(2025, 3, 31),
+        reporting_frequency="annual",
+        reporting_basis="standalone",
+        filing_reference="https://ir.example.com/irfc.pdf",
+    )
+    by_key = {i.metric_key: i.reported_value for i in extracted.items}
+    assert "other_income" not in by_key
+    assert by_key["total_income"] == Decimal("27156.4100")
+    assert by_key["profit_after_tax"] == Decimal("6502.0000")
+
+
+def test_reconciliation_manifest_detects_checksum_and_value_mismatches() -> None:
+    """Reconciliation verifier must fail on checksum, missing, wrong value, or forbidden metric."""
+    from app.financials.acquisition import ExtractedLineItem, ExtractedPeriod
+    from scripts.verify_t31_real_filings import reconcile_period_against_entry
+
+    raw = b"sample-bytes"
+    good_sha = hashlib.sha256(raw).hexdigest()
+    period = ExtractedPeriod(
+        period_start=date(2024, 4, 1),
+        period_end=date(2025, 3, 31),
+        fiscal_year="FY2024-25",
+        reporting_frequency="annual",
+        reporting_basis="standalone",
+        published_at=datetime(2025, 5, 1, tzinfo=UTC),
+        currency="INR",
+        filing_reference="test://x",
+        items=[
+            ExtractedLineItem(
+                "income_statement", "total_income", "TI", Decimal("100.0000"), "crores"
+            ),
+            ExtractedLineItem(
+                "income_statement", "other_income", "OI", Decimal("3.5500"), "crores"
+            ),
+        ],
+    )
+    entry = {
+        "id": "unit_check",
+        "expected_sha256": "0" * 64,
+        "period_start": "2024-04-01",
+        "period_end": "2025-03-31",
+        "reporting_frequency": "annual",
+        "reporting_basis": "standalone",
+        "expected_metrics": {
+            "total_income": {"value": "101.0000", "unit": "crores"},
+            "profit_after_tax": {"value": "50.0000", "unit": "crores"},
+        },
+        "must_be_absent": ["other_income"],
+    }
+    errs = reconcile_period_against_entry(raw_bytes=raw, periods=[period], entry=entry)
+    assert any("checksum mismatch" in e for e in errs)
+    assert any("value mismatch" in e for e in errs)
+    assert any("missing required metric 'profit_after_tax'" in e for e in errs)
+    assert any("must be absent" in e for e in errs)
+
+    # Matching entry with no forbidden key passes cleanly
+    entry_ok = {
+        "id": "unit_ok",
+        "expected_sha256": good_sha,
+        "period_start": "2024-04-01",
+        "period_end": "2025-03-31",
+        "reporting_frequency": "annual",
+        "reporting_basis": "standalone",
+        "expected_metrics": {"total_income": {"value": "100.0000", "unit": "crores"}},
+        "must_be_absent": ["closing_diluted_shares"],
+    }
+    assert reconcile_period_against_entry(raw_bytes=raw, periods=[period], entry=entry_ok) == []

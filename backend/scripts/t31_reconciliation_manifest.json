@@ -1,0 +1,54 @@
+{
+  "manifest_version": "t31_r2.v1",
+  "description": "Non-redistributive reconciliation manifest containing only permitted metadata, SHA-256 checksums, and expected normalized values.",
+  "entries": [
+    {
+      "id": "hdfcbank_sec_edgar_fy25",
+      "source_kind": "sec_edgar",
+      "symbol": "HDFCBANK",
+      "cik": "0001144967",
+      "source_reference": "https://data.sec.gov/api/xbrl/companyfacts/CIK0001144967.json",
+      "expected_sha256": "6a86c7334d16cdf181c7f62932810ccf2e8213761ea3144719faef9aa69f6ad1",
+      "period_start": "2024-04-01",
+      "period_end": "2025-03-31",
+      "reporting_frequency": "annual",
+      "reporting_basis": "consolidated",
+      "expected_metrics": {
+        "total_income": { "value": "219012.8100", "unit": "crores" },
+        "net_interest_income": { "value": "140448.5600", "unit": "crores" },
+        "profit_after_tax": { "value": "67350.8300", "unit": "crores" },
+        "eps": { "value": "89.6300", "unit": "per_share" },
+        "weighted_average_diluted_shares": { "value": "765.9434", "unit": "crores" },
+        "total_assets": { "value": "4818767.1100", "unit": "crores" },
+        "total_liabilities": { "value": "3956478.0100", "unit": "crores" },
+        "total_equity": { "value": "767689.1400", "unit": "crores" },
+        "operating_cash_flow": { "value": "119561.7400", "unit": "crores" }
+      },
+      "must_be_absent": ["closing_diluted_shares"]
+    },
+    {
+      "id": "irfc_ar_pdf_fy25",
+      "source_kind": "company_pdf",
+      "symbol": "IRFC",
+      "source_reference": "https://irfc.co.in/sites/default/files/inline-files/Annual%20Report%202024-25_0.pdf",
+      "expected_sha256": "d07a9016b352b9d2c8bd10db41038a2afb0f2df61b90cc1baf552d6fb8eb4a06",
+      "max_pages": 165,
+      "period_start": "2024-04-01",
+      "period_end": "2025-03-31",
+      "reporting_frequency": "annual",
+      "reporting_basis": "standalone",
+      "expected_metrics": {
+        "revenue_from_operations": { "value": "27152.1400", "unit": "crores" },
+        "total_income": { "value": "27156.4100", "unit": "crores" },
+        "total_expenses": { "value": "20654.4100", "unit": "crores" },
+        "profit_before_tax": { "value": "6502.0000", "unit": "crores" },
+        "profit_after_tax": { "value": "6502.0000", "unit": "crores" },
+        "total_assets": { "value": "488834.6800", "unit": "crores" },
+        "total_liabilities": { "value": "436166.9100", "unit": "crores" },
+        "total_equity": { "value": "52667.7700", "unit": "crores" },
+        "operating_cash_flow": { "value": "8229.5700", "unit": "crores" }
+      },
+      "must_be_absent": ["other_income"]
+    }
+  ]
+}

@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 SourceType = Literal[
     "EXCHANGE_FILING",
     "REGULATORY_FILING",
+    "COMPANY_FILING",
     "MARKET_DATA",
     "CORPORATE_ACTION",
     "REFERENCE_MASTER",
