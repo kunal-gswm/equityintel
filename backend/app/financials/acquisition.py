@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
@@ -54,6 +55,33 @@ class ExtractedPeriod:
     currency: str
     filing_reference: str
     items: list[ExtractedLineItem] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+def encode_raw_payload(raw_bytes: bytes, content_type: str) -> tuple[str, str]:
+    """Encode raw bytes losslessly for Text storage, using base64 for binary/non-UTF-8."""
+    ct_lower = content_type.lower()
+    is_binary_ct = any(
+        ct_lower.startswith(prefix)
+        for prefix in ("application/pdf", "application/octet-stream", "application/zip")
+    )
+    if not is_binary_ct:
+        try:
+            text = raw_bytes.decode("utf-8")
+            if text.encode("utf-8") == raw_bytes:
+                return text, content_type
+        except UnicodeDecodeError:
+            pass
+    encoded = base64.b64encode(raw_bytes).decode("ascii")
+    marked_ct = content_type if ";base64" in ct_lower else f"{content_type};base64"
+    return encoded, marked_ct
+
+
+def decode_raw_payload(raw_content: str, content_type: str) -> bytes:
+    """Reconstruct exact original bytes from a stored RawPayload."""
+    if ";base64" in content_type.lower():
+        return base64.b64decode(raw_content.encode("ascii"))
+    return raw_content.encode("utf-8")
 
 
 def _compute_sha256_bytes(data: bytes) -> str:
@@ -116,6 +144,18 @@ def _get_or_create_source(
         select(DataSource).where(DataSource.provider_name == provider_name)
     ).first()
     if existing is not None:
+        changed = False
+        if existing.source_type != source_type:
+            existing.source_type = source_type
+            changed = True
+        if existing.licensing_status != licensing_status:
+            existing.licensing_status = licensing_status
+            changed = True
+        if existing.terms_reference != terms_reference:
+            existing.terms_reference = terms_reference
+            changed = True
+        if changed:
+            db.flush()
         return existing
     src = DataSource(
         provider_name=provider_name,
@@ -138,56 +178,91 @@ def parse_nse_xbrl_document(
     fallback_basis: str | None = None,
     fallback_published_at: datetime | None = None,
 ) -> list[ExtractedPeriod]:
-    """Parse an NSE INDAS / NBFC_INDAS / BANKING XBRL XML into canonical ExtractedPeriods."""
+    """Parse an NSE INDAS / NBFC_INDAS / BANKING XBRL XML using structural context discovery."""
     root = ET.fromstring(xml_bytes)
-    contexts: dict[str, tuple[date | None, date | None, date | None]] = {}
-    for el in root:
-        if el.tag.endswith("}context"):
-            cid = el.attrib.get("id", "")
-            per = el.find("{http://www.xbrl.org/2003/instance}period")
-            if per is None:
-                continue
-            sd_txt = per.findtext("{http://www.xbrl.org/2003/instance}startDate")
-            ed_txt = per.findtext("{http://www.xbrl.org/2003/instance}endDate")
-            inst_txt = per.findtext("{http://www.xbrl.org/2003/instance}instant")
-            contexts[cid] = (
-                date.fromisoformat(sd_txt.strip()) if sd_txt else None,
-                date.fromisoformat(ed_txt.strip()) if ed_txt else None,
-                date.fromisoformat(inst_txt.strip()) if inst_txt else None,
-            )
 
+    @dataclass(frozen=True)
+    class _CtxMeta:
+        start_date: date | None
+        end_date: date | None
+        instant_date: date | None
+        has_dimensions: bool
+
+    contexts: dict[str, _CtxMeta] = {}
+    for el in root.iter():
+        if el.tag.split("}")[-1] != "context":
+            continue
+        cid = el.attrib.get("id", "")
+        if not cid:
+            continue
+        sd_txt: str | None = None
+        ed_txt: str | None = None
+        inst_txt: str | None = None
+        has_dims = False
+        for ch in el.iter():
+            ln = ch.tag.split("}")[-1]
+            if ln == "startDate" and ch.text:
+                sd_txt = ch.text.strip()
+            elif ln == "endDate" and ch.text:
+                ed_txt = ch.text.strip()
+            elif ln == "instant" and ch.text:
+                inst_txt = ch.text.strip()
+            elif ln in {"explicitMember", "typedMember"}:
+                has_dims = True
+        contexts[cid] = _CtxMeta(
+            start_date=date.fromisoformat(sd_txt) if sd_txt else None,
+            end_date=date.fromisoformat(ed_txt) if ed_txt else None,
+            instant_date=date.fromisoformat(inst_txt) if inst_txt else None,
+            has_dimensions=has_dims,
+        )
+
+    # Collect facts only for known non-dimensional contexts (primary financial statements)
     by_ctx: dict[str, dict[str, tuple[str, str | None]]] = {}
     for el in root:
         ctx_ref = el.attrib.get("contextRef")
         if not ctx_ref or not el.text or not el.text.strip():
             continue
+        cmeta = contexts.get(ctx_ref)
+        if cmeta is None or cmeta.has_dimensions:
+            continue
         tag = el.tag.split("}")[-1]
         by_ctx.setdefault(ctx_ref, {})[tag] = (el.text.strip(), el.attrib.get("unitRef"))
 
-    # Determine reporting basis & publication date from global tags
-    raw_basis = None
+    # Determine reporting basis & publication date from non-dimensional global tags
+    found_bases: set[str] = set()
     pub_dt = fallback_published_at
     currency = "INR"
     for tags_map in by_ctx.values():
         if "NatureOfReportStandaloneConsolidated" in tags_map:
-            raw_basis = tags_map["NatureOfReportStandaloneConsolidated"][0].lower()
+            raw_b = tags_map["NatureOfReportStandaloneConsolidated"][0].strip().lower()
+            if raw_b == "consolidated":
+                found_bases.add("consolidated")
+            elif raw_b in {"standalone", "non-consolidated"}:
+                found_bases.add("standalone")
+            elif raw_b:
+                found_bases.add(f"unknown:{raw_b}")
         if "DateOfBoardMeetingWhenFinancialResultsWereApproved" in tags_map and pub_dt is None:
             pub_dt = _parse_nse_datetime(
                 tags_map["DateOfBoardMeetingWhenFinancialResultsWereApproved"][0]
             )
         if "DescriptionOfPresentationCurrency" in tags_map:
-            cur_val = tags_map["DescriptionOfPresentationCurrency"][0].upper()
+            cur_val = tags_map["DescriptionOfPresentationCurrency"][0].strip().upper()
             if len(cur_val) == 3:
                 currency = cur_val
 
-    if raw_basis == "consolidated":
-        basis = "consolidated"
-    elif raw_basis in {"standalone", "non-consolidated"}:
-        basis = "standalone"
-    elif fallback_basis in {"consolidated", "standalone"}:
+    if len(found_bases) > 1:
+        raise ValueError(f"Ambiguous reporting basis in XBRL filing: {sorted(found_bases)}")
+    if len(found_bases) == 1:
+        only_basis = next(iter(found_bases))
+        if only_basis not in {"standalone", "consolidated"}:
+            raise ValueError(f"Unsupported reporting basis in XBRL filing: {only_basis}")
+        basis = only_basis
+    elif fallback_basis in {"standalone", "consolidated"}:
         basis = fallback_basis
     else:
-        basis = "standalone"
+        raise ValueError(
+            "Unknown reporting basis in XBRL filing; refusing to default to standalone."
+        )
 
     def _inr_crore(val_str: str) -> Decimal | None:
         val = _parse_decimal(val_str)
@@ -203,12 +278,18 @@ def parse_nse_xbrl_document(
             return (val * Decimal("100")).quantize(Decimal("0.0001"))
         return val.quantize(Decimal("0.0001"))
 
-    # Map instant contexts (Balance Sheet) by instant date
-    bs_by_date: dict[date, list[ExtractedLineItem]] = {}
+    # Merge non-dimensional instant contexts by instant_date
+    instant_tags_by_date: dict[date, dict[str, tuple[str, str | None]]] = {}
     for ctx_ref, tags_map in by_ctx.items():
-        _, _, inst_dt = contexts.get(ctx_ref, (None, None, None))
-        if inst_dt is None or ctx_ref != "OneI":
+        cmeta = contexts[ctx_ref]
+        if cmeta.instant_date is None:
             continue
+        merged = instant_tags_by_date.setdefault(cmeta.instant_date, {})
+        for tag, val_tuple in tags_map.items():
+            merged.setdefault(tag, val_tuple)
+
+    bs_by_date: dict[date, list[ExtractedLineItem]] = {}
+    for inst_dt, tags_map in instant_tags_by_date.items():
         bs_items: list[ExtractedLineItem] = []
 
         def _add_bs(
@@ -233,7 +314,6 @@ def parse_nse_xbrl_document(
             "CashAndCashEquivalents",
             "CashAndBalancesWithReserveBankOfIndia",
         )
-        # Total debt = Borrowings + DebtSecurities + SubordinatedLiabilities where available
         debt_parts: list[Decimal] = []
         for debt_tag in (
             "Borrowings",
@@ -259,33 +339,44 @@ def parse_nse_xbrl_document(
         if bs_items:
             bs_by_date[inst_dt] = bs_items
 
-    # Extract duration contexts (`FourD` for annual, `OneD` for quarterly)
-    periods: list[ExtractedPeriod] = []
-    for ctx_ref in ("FourD", "OneD"):
-        if ctx_ref not in by_ctx:
+    # Group non-dimensional duration contexts structurally by (p_start, p_end, freq)
+    duration_groups: dict[tuple[date, date, str], dict[str, tuple[str, str | None]]] = {}
+    unmatched_durations: list[str] = []
+    for ctx_ref, tags_map in by_ctx.items():
+        cmeta = contexts[ctx_ref]
+        if cmeta.instant_date is not None:
             continue
-        tags_map = by_ctx[ctx_ref]
         sd_txt = tags_map.get("DateOfStartOfReportingPeriod", (None, None))[0]
         ed_txt = tags_map.get("DateOfEndOfReportingPeriod", (None, None))[0]
-        ctx_sd, ctx_ed, _ = contexts.get(ctx_ref, (None, None, None))
         try:
-            p_start = date.fromisoformat(sd_txt) if sd_txt else ctx_sd
-            p_end = date.fromisoformat(ed_txt) if ed_txt else ctx_ed
+            p_start = date.fromisoformat(sd_txt) if sd_txt else cmeta.start_date
+            p_end = date.fromisoformat(ed_txt) if ed_txt else cmeta.end_date
         except ValueError:
+            unmatched_durations.append(f"invalid_dates:{ctx_ref}")
             continue
-        if p_start is None or p_end is None:
+        if p_start is None or p_end is None or p_end < p_start:
+            unmatched_durations.append(f"incomplete_period:{ctx_ref}")
             continue
 
         days = (p_end - p_start).days + 1
         if 350 <= days <= 380:
             freq = "annual"
-        elif 80 <= days <= 100:
-            freq = "quarterly"
         elif 170 <= days <= 195:
             freq = "half_yearly"
+        elif 80 <= days <= 105:
+            freq = "quarterly"
         else:
+            unmatched_durations.append(f"unsupported_duration_days:{days}:{ctx_ref}")
             continue
 
+        grp = duration_groups.setdefault((p_start, p_end, freq), {})
+        for tag, val_tuple in tags_map.items():
+            grp.setdefault(tag, val_tuple)
+
+    periods: list[ExtractedPeriod] = []
+    for (p_start, p_end, freq), tags_map in sorted(
+        duration_groups.items(), key=lambda kv: (kv[0][1], kv[0][2])
+    ):
         items: list[ExtractedLineItem] = []
 
         def _add_is(
@@ -408,6 +499,7 @@ def parse_nse_xbrl_document(
                     currency=currency,
                     filing_reference=filing_reference,
                     items=items,
+                    warnings=list(unmatched_durations),
                 )
             )
     return periods
@@ -419,50 +511,124 @@ def parse_sec_edgar_companyfacts(
     cik: str,
     target_years: set[int] | None = None,
 ) -> list[ExtractedPeriod]:
-    """Extract annual 20-F consolidated INR and diluted-share facts from SEC CompanyFacts JSON."""
+    """Extract annual 20-F consolidated INR, EPS, and share facts across SEC taxonomies."""
     payload = json.loads(json_bytes.decode("utf-8"))
-    us_gaap = payload.get("facts", {}).get("us-gaap", {})
-    if not us_gaap:
+    facts_by_tax: dict[str, dict[str, Any]] = payload.get("facts", {})
+    if not facts_by_tax:
         return []
 
-    concept_map: list[tuple[str, str, list[str], str]] = [
-        ("income_statement", "total_income", ["Revenues"], "INR"),
-        ("income_statement", "net_interest_income", ["InterestIncomeExpenseNet"], "INR"),
-        ("income_statement", "profit_after_tax", ["NetIncomeLoss"], "INR"),
-        ("income_statement", "eps", ["EarningsPerShareDiluted"], "INR/shares"),
+    # (stmt_type, metric_key, [(taxonomy, concept_name), ...], unit_key, is_instant)
+    concept_map: list[tuple[str, str, list[tuple[str, str]], str, bool]] = [
+        (
+            "income_statement",
+            "total_income",
+            [("us-gaap", "Revenues"), ("ifrs-full", "Revenue")],
+            "INR",
+            False,
+        ),
+        (
+            "income_statement",
+            "net_interest_income",
+            [("us-gaap", "InterestIncomeExpenseNet"), ("ifrs-full", "NetInterestIncome")],
+            "INR",
+            False,
+        ),
+        (
+            "income_statement",
+            "profit_after_tax",
+            [("us-gaap", "NetIncomeLoss"), ("ifrs-full", "ProfitLoss")],
+            "INR",
+            False,
+        ),
+        (
+            "income_statement",
+            "eps",
+            [
+                ("us-gaap", "EarningsPerShareDiluted"),
+                ("ifrs-full", "DilutedEarningsLossPerShare"),
+                ("ifrs-full", "BasicAndDilutedEarningsLossPerShare"),
+            ],
+            "INR/shares",
+            False,
+        ),
         (
             "income_statement",
             "weighted_average_diluted_shares",
-            ["WeightedAverageNumberOfDilutedSharesOutstanding"],
+            [
+                ("us-gaap", "WeightedAverageNumberOfDilutedSharesOutstanding"),
+                ("ifrs-full", "WeightedAverageShares"),
+            ],
             "shares",
+            False,
         ),
-        ("balance_sheet", "total_assets", ["Assets"], "INR"),
-        ("balance_sheet", "total_liabilities", ["Liabilities"], "INR"),
-        ("balance_sheet", "total_equity", ["StockholdersEquity"], "INR"),
+        (
+            "balance_sheet",
+            "closing_diluted_shares",
+            [
+                ("dei", "EntityCommonStockSharesOutstanding"),
+                ("us-gaap", "CommonStockSharesOutstanding"),
+            ],
+            "shares",
+            True,
+        ),
+        (
+            "balance_sheet",
+            "total_assets",
+            [("us-gaap", "Assets"), ("ifrs-full", "Assets")],
+            "INR",
+            True,
+        ),
+        (
+            "balance_sheet",
+            "total_liabilities",
+            [("us-gaap", "Liabilities"), ("ifrs-full", "Liabilities")],
+            "INR",
+            True,
+        ),
+        (
+            "balance_sheet",
+            "total_equity",
+            [("us-gaap", "StockholdersEquity"), ("ifrs-full", "Equity")],
+            "INR",
+            True,
+        ),
         (
             "cash_flow",
             "operating_cash_flow",
-            ["NetCashProvidedByUsedInOperatingActivities"],
+            [
+                ("us-gaap", "NetCashProvidedByUsedInOperatingActivities"),
+                ("ifrs-full", "CashFlowsFromUsedInOperatingActivities"),
+            ],
             "INR",
+            False,
         ),
         (
             "cash_flow",
             "investing_cash_flow",
-            ["NetCashProvidedByUsedInInvestingActivities"],
+            [
+                ("us-gaap", "NetCashProvidedByUsedInInvestingActivities"),
+                ("ifrs-full", "CashFlowsFromUsedInInvestingActivities"),
+            ],
             "INR",
+            False,
         ),
         (
             "cash_flow",
             "financing_cash_flow",
-            ["NetCashProvidedByUsedInFinancingActivities"],
+            [
+                ("us-gaap", "NetCashProvidedByUsedInFinancingActivities"),
+                ("ifrs-full", "CashFlowsFromUsedInFinancingActivities"),
+            ],
             "INR",
+            False,
         ),
     ]
 
     periods_by_end: dict[date, ExtractedPeriod] = {}
-    for stmt_type, metric_key, concept_names, unit_key in concept_map:
-        for cname in concept_names:
-            cobj = us_gaap.get(cname, {})
+    for stmt_type, metric_key, tax_concepts, unit_key, is_instant in concept_map:
+        for tax_name, cname in tax_concepts:
+            tax_dict = facts_by_tax.get(tax_name, {})
+            cobj = tax_dict.get(cname, {})
             entries = cobj.get("units", {}).get(unit_key, [])
             for row in entries:
                 if row.get("form") != "20-F":
@@ -475,7 +641,7 @@ def parse_sec_edgar_companyfacts(
                 if target_years and p_end.year not in target_years:
                     continue
                 start_str = row.get("start")
-                if start_str:
+                if start_str and not is_instant:
                     p_start = date.fromisoformat(start_str)
                     if (p_end - p_start).days + 1 < 350:
                         continue
@@ -514,9 +680,67 @@ def parse_sec_edgar_companyfacts(
                     i.statement_type == stmt_type and i.metric_key == metric_key for i in ep.items
                 ):
                     ep.items.append(
-                        ExtractedLineItem(stmt_type, metric_key, cname, norm_val, norm_unit)
+                        ExtractedLineItem(
+                            stmt_type, metric_key, f"{tax_name}:{cname}", norm_val, norm_unit
+                        )
                     )
     return list(periods_by_end.values())
+
+
+_MONTH_MAP = {
+    "jan": 1,
+    "january": 1,
+    "feb": 2,
+    "february": 2,
+    "mar": 3,
+    "march": 3,
+    "apr": 4,
+    "april": 4,
+    "may": 5,
+    "jun": 6,
+    "june": 6,
+    "jul": 7,
+    "july": 7,
+    "aug": 8,
+    "august": 8,
+    "sep": 9,
+    "sept": 9,
+    "september": 9,
+    "oct": 10,
+    "october": 10,
+    "nov": 11,
+    "november": 11,
+    "dec": 12,
+    "december": 12,
+}
+
+
+def _extract_header_dates(line: str) -> list[date]:
+    """Extract ordered period-end dates from a financial statement table header line."""
+    dates: list[date] = []
+    # Match e.g. '31st March 2025', '31 March, 2025', 'March 31, 2025', '2025-03-31', '31.03.2025'
+    pat = re.compile(
+        r"(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]+)[,\s]+(\d{4})"
+        r"|([A-Za-z]+)\s+(\d{1,2})(?:st|nd|rd|th)?[,\s]+(\d{4})"
+        r"|(\d{4})-(\d{2})-(\d{2})"
+        r"|(\d{2})[./-](\d{2})[./-](\d{4})",
+        re.IGNORECASE,
+    )
+    for m in pat.finditer(line):
+        try:
+            if m.group(1):
+                d, mon, y = int(m.group(1)), _MONTH_MAP.get(m.group(2).lower()), int(m.group(3))
+            elif m.group(4):
+                mon, d, y = _MONTH_MAP.get(m.group(4).lower()), int(m.group(5)), int(m.group(6))
+            elif m.group(7):
+                y, mon, d = int(m.group(7)), int(m.group(8)), int(m.group(9))
+            else:
+                d, mon, y = int(m.group(10)), int(m.group(11)), int(m.group(12))
+            if mon is not None:
+                dates.append(date(y, mon, d))
+        except ValueError:
+            continue
+    return dates
 
 
 def extract_metrics_from_pdf_bytes(
@@ -530,55 +754,101 @@ def extract_metrics_from_pdf_bytes(
     published_at: datetime | None = None,
     max_pages: int | None = None,
 ) -> ExtractedPeriod:
-    """Extract deterministic financial statement line items from an official IR PDF."""
+    """Extract column-aligned financial statement items from an official IR PDF."""
     reader = PdfReader(io.BytesIO(pdf_bytes))
     pages = reader.pages[:max_pages] if max_pages else reader.pages
-    full_text = "\n".join(page.extract_text() or "" for page in pages)
-
-    divisor = Decimal("1")
-    unit_label = "crores"
-    if re.search(r"(₹|rs\.?|inr)\s*in\s*millions?", full_text, re.I):
-        divisor = MILLION_TO_CRORE
-    elif re.search(r"(₹|rs\.?|inr)\s*in\s*lakhs?", full_text, re.I):
-        divisor = Decimal("100")
 
     patterns: list[tuple[str, str, str]] = [
-        ("income_statement", "revenue_from_operations", r"Revenue\s+from\s+operations"),
-        ("income_statement", "other_income", r"Other\s+income"),
-        ("income_statement", "total_income", r"Total\s+income"),
-        ("income_statement", "total_expenses", r"Total\s+expenses"),
-        ("income_statement", "profit_before_tax", r"Profit\s+before\s+tax"),
+        (
+            "income_statement",
+            "revenue_from_operations",
+            r"^(?:I+\.\s*)?Revenue\s+from\s+operations\b",
+        ),
+        ("income_statement", "other_income", r"^(?:II+\.\s*)?Other\s+income\b"),
+        ("income_statement", "total_income", r"^(?:III+\.\s*)?Total\s+income\b"),
+        ("income_statement", "total_expenses", r"^(?:IV+\.\s*)?Total\s+expenses\b"),
+        (
+            "income_statement",
+            "profit_before_tax",
+            r"^(?:VII+\.\s*|V+\.\s*)?Profit\s+before\s+tax\b",
+        ),
         (
             "income_statement",
             "profit_after_tax",
-            r"Profit\s+(?:for\s+the\s+(?:year|period)|after\s+tax)",
+            r"^(?:IX+\.\s*|XIII+\.\s*)?Profit\s+(?:for\s+the\s+(?:year|period)|after\s+tax)\b",
         ),
-        ("balance_sheet", "total_assets", r"Total\s+assets"),
-        ("balance_sheet", "total_equity", r"Total\s+equity"),
-        ("balance_sheet", "total_liabilities", r"Total\s+liabilities"),
+        ("balance_sheet", "total_assets", r"^Total\s+assets\b"),
+        ("balance_sheet", "total_equity", r"^Total\s+equity\b"),
+        ("balance_sheet", "total_liabilities", r"^Total\s+liabilities\b"),
         (
             "cash_flow",
             "operating_cash_flow",
-            r"Net\s+cash\s+(?:generated\s+from|used\s+in)\s+operating\s+activities",
+            r"^Net\s+cash\s+(?:flow/?\(used\)|generated\s+from|used\s+in)\s+(?:in\s+)?operating\s+activities\b",
         ),
     ]
 
-    items: list[ExtractedLineItem] = []
-    for stmt_type, metric_key, label_pat in patterns:
-        m = re.search(
-            rf"({label_pat})\s+([(\-]?\d[\d,]*(?:\.\d+)?\)?)",
-            full_text,
-            re.IGNORECASE,
-        )
-        if m:
-            raw_val = _parse_decimal(m.group(2))
-            if raw_val is not None:
+    val_tok_pat = re.compile(r"\(\s*\d[\d,]*(?:\.\d+)?\s*\)|-?\d[\d,]*(?:\.\d+)?|--?")
+    items_by_key: dict[tuple[str, str], ExtractedLineItem] = {}
+    warnings: list[str] = []
+
+    for page_idx, page in enumerate(pages, start=1):
+        page_text = page.extract_text() or ""
+        if not page_text.strip():
+            continue
+
+        divisor = Decimal("1")
+        if re.search(r"(₹|rs\.?|inr|amounts)\s*in\s*millions?", page_text, re.I):
+            divisor = MILLION_TO_CRORE
+        elif re.search(r"(₹|rs\.?|inr|amounts)\s*in\s*lakhs?", page_text, re.I):
+            divisor = Decimal("100")
+
+        lines = [ln.strip() for ln in page_text.splitlines() if ln.strip()]
+        col_dates: list[date] = []
+        col_idx: int | None = None
+
+        for ln in lines:
+            hdr_dates = _extract_header_dates(ln)
+            if hdr_dates and (
+                "particulars" in ln.lower()
+                or "as at" in ln.lower()
+                or "year ended" in ln.lower()
+                or len(hdr_dates) >= 2
+            ):
+                col_dates = hdr_dates
+                col_idx = hdr_dates.index(period_end) if period_end in hdr_dates else None
+                continue
+
+            if not col_dates or col_idx is None:
+                continue
+
+            for stmt_type, metric_key, label_pat in patterns:
+                if (stmt_type, metric_key) in items_by_key:
+                    continue
+                m = re.match(label_pat, ln, re.IGNORECASE)
+                if not m:
+                    continue
+                rest = ln[m.end() :].strip()
+                if len(re.findall(r"[A-Za-z]{2,}", rest)) >= 2:
+                    continue
+                tokens = val_tok_pat.findall(rest)
+                if len(tokens) < len(col_dates):
+                    continue
+                # Take the trailing K column tokens so any Note number before them is ignored
+                col_tokens = tokens[-len(col_dates) :]
+                raw_tok = col_tokens[col_idx]
+                raw_val = _parse_decimal(raw_tok)
+                if raw_val is None:
+                    continue
                 norm_val = (raw_val / divisor).quantize(Decimal("0.0001"))
-                items.append(
-                    ExtractedLineItem(
-                        stmt_type, metric_key, m.group(1).strip(), norm_val, unit_label
-                    )
+                items_by_key[(stmt_type, metric_key)] = ExtractedLineItem(
+                    stmt_type, metric_key, m.group(0).strip(), norm_val, "crores"
                 )
+
+        if not col_dates:
+            if any(re.match(lp, ln, re.I) for ln in lines for _, _, lp in patterns):
+                warnings.append(f"page_{page_idx}:missing_or_unparseable_column_header")
+        elif col_idx is None:
+            warnings.append(f"page_{page_idx}:target_period_end_not_in_header")
 
     return ExtractedPeriod(
         period_start=period_start,
@@ -589,7 +859,8 @@ def extract_metrics_from_pdf_bytes(
         published_at=published_at,
         currency="INR",
         filing_reference=filing_reference,
-        items=items,
+        items=list(items_by_key.values()),
+        warnings=warnings,
     )
 
 
@@ -609,7 +880,7 @@ def ingest_extracted_periods(
     """Persist provenance and idempotently ingest FinancialPeriods + FinancialLineItems."""
     now_utc = datetime.now(UTC)
     checksum = _compute_sha256_bytes(raw_bytes)
-    raw_text = raw_bytes.decode("utf-8", errors="replace")
+    raw_text, stored_content_type = encode_raw_payload(raw_bytes, content_type)
 
     ret = SourceRetrieval(
         data_source_id=source.id,
@@ -626,7 +897,7 @@ def ingest_extracted_periods(
 
     rp = RawPayload(
         retrieval_id=ret.id,
-        content_type=content_type,
+        content_type=stored_content_type,
         raw_content=raw_text,
         payload_checksum=checksum,
         byte_size=len(raw_bytes),
@@ -920,7 +1191,7 @@ def acquire_sec_edgar_for_symbol(
     source = _get_or_create_source(
         db,
         provider_name=SEC_EDGAR_FACTS_SOURCE_NAME,
-        source_type="EXCHANGE_FILING",
+        source_type="REGULATORY_FILING",
         licensing_status="permitted",
         reference_url="https://www.sec.gov/edgar/searchedgar/companysearch",
         terms_reference="US SEC EDGAR public API; public domain regulatory filings.",

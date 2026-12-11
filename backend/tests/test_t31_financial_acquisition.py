@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 from collections.abc import Generator
@@ -23,7 +24,10 @@ from app.config import get_settings
 from app.db import create_db_engine, create_session_factory
 from app.financials.acquisition import (
     NSE_XBRL_SOURCE_NAME,
+    SEC_EDGAR_FACTS_SOURCE_NAME,
     acquire_nse_xbrl_for_symbol,
+    acquire_sec_edgar_for_symbol,
+    decode_raw_payload,
     extract_metrics_from_pdf_bytes,
     ingest_extracted_periods,
     parse_nse_xbrl_document,
@@ -269,6 +273,7 @@ def test_extract_metrics_from_pdf_normalizes_millions_to_crores() -> None:
     pdf_bytes = _make_sample_pdf_bytes(
         [
             "Standalone Financial Statements (INR in millions)",
+            "Particulars Year Ended 31st March 2025",
             "Revenue from operations 1,25,000.00",
             "Profit for the year 15,000.00",
             "Total Assets 9,50,000.00",
@@ -527,3 +532,361 @@ def test_end_to_end_acquired_financials_to_quality_ratios_report_and_pdf(
     pdf_bytes = render_research_report_pdf(report)
     assert pdf_bytes.startswith(b"%PDF-")
     assert len(pdf_bytes) > 5000
+
+
+def test_structural_xbrl_discovery_arbitrary_context_ids_and_dimensions() -> None:
+    """Parser must discover contexts structurally without FourD/OneD/OneI and skip dimensions."""
+    ns_fin = "http://www.sebi.gov.in/xbrl/2026-01-31/in-capmkt"
+    ns_xbrldi = "http://xbrl.org/2006/xbrldi"
+    xml_bytes = (
+        f'<?xml version="1.0" encoding="UTF-8"?>\n'
+        f'<xbrli:xbrl xmlns:xbrli="http://www.xbrl.org/2003/instance"\n'
+        f'            xmlns:xbrldi="{ns_xbrldi}"\n'
+        f'            xmlns:in-capmkt="{ns_fin}">\n'
+        '  <xbrli:context id="CTX_FY25_MAIN">\n'
+        '    <xbrli:entity><xbrli:identifier scheme="http://www.nseindia.com">X'
+        "</xbrli:identifier></xbrli:entity>\n"
+        "    <xbrli:period>\n"
+        "      <xbrli:startDate>2024-04-01</xbrli:startDate>\n"
+        "      <xbrli:endDate>2025-03-31</xbrli:endDate>\n"
+        "    </xbrli:period>\n"
+        "  </xbrli:context>\n"
+        '  <xbrli:context id="CTX_HY1_MAIN">\n'
+        '    <xbrli:entity><xbrli:identifier scheme="http://www.nseindia.com">X'
+        "</xbrli:identifier></xbrli:entity>\n"
+        "    <xbrli:period>\n"
+        "      <xbrli:startDate>2025-04-01</xbrli:startDate>\n"
+        "      <xbrli:endDate>2025-09-30</xbrli:endDate>\n"
+        "    </xbrli:period>\n"
+        "  </xbrli:context>\n"
+        '  <xbrli:context id="CTX_BS_END">\n'
+        '    <xbrli:entity><xbrli:identifier scheme="http://www.nseindia.com">X'
+        "</xbrli:identifier></xbrli:entity>\n"
+        "    <xbrli:period><xbrli:instant>2025-03-31</xbrli:instant></xbrli:period>\n"
+        "  </xbrli:context>\n"
+        '  <xbrli:context id="CTX_DIM_DETAIL">\n'
+        "    <xbrli:entity>\n"
+        '      <xbrli:identifier scheme="http://www.nseindia.com">X</xbrli:identifier>\n'
+        "      <xbrli:segment>\n"
+        '        <xbrldi:explicitMember dimension="in-capmkt:DetailsAxis">'
+        "in-capmkt:SubItem1</xbrldi:explicitMember>\n"
+        "      </xbrli:segment>\n"
+        "    </xbrli:entity>\n"
+        "    <xbrli:period>\n"
+        "      <xbrli:startDate>2024-04-01</xbrli:startDate>\n"
+        "      <xbrli:endDate>2025-03-31</xbrli:endDate>\n"
+        "    </xbrli:period>\n"
+        "  </xbrli:context>\n"
+        '  <in-capmkt:NatureOfReportStandaloneConsolidated contextRef="CTX_FY25_MAIN">'
+        "Standalone</in-capmkt:NatureOfReportStandaloneConsolidated>\n"
+        "  <in-capmkt:DateOfBoardMeetingWhenFinancialResultsWereApproved "
+        'contextRef="CTX_FY25_MAIN">2025-05-10'
+        "</in-capmkt:DateOfBoardMeetingWhenFinancialResultsWereApproved>\n"
+        '  <in-capmkt:RevenueFromOperations contextRef="CTX_FY25_MAIN" unitRef="INR">'
+        "50000000000</in-capmkt:RevenueFromOperations>\n"
+        '  <in-capmkt:ProfitLossForPeriod contextRef="CTX_FY25_MAIN" unitRef="INR">'
+        "8000000000</in-capmkt:ProfitLossForPeriod>\n"
+        '  <in-capmkt:Assets contextRef="CTX_BS_END" unitRef="INR">'
+        "90000000000</in-capmkt:Assets>\n"
+        '  <in-capmkt:RevenueFromOperations contextRef="CTX_HY1_MAIN" unitRef="INR">'
+        "26000000000</in-capmkt:RevenueFromOperations>\n"
+        '  <in-capmkt:RevenueFromOperations contextRef="CTX_DIM_DETAIL" unitRef="INR">'
+        "1230000000</in-capmkt:RevenueFromOperations>\n"
+        "</xbrli:xbrl>"
+    ).encode()
+
+    periods = parse_nse_xbrl_document(xml_bytes, filing_reference="https://example.com/xbrl.xml")
+    assert len(periods) == 2
+    fy = next(p for p in periods if p.reporting_frequency == "annual")
+    hy = next(p for p in periods if p.reporting_frequency == "half_yearly")
+    assert fy.reporting_basis == "standalone"
+    assert hy.period_end == date(2025, 9, 30)
+
+    fy_map = {(i.statement_type, i.metric_key): i.reported_value for i in fy.items}
+    assert fy_map[("income_statement", "revenue_from_operations")] == Decimal("5000.0000")
+    assert fy_map[("balance_sheet", "total_assets")] == Decimal("9000.0000")
+
+
+def test_xbrl_rejects_unknown_or_ambiguous_reporting_basis() -> None:
+    """Unknown or conflicting reporting basis must raise instead of defaulting to standalone."""
+    xml_unknown = (
+        b'<?xml version="1.0" encoding="UTF-8"?>\n'
+        b'<xbrli:xbrl xmlns:xbrli="http://www.xbrl.org/2003/instance" '
+        b'xmlns:fin="http://example.com/fin">\n'
+        b'  <xbrli:context id="C1">\n'
+        b'    <xbrli:entity><xbrli:identifier scheme="http://www.nseindia.com">X'
+        b"</xbrli:identifier></xbrli:entity>\n"
+        b"    <xbrli:period><xbrli:startDate>2024-04-01</xbrli:startDate>"
+        b"<xbrli:endDate>2025-03-31</xbrli:endDate></xbrli:period>\n"
+        b"  </xbrli:context>\n"
+        b'  <fin:RevenueFromOperations contextRef="C1" unitRef="INR">'
+        b"100000000</fin:RevenueFromOperations>\n"
+        b"</xbrli:xbrl>"
+    )
+    with pytest.raises(ValueError, match="Unknown reporting basis"):
+        parse_nse_xbrl_document(xml_unknown, filing_reference="https://example.com/u.xml")
+
+    xml_conflict = (
+        b'<?xml version="1.0" encoding="UTF-8"?>\n'
+        b'<xbrli:xbrl xmlns:xbrli="http://www.xbrl.org/2003/instance" '
+        b'xmlns:fin="http://example.com/fin">\n'
+        b'  <xbrli:context id="C1">\n'
+        b'    <xbrli:entity><xbrli:identifier scheme="http://www.nseindia.com">X'
+        b"</xbrli:identifier></xbrli:entity>\n"
+        b"    <xbrli:period><xbrli:startDate>2024-04-01</xbrli:startDate>"
+        b"<xbrli:endDate>2025-03-31</xbrli:endDate></xbrli:period>\n"
+        b"  </xbrli:context>\n"
+        b'  <xbrli:context id="C2">\n'
+        b'    <xbrli:entity><xbrli:identifier scheme="http://www.nseindia.com">X'
+        b"</xbrli:identifier></xbrli:entity>\n"
+        b"    <xbrli:period><xbrli:startDate>2025-04-01</xbrli:startDate>"
+        b"<xbrli:endDate>2025-06-30</xbrli:endDate></xbrli:period>\n"
+        b"  </xbrli:context>\n"
+        b'  <fin:NatureOfReportStandaloneConsolidated contextRef="C1">'
+        b"Standalone</fin:NatureOfReportStandaloneConsolidated>\n"
+        b'  <fin:NatureOfReportStandaloneConsolidated contextRef="C2">'
+        b"Consolidated</fin:NatureOfReportStandaloneConsolidated>\n"
+        b"</xbrli:xbrl>"
+    )
+    with pytest.raises(ValueError, match="Ambiguous reporting basis"):
+        parse_nse_xbrl_document(xml_conflict, filing_reference="https://example.com/c.xml")
+
+
+def test_sec_edgar_supports_ifrs_and_dei_taxonomies() -> None:
+    """SEC CompanyFacts parser must support ifrs-full and dei in addition to us-gaap."""
+    payload = {
+        "cik": 1067491,
+        "facts": {
+            "ifrs-full": {
+                "Revenue": {
+                    "units": {
+                        "INR": [
+                            {
+                                "start": "2024-04-01",
+                                "end": "2025-03-31",
+                                "val": 1600000000000,
+                                "form": "20-F",
+                                "filed": "2025-06-15",
+                            }
+                        ]
+                    }
+                },
+                "DilutedEarningsLossPerShare": {
+                    "units": {
+                        "INR/shares": [
+                            {
+                                "start": "2024-04-01",
+                                "end": "2025-03-31",
+                                "val": 64.5,
+                                "form": "20-F",
+                                "filed": "2025-06-15",
+                            }
+                        ]
+                    }
+                },
+            },
+            "dei": {
+                "EntityCommonStockSharesOutstanding": {
+                    "units": {
+                        "shares": [
+                            {
+                                "end": "2025-03-31",
+                                "val": 4150000000,
+                                "form": "20-F",
+                                "filed": "2025-06-15",
+                            }
+                        ]
+                    }
+                }
+            },
+        },
+    }
+    periods = parse_sec_edgar_companyfacts(
+        json.dumps(payload).encode("utf-8"), cik="0001067491", target_years={2025}
+    )
+    assert len(periods) == 1
+    by_key = {i.metric_key: i for i in periods[0].items}
+    assert by_key["total_income"].reported_value == Decimal("160000.0000")
+    assert by_key["eps"].reported_value == Decimal("64.5000")
+    assert by_key["eps"].unit == "per_share"
+    assert by_key["closing_diluted_shares"].reported_value == Decimal("415.0000")
+    assert by_key["closing_diluted_shares"].unit == "crores"
+
+
+def test_pdf_column_aware_extraction_ignores_notes_and_comparative_column() -> None:
+    """Column-aware PDF extractor must skip Note refs, read target period, and handle negatives."""
+    pdf_bytes = _make_sample_pdf_bytes(
+        [
+            "Statement of Profit and Loss (Amounts in INR Crores)",
+            "Particulars Notes Year Ended 31st March 2025 Year Ended 31st March 2024",
+            "I. Revenue from operations 23 27,152.14 26,648.63",
+            "VII. Profit before tax (1,250.50) 6,412.11",
+            "XIII. Profit for the period 6,502.00 6,412.11",
+            "Profit before tax for the year ended 31st March 2025 was higher.",
+        ]
+    )
+    fy24 = extract_metrics_from_pdf_bytes(
+        pdf_bytes,
+        period_start=date(2023, 4, 1),
+        period_end=date(2024, 3, 31),
+        reporting_frequency="annual",
+        reporting_basis="standalone",
+        filing_reference="https://ir.example.com/ar25.pdf",
+    )
+    by_key_24 = {i.metric_key: i.reported_value for i in fy24.items}
+    # Must pick the 2024 comparative column, NOT Note 23 or 2025 column
+    assert by_key_24["revenue_from_operations"] == Decimal("26648.6300")
+    assert by_key_24["profit_before_tax"] == Decimal("6412.1100")
+
+    fy25 = extract_metrics_from_pdf_bytes(
+        pdf_bytes,
+        period_start=date(2024, 4, 1),
+        period_end=date(2025, 3, 31),
+        reporting_frequency="annual",
+        reporting_basis="standalone",
+        filing_reference="https://ir.example.com/ar25.pdf",
+    )
+    by_key_25 = {i.metric_key: i.reported_value for i in fy25.items}
+    assert by_key_25["revenue_from_operations"] == Decimal("27152.1400")
+    assert by_key_25["profit_before_tax"] == Decimal("-1250.5000")
+
+
+def test_pdf_missing_header_leaves_metrics_unavailable_with_warning() -> None:
+    """When table column headers cannot be parsed, metrics stay unavailable with a warning."""
+    pdf_bytes = _make_sample_pdf_bytes(
+        [
+            "Revenue from operations 27,152.14 26,648.63",
+            "Total Assets 4,88,834.68 4,85,082.43",
+        ]
+    )
+    res = extract_metrics_from_pdf_bytes(
+        pdf_bytes,
+        period_start=date(2024, 4, 1),
+        period_end=date(2025, 3, 31),
+        reporting_frequency="annual",
+        reporting_basis="standalone",
+        filing_reference="https://ir.example.com/no-hdr.pdf",
+    )
+    assert res.items == []
+    assert any("missing_or_unparseable_column_header" in w for w in res.warnings)
+
+
+def test_lossless_binary_raw_payload_and_source_licensing_separation(
+    db_and_client: tuple[Session, TestClient],
+) -> None:
+    """Binary PDF RawPayload must roundtrip byte-for-byte; SEC and NSE sources stay distinct."""
+    db, _ = db_and_client
+    ingest_security_master(
+        db,
+        SecurityMasterIngestRequest(
+            exchange="NSE",
+            csv_content=(
+                "SYMBOL,NAME OF COMPANY, SERIES, DATE OF LISTING, ISIN NUMBER\n"
+                "HDFCBANK,HDFC Bank Limited,EQ,08-NOV-1995,INE040A01034\n"
+            ),
+        ),
+    )
+    from app.securities.models import Security
+
+    sec = db.scalar(select(Security).where(Security.symbol == "HDFCBANK"))
+    assert sec is not None
+    company = sec.company
+
+    # 1. Lossless binary PDF payload preservation
+    binary_pdf = _make_sample_pdf_bytes(["Sample"]) + b"\x00\x80\xff\xfe"
+    expected_sha = hashlib.sha256(binary_pdf).hexdigest()
+    ir_src = DataSource(
+        provider_name="Official Company Investor Relations PDF",
+        source_type="EXCHANGE_FILING",
+        licensing_status="permitted",
+    )
+    db.add(ir_src)
+    db.commit()
+    db.refresh(ir_src)
+
+    from app.financials.acquisition import ExtractedLineItem, ExtractedPeriod
+
+    ingest_extracted_periods(
+        db,
+        company=company,
+        security=sec,
+        source=ir_src,
+        raw_bytes=binary_pdf,
+        content_type="application/pdf",
+        source_reference="https://ir.example.com/ar.pdf",
+        transformation_id="t31.pdf.v1",
+        periods=[
+            ExtractedPeriod(
+                period_start=date(2024, 4, 1),
+                period_end=date(2025, 3, 31),
+                fiscal_year="FY2024-25",
+                reporting_frequency="annual",
+                reporting_basis="standalone",
+                published_at=datetime(2025, 5, 1, tzinfo=UTC),
+                currency="INR",
+                filing_reference="https://ir.example.com/ar.pdf",
+                items=[
+                    ExtractedLineItem(
+                        "income_statement",
+                        "revenue_from_operations",
+                        "Rev",
+                        Decimal("100"),
+                        "crores",
+                    )
+                ],
+            )
+        ],
+        run_analytics=False,
+    )
+    rp = db.scalar(select(RawPayload).where(RawPayload.payload_checksum == expected_sha))
+    assert rp is not None
+    assert rp.content_type == "application/pdf;base64"
+    reconstructed = decode_raw_payload(rp.raw_content, rp.content_type)
+    assert reconstructed == binary_pdf
+    assert hashlib.sha256(reconstructed).hexdigest() == expected_sha
+
+    # 2. SEC EDGAR (REGULATORY_FILING + permitted) vs NSE XBRL (EXCHANGE_FILING + restricted)
+    sec_payload = {
+        "cik": 1144967,
+        "facts": {
+            "us-gaap": {
+                "Revenues": {
+                    "units": {
+                        "INR": [
+                            {
+                                "start": "2024-04-01",
+                                "end": "2025-03-31",
+                                "val": 100000000000,
+                                "form": "20-F",
+                                "filed": "2025-07-29",
+                            }
+                        ]
+                    }
+                }
+            }
+        },
+    }
+
+    def _sec_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=sec_payload)
+
+    with httpx.Client(transport=httpx.MockTransport(_sec_handler)) as mock_sec:
+        acquire_sec_edgar_for_symbol(db, "HDFCBANK", "0001144967", client=mock_sec)
+
+    sec_src = db.scalar(
+        select(DataSource).where(DataSource.provider_name == SEC_EDGAR_FACTS_SOURCE_NAME)
+    )
+    assert sec_src is not None
+    assert sec_src.source_type == "REGULATORY_FILING"
+    assert sec_src.licensing_status == "permitted"
+
+    def _nse_empty(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"data": []} if "integrated" in str(request.url) else [])
+
+    with httpx.Client(transport=httpx.MockTransport(_nse_empty)) as mock_nse:
+        acquire_nse_xbrl_for_symbol(db, "HDFCBANK", max_filings=1, client=mock_nse)
+
+    nse_src = db.scalar(select(DataSource).where(DataSource.provider_name == NSE_XBRL_SOURCE_NAME))
+    assert nse_src is not None
+    assert nse_src.source_type == "EXCHANGE_FILING"
+    assert nse_src.licensing_status == "restricted"

@@ -19,36 +19,71 @@ Before building the acquisition module, the following four repositories were ins
 
 ---
 
-## 2. Permitted Source Providers and Acquisition Endpoints
+## 2. Source Providers, Classifications, and Licensing Terms
 
-All financial statement data was acquired from public, non-paywalled official exchange or regulatory APIs using standard HTTP `GET` requests (no HTTP 403 bypassing, no browser automation, no AI/LLM extraction):
+All financial statement data was acquired from public, non-paywalled official exchange or regulatory endpoints using standard HTTP `GET` requests (no HTTP 403 bypassing, no browser automation, no AI/LLM extraction). **Public HTTP reachability (`200 OK`) is not treated as permission for automated bulk collection or redistribution.**
 
-1. **NSE Corporate Financial Results (XBRL)** (`source_type="exchange_filing"`, `licensing_status="permitted"`):
+1. **NSE Corporate Financial Results (XBRL)** (`source_type="EXCHANGE_FILING"`, `licensing_status="restricted"`):
    - Index feeds:
      - `https://www.nseindia.com/api/integrated-filing-results?index=equities&symbol={symbol}` (`200 OK`)
      - `https://www.nseindia.com/api/corporates-financial-results?index=equities&period=Quarterly&symbol={symbol}&from_date=01-01-2024&to_date=31-12-2025` (`200 OK`)
    - Filing payloads: Official `.xml` XBRL documents hosted on `nsearchives.nseindia.com` / `nsearchives.nseindia.in`.
+   - Terms: Redistribution restricted without exchange license. Raw NSE XBRL XML files are **not committed to Git**; run `cd backend && uv run python -m scripts.verify_t31_real_filings` to reproduce live-filing parsing and checksum checks.
    - Supported taxonomies: `INDAS`, `NBFC_INDAS`, and `BANKING`.
-2. **SEC EDGAR XBRL CompanyFacts** (`source_type="regulatory_filing"`, `licensing_status="permitted"`):
+2. **SEC EDGAR XBRL CompanyFacts** (`source_type="REGULATORY_FILING"`, `licensing_status="permitted"`):
    - Endpoint: `https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json` (`200 OK`, public US SEC EDGAR API with compliant `User-Agent`).
-   - Used for `HDFCBANK` (`CIK0001144967`, Form `20-F`) to supplement annual consolidated INR and `weighted_average_diluted_shares` disclosures.
-3. **Official Company Investor Relations PDFs** (`source_type="company_filing"`, `licensing_status="permitted"`):
-   - Deterministic `pypdf` text extraction (`extract_metrics_from_pdf_bytes()`) implemented for IR annual report PDFs (e.g., `IRFC` FY2024-25 Annual Report PDF `200 OK`).
-   - Note: `https://www.tcs.com/investor-relations/financial-statements` returned `403`, so TCS was acquired exclusively via NSE XBRL (`200 OK`).
+   - Added `REGULATORY_FILING` to `data_sources.source_type` via migration `0018_regulatory_filing_source_type.py` so SEC regulatory filings remain cleanly separated from exchange filings.
+   - Used for `HDFCBANK` (`CIK0001144967`, Form `20-F`) to supplement annual consolidated INR, `eps`, `weighted_average_diluted_shares`, and `closing_diluted_shares` (`dei:EntityCommonStockSharesOutstanding`).
+3. **Official Company Investor Relations PDFs** (`source_type="EXCHANGE_FILING"`, `licensing_status="restricted"` unless issuer terms explicitly permit redistribution):
+   - Column-aware `pypdf` table parser (`extract_metrics_from_pdf_bytes()`) validated against `IRFC` FY2024-25 Annual Report PDF (`200 OK`, `5,343,831` bytes, `sha256` prefix `d07a9016b352`).
+   - Note: `https://www.tcs.com/investor-relations/financial-statements` returned `403`, so TCS was acquired via NSE XBRL instead.
 
 ---
 
 ## 3. Implementation Summary
 
 - **`backend/app/financials/acquisition.py`**:
-  - `parse_nse_xbrl_document()`: Separates `FourD` annual (`350–380` days), `OneD` quarterly (`80–100` days), and `OneI` balance-sheet instant contexts; converts raw INR to `crores`, EPS to `per_share`, and NPA/CAR metrics to `percentage`; preserves standalone vs consolidated basis and `published_at` board-meeting approval dates; never fabricates missing or `N/A` items as `0`.
-  - `parse_sec_edgar_companyfacts()`: Extracts Form `20-F` annual INR items (converted to `crores`), `eps` (`per_share`), and `weighted_average_diluted_shares` (`units`).
-  - `extract_metrics_from_pdf_bytes()`: Deterministic `pypdf` table-line parser normalizing `millions` / `lakhs` / `crores` to `crores`.
-  - `ingest_extracted_periods()`: Persists `SourceRetrieval`, `RawPayload` (SHA-256 checksum & raw bytes), `NormalizedRecord`, `FinancialPeriod`, and `FinancialLineItem` idempotently (keyed on `(company_id, reporting_basis, reporting_frequency, period_end)`), then executes T10 quality validation, T11 ratios, and T12 growth analytics.
-  - `record_failed_retrieval()`: Records explicit `SourceRetrieval(status="failed")` provenance on upstream HTTP failures.
+  - `parse_nse_xbrl_document()`: **Structural context discovery** (no hardcoded `FourD`/`OneD`/`OneI` IDs); separates non-dimensional primary-statement contexts from dimensional sub-schedule contexts (`explicitMember`/`typedMember`); classifies duration periods from dates (`annual` 350–380 days, `half_yearly` 170–195 days, `quarterly` 80–105 days) and merges non-dimensional instant contexts by `instant_date`; never silently defaults an unknown or conflicting reporting basis to `standalone` (raises `ValueError`); flags unmatched durations in `ExtractedPeriod.warnings`.
+  - `parse_sec_edgar_companyfacts()`: Multi-taxonomy Form `20-F` parser supporting `us-gaap`, `ifrs-full`, and `dei` (`EntityCommonStockSharesOutstanding` -> `closing_diluted_shares`); normalizes `INR` and `shares` to `crores` (matching `ratios` and `valuations` formulas) and `INR/shares` to `per_share`.
+  - `extract_metrics_from_pdf_bytes()`: Column-aware `pypdf` parser detecting table header dates (`As at ...`, `Year Ended ...`), ignoring `Notes` columns by selecting trailing `K` value tokens, selecting the exact column matching `period_end` (never confusing comparative-year columns with current-year values), handling `(negative)`, commas, and unit scaling, rejecting prose lines containing date words, and returning warnings with no extracted values when headers cannot be reliably mapped.
+  - `encode_raw_payload()` / `decode_raw_payload()`: Lossless `RawPayload` preservation storing binary/non-UTF-8 payloads (such as PDFs) as ASCII base64 with a `;base64` `content_type` marker so original bytes and SHA-256 checksums reconstruct byte-for-byte.
+  - `ingest_extracted_periods()`: Persists `SourceRetrieval`, `RawPayload`, `NormalizedRecord`, `FinancialPeriod`, and `FinancialLineItem` idempotently (keyed on `(company_id, reporting_basis, reporting_frequency, period_end)`), then executes T10 quality validation, T11 ratios, and T12 growth analytics.
+  - `record_failed_retrieval()`: Records explicit `SourceRetrieval(retrieval_status="failed")` provenance on upstream HTTP failures.
 - **`backend/scripts/acquire_financial_disclosures.py`**:
   - CLI runner to acquire and ingest NSE XBRL and SEC EDGAR disclosures for `IRFC`, `RVNL`, `TCS`, and `HDFCBANK`.
-  - Verified idempotent: re-running `--symbols IRFC RVNL --max-filings 2` produced `created_periods: 0, created_items: 0`.
+- **`backend/scripts/verify_t31_real_filings.py`**:
+  - Reproducible live-source verification script downloading real public NSE XBRL filings, SEC EDGAR `CIK0001144967.json`, and `IRFC` Annual Report PDF, printing SHA-256 checksums and extracted period/metric summaries.
+
+---
+
+## 4. T31-R1 Real-Filing Verification & Reconciled Samples
+
+| Source / Symbol | Document (SHA-256 prefix) | Period / Basis | Reconciled Extracted Sample |
+|---|---|---|---|
+| `IRFC` (`NBFC_INDAS`) | `INTEGRATED_FILING_NBFC_INDAS_1739103_15102026052734_WEB.xml` (`2819cf3f4e16`) | `2026-04-01..2026-09-30` (`half_yearly`, `standalone`, `23` items) | `revenue_from_operations=16127.5200`, `total_income=16315.8000`, `total_expenses=12430.1100`, `finance_costs=12338.1200` |
+| `IRFC` (`NBFC_INDAS`) | `INTEGRATED_FILING_NBFC_INDAS_1739103_15102026052734_WEB.xml` (`2819cf3f4e16`) | `2026-07-01..2026-09-30` (`quarterly`, `standalone`, `17` items) | `revenue_from_operations=7866.4100`, `total_income=7924.4600`, `total_expenses=5965.9800`, `finance_costs=5917.0800` |
+| `RVNL` (`INDAS`) | `INTEGRATED_FILING_INDAS_1756948_12112026080640_WEB.xml` (`16f81b2e5256`) | `2026-04-01..2026-09-30` (`half_yearly`, `consolidated`, `22` items) | `revenue_from_operations=9022.1900`, `total_income=9298.1700`, `total_expenses=8785.7700`, `finance_costs=191.3300` |
+| `RVNL` (`INDAS`) | `INTEGRATED_FILING_INDAS_1756947_12112026080634_WEB.xml` (`15234e7eb1be`) | `2026-07-01..2026-09-30` (`quarterly`, `standalone`, `16` items) | `revenue_from_operations=4663.2700`, `total_income=4818.0100`, `total_expenses=4534.8400`, `finance_costs=91.5600` |
+| `TCS` (`INDAS`) | `INTEGRATED_FILING_INDAS_1734607_08102026100810_WEB.xml` (`613039552dfb`) | `2026-04-01..2026-09-30` (`half_yearly`, `consolidated`, `22` items) | `revenue_from_operations=145463.0000`, `total_income=148368.0000`, `total_expenses=111118.0000`, `finance_costs=525.0000` |
+| `TCS` (`INDAS`) | `INTEGRATED_FILING_INDAS_1734606_08102026100748_WEB.xml` (`0489821f0a26`) | `2026-07-01..2026-09-30` (`quarterly`, `standalone`, `16` items) | `revenue_from_operations=60441.0000`, `total_income=63490.0000`, `total_expenses=45214.0000`, `finance_costs=206.0000` |
+| `HDFCBANK` (`BANKING`) | `INTEGRATED_FILING_BANKING_1740913_17102026054812_WEB.xml` (`41840bebf50e`) | `2026-04-01..2026-09-30` (`half_yearly`, `consolidated`, `20` items) | `revenue_from_operations=185706.9600`, `other_income=76762.0900`, `total_income=262469.0500`, `finance_costs=98293.0600` |
+| `HDFCBANK` (`BANKING`) | `INTEGRATED_FILING_BANKING_1740912_17102026054806_WEB.xml` (`8dddcb835403`) | `2026-07-01..2026-09-30` (`quarterly`, `standalone`, `17` items) | `revenue_from_operations=83426.6000`, `other_income=13831.0200`, `total_income=97257.6200`, `finance_costs=48807.4200` |
+| `HDFCBANK` (`SEC EDGAR 20-F`) | `CIK0001144967.json` (`6a86c7334d16`; taxonomies: `dei`, `invest`, `us-gaap`, `srt`) | `2024-04-01..2025-03-31` (`annual`, `consolidated`) | `total_income=219012.8100`, `profit_after_tax=67350.8300`, `eps=89.6300 per_share`, `weighted_average_diluted_shares=765.9434 crores`, `closing_diluted_shares=765.2222 crores`, `total_assets=4818767.1100` |
+| `IRFC` (`IR AR PDF`) | `Annual Report 2024-25_0.pdf` (`d07a9016b352`) | `2024-04-01..2025-03-31` (`annual`, `standalone`, `9` items) | `revenue_from_operations=27152.1400`, `total_income=27156.4100`, `total_expenses=20654.4100`, `profit_before_tax=6502.0000`, `total_assets=488834.6800`, `total_equity=52667.7700`, `total_liabilities=436166.9100`, `operating_cash_flow=8229.5700` |
+
+### T31-R1 Re-Acquisition & Source Verification (`equityintel.db`)
+
+- Re-running `uv run python -m scripts.acquire_financial_disclosures --symbols IRFC RVNL TCS HDFCBANK --max-filings 6` produced `created_periods=0, created_items=0` for all four NSE XBRL runs and `created_periods=0, created_items=2, skipped_items=22` for `HDFCBANK` SEC EDGAR (adding `closing_diluted_shares` for FY2023-24 and FY2024-25).
+- Verified `data_sources` rows:
+  - `NSE Corporate Financial Results (XBRL)` -> `source_type=EXCHANGE_FILING`, `licensing_status=restricted`
+  - `SEC EDGAR XBRL CompanyFacts` -> `source_type=REGULATORY_FILING`, `licensing_status=permitted`
+- Verified six-company DB totals:
+  - `IREDA`: `2` periods (`annual: 2`), `8` line items (T22 preserved)
+  - `INFY`: `2` periods (`annual: 2`), `42` line items (T22 preserved)
+  - `IRFC`: `14` periods (`annual: 2, half_yearly: 3, quarterly: 9`), `242` line items
+  - `RVNL`: `18` periods (`annual: 2, half_yearly: 4, quarterly: 12`), `288` line items
+  - `TCS`: `18` periods (`annual: 2, half_yearly: 4, quarterly: 12`), `288` line items
+  - `HDFCBANK`: `20` periods (`annual: 4, half_yearly: 4, quarterly: 12`), `315` line items
 
 ---
 
